@@ -1356,5 +1356,502 @@ class FactoryDeploymentsTests(unittest.TestCase):
             self.assertTrue((updated_enc.blocker_summary or "").startswith("awaiting_deploy:"))
 
 
+class ReleaseStallAndDoneHoldFixesTests(unittest.TestCase):
+    """Regression tests for watching_autodeploy stalls, deploying timeouts, trigger_paths fetch,
+    beadless sub-repo remediation routing, and local-only identical-untracked cleanup."""
+
+    def test_watching_autodeploy_updates_outdated_pr_and_enforces_timeout(self) -> None:
+        from lib.releases import MAX_AUTODEPLOY_PR_UPDATES, ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kube = root / "kube-lvl47"
+            _init_git_repo(kube)
+            subprocess.run(
+                ["git", "-C", str(kube), "remote", "add", "origin", "https://git.butakov.su/nevalions/kube-lvl47.git"],
+                check=True,
+                capture_output=True,
+            )
+            ov = kube / "videosemka-su/overlays/prod"
+            ov.mkdir(parents=True)
+            (ov / "kustomization.yaml").write_text(
+                "images:\n  - name: docker.butakov.su/library/videosemka-su-frontend\n    newTag: v0.6.1-21-g9e8333d\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(kube), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kube), "commit", "-m", "overlay"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kube), "branch", "-M", "master"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(kube), "update-ref", "refs/remotes/origin/master", "HEAD"],
+                check=True,
+                capture_output=True,
+            )
+
+            targets_cfg = root / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube),
+                        "targets": {
+                            "videosemka.su": {
+                                "tag_strategy": "describe",
+                                "stages": [
+                                    {
+                                        "name": "prod-bay",
+                                        "overlay": "videosemka-su/overlays/prod",
+                                        "cluster": "bay",
+                                        "kustomization": "videosemka-su",
+                                        "namespace": "videosemka-su",
+                                        "images": ["videosemka-su-frontend"],
+                                        "auto_deploy": True,
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            actions: list[tuple[str, int, str]] = []
+
+            class FakeClient:
+                def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50):
+                    if state == "closed":
+                        return []
+                    return [
+                        {
+                            "number": 1134,
+                            "title": "chore(videosemka-su): bump videosemka-su-frontend v0.6.1-22-g288ca14",
+                            "html_url": "https://git.butakov.su/nevalions/kube-lvl47/pulls/1134",
+                            "body": "auto-deploy: videosemka-su/overlays/prod docker.butakov.su/library/videosemka-su-frontend=v0.6.1-22-g288ca14",
+                            "mergeable": True,
+                            "merge_base": "0aa7c58469",
+                            "base": {"sha": "64ec0f8083"},
+                            "head": {"sha": "fb0f58b949"},
+                            "created_at": "2026-12-23T12:40:35Z",
+                        }
+                    ]
+
+                def update_pull_branch(self, repo: str, number: int):
+                    actions.append(("update", number, ""))
+
+                def get_pull(self, repo: str, number: int):
+                    return {
+                        "number": number,
+                        "merged": False,
+                        "title": "chore(videosemka-su): bump",
+                        "body": "auto-deploy: videosemka-su/overlays/prod docker.butakov.su/library/videosemka-su-frontend=v0.6.1-22-g288ca14",
+                        "head": {"sha": "ae4465086d"},
+                    }
+
+                def cancel_scheduled_merge(self, repo: str, number: int):
+                    actions.append(("cancel", number, ""))
+                    return True
+
+                def merge_pull(self, repo: str, number: int, *, head_commit_id: str, merge_when_checks_succeed: bool = False, **_kw):
+                    actions.append(("merge" if merge_when_checks_succeed else "merge_now", number, head_commit_id))
+
+            ledger = FactoryLedger(root / "state.db")
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=HerdrClient(dry_run=True),
+                config_path=targets_cfg,
+                releases_config=ReleasesConfig(auto_deploy_prod=True, bypass_risk_gates=True),
+                kube_repo_override=kube,
+                client_factory=lambda _api: FakeClient(),
+                autodeploy_timeout=600.0,
+                dry_run=False,
+            )
+            rel = ledger.create_release(
+                release_id="videosemka-su-288ca149",
+                lane_id="videosemka-su-portal-23r",
+                issue_id="portal-23r",
+                repo_root=str(root / "videosemka.su"),
+                repo_name="videosemka.su",
+                repo_slug="nevalions/videosemka.su",
+                base_branch="master",
+                commit_sha="288ca149" + "0" * 32,
+                tag="v0.6.1-22-g288ca14",
+                status="watching_autodeploy",
+                ci_state="success",
+                stages=[
+                    {
+                        "name": "prod-bay",
+                        "overlay": "videosemka-su/overlays/prod",
+                        "cluster": "bay",
+                        "kustomization": "videosemka-su",
+                        "namespace": "videosemka-su",
+                        "images": ["videosemka-su-frontend"],
+                        "auto_deploy": True,
+                    }
+                ],
+                deploy_mode="auto_watch",
+            )
+
+            # 1. Within timeout: outdated PR is automatically updated and auto-merge re-armed (bounded).
+            for _ in range(MAX_AUTODEPLOY_PR_UPDATES + 2):
+                updated = watcher.tick_release(ledger.get_release(rel.release_id))
+                self.assertEqual(updated.status, "watching_autodeploy")
+            self.assertEqual(sum(1 for a in actions if a[0] == "update"), MAX_AUTODEPLOY_PR_UPDATES)
+            self.assertEqual(sum(1 for a in actions if a[0] == "merge" and a[2] == "ae4465086d"), MAX_AUTODEPLOY_PR_UPDATES)
+
+            # 2. Past autodeploy_timeout: even with an open PR, watching_autodeploy transitions to deploy_failed.
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (time.time() - 3600.0, rel.release_id))
+            timed_out = watcher.tick_release(ledger.get_release(rel.release_id))
+            self.assertEqual(timed_out.status, "deploy_failed")
+            self.assertEqual(timed_out.kube_pr_number, 1134)
+            self.assertIn("PR #1134", timed_out.error_summary or "")
+
+            # 3. Newer deployed release supersedes an older watching_autodeploy release.
+            older = ledger.create_release(
+                release_id="videosemka-su-old11111",
+                lane_id=None,
+                issue_id=None,
+                repo_root=str(root / "videosemka.su"),
+                repo_name="videosemka.su",
+                repo_slug="nevalions/videosemka.su",
+                base_branch="master",
+                commit_sha="1" * 40,
+                tag="v0.6.1-21-g1111111",
+                status="watching_autodeploy",
+                ci_state="success",
+                stages=[],
+                deploy_mode="auto_watch",
+            )
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (time.time() - 120.0, older.release_id))
+            newer = ledger.create_release(
+                release_id="videosemka-su-new22222",
+                lane_id=None,
+                issue_id=None,
+                repo_root=str(root / "videosemka.su"),
+                repo_name="videosemka.su",
+                repo_slug="nevalions/videosemka.su",
+                base_branch="master",
+                commit_sha="2" * 40,
+                tag="v0.6.1-23-g2222222",
+                status="deployed",
+                ci_state="success",
+                stages=[],
+                deploy_mode="auto_watch",
+            )
+            ledger.update_release(newer.release_id, completed_at=time.time())
+            watcher._supersede_ci_failed_releases(
+                [ledger.get_release(older.release_id)],
+                ledger.list_releases(limit=50),
+            )
+            self.assertEqual(ledger.get_release(older.release_id).status, "skipped")
+
+    def test_deploying_and_queued_deploys_enforce_timeouts(self) -> None:
+        from unittest.mock import patch
+        from lib.releases import QUEUED_DETAIL_PREFIX, ReleaseWatcher
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = FactoryLedger(root / "state.db")
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=HerdrClient(dry_run=True),
+                deploying_timeout=60.0,
+                deploying_queue_timeout=60.0,
+                dry_run=True,
+            )
+            running = ledger.create_release(
+                release_id="gov-running-1",
+                lane_id=None,
+                issue_id=None,
+                repo_root=str(root / "gov"),
+                repo_name="government-tenders",
+                base_branch="main",
+                commit_sha="a" * 40,
+                tag="aaaaaaa",
+                status="deploying",
+                ci_state="success",
+            )
+            ledger.update_release(
+                running.release_id,
+                deploy_pid=999999,
+                deploy_log_path=str(root / "running.log"),
+                rollout_detail="Running bump-image.sh",
+            )
+            queued = ledger.create_release(
+                release_id="gov-queued-2",
+                lane_id=None,
+                issue_id=None,
+                repo_root=str(root / "gov"),
+                repo_name="government-tenders",
+                base_branch="main",
+                commit_sha="b" * 40,
+                tag="bbbbbbb",
+                status="deploying",
+                ci_state="success",
+            )
+            ledger.update_release(
+                queued.release_id,
+                deploy_pid=None,
+                rollout_detail=f"{QUEUED_DETAIL_PREFIX}government-tenders/overlays/prod (bbbbbbb)",
+            )
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ?", (time.time() - 300.0,))
+
+            with patch("lib.releases._pid_alive", return_value=True):
+                q_after = watcher.tick_release(ledger.get_release(queued.release_id))
+                r_after = watcher.tick_release(ledger.get_release(running.release_id))
+            self.assertEqual(q_after.status, "deploy_failed")
+            self.assertIn("Queued bump-image.sh timed out", q_after.error_summary or "")
+            self.assertEqual(r_after.status, "deploy_failed")
+            self.assertIsNone(r_after.deploy_pid)
+            self.assertIn("bump-image.sh timed out", r_after.error_summary or "")
+
+    def test_trigger_paths_fetches_unfetched_origin_commit_and_post_merge_ci_skips_early(self) -> None:
+        from lib.releases import ReleaseWatcher, commit_matches_trigger_paths
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            origin = root / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            seed = root / "seed"
+            _init_git_repo(seed)
+            subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            local = root / "portals"
+            subprocess.run(["git", "clone", str(origin), str(local)], check=True, capture_output=True)
+
+            # Push a docs-only commit to origin that local has NOT fetched yet (server-side squash merge).
+            (seed / "docs").mkdir()
+            (seed / "docs/spec.md").write_text("# spec\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "commit", "-m", "docs only"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+            docs_sha = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+
+            # Without fetching, local doesn't have docs_sha yet; commit_matches_trigger_paths must fetch and return False.
+            self.assertFalse(
+                commit_matches_trigger_paths(
+                    local, docs_sha, ["scripts/", ".forgejo/workflows/encoder-image.yml"], base_branch="main"
+                )
+            )
+
+            # Even if a release somehow entered post_merge_ci with empty CI statuses, after 60s it skips cleanly.
+            targets_cfg = root / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(root / "kube"),
+                        "targets": {
+                            "portals": {
+                                "tag_strategy": "describe",
+                                "trigger_paths": ["scripts/", ".forgejo/workflows/encoder-image.yml"],
+                                "stages": [
+                                    {
+                                        "name": "prod-bay",
+                                        "overlay": "portal-media/overlays/prod",
+                                        "cluster": "bay",
+                                        "kustomization": "portal-media",
+                                        "namespace": "portal-media",
+                                        "images": ["portal-media-encoder"],
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "-C", str(local), "remote", "set-url", "origin", "https://git.butakov.su/nevalions/portals.git"],
+                check=True,
+                capture_output=True,
+            )
+
+            class EmptyCIClient:
+                def get_commit_status(self, repo: str, sha: str):
+                    return {"state": "pending", "statuses": []}
+
+            ledger = FactoryLedger(root / "state.db")
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=HerdrClient(dry_run=True),
+                config_path=targets_cfg,
+                client_factory=lambda _api: EmptyCIClient(),
+                post_merge_ci_no_status_timeout=1800.0,
+            )
+            rel = ledger.create_release(
+                release_id="portals-docs-early",
+                lane_id="portals-portal-doc",
+                issue_id="portal-doc",
+                repo_root=str(local),
+                repo_name="portals",
+                repo_slug="nevalions/portals",
+                base_branch="main",
+                commit_sha=docs_sha,
+                status="post_merge_ci",
+                ci_state="pending",
+                stages=[{"name": "prod-bay", "overlay": "portal-media/overlays/prod", "images": ["portal-media-encoder"]}],
+                deploy_mode="manual",
+            )
+            with ledger._connect() as conn:
+                conn.execute("UPDATE releases SET created_at = ? WHERE release_id = ?", (time.time() - 90.0, rel.release_id))
+            skipped = watcher.tick_release(ledger.get_release(rel.release_id))
+            self.assertEqual(skipped.status, "skipped")
+            self.assertEqual(skipped.stages, [])
+            self.assertIn("trigger_paths", skipped.rollout_detail or "")
+
+    def test_beadless_subrepo_remediation_routes_to_kube_or_umbrella_and_local_only_untracked_exact_match_cleans(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            umbrella = root / "portals"
+            subrepo = umbrella / "videooperator.su"
+            kube = root / "kube-lvl47"
+            _init_git_repo(umbrella)
+            _init_git_repo(subrepo)
+            _init_git_repo(kube)
+            (umbrella / ".beads").mkdir()
+            (umbrella / ".beads/metadata.json").write_text('{"backend":"dolt"}', encoding="utf-8")
+            (kube / ".beads").mkdir()
+            (kube / ".beads/metadata.json").write_text('{"backend":"dolt"}', encoding="utf-8")
+
+            targets_cfg = root / "deploy-targets.json"
+            targets_cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "kube_repo": str(kube),
+                        "targets": {
+                            "videooperator.su": {
+                                "tag_strategy": "describe",
+                                "stages": [
+                                    {
+                                        "name": "prod-bay",
+                                        "overlay": "videooperator-su/overlays/prod",
+                                        "cluster": "bay",
+                                        "kustomization": "videooperator-su",
+                                        "namespace": "videooperator-su",
+                                        "images": ["videooperator-su-frontend"],
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ledger = FactoryLedger(root / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                dry_run=True,
+            )
+            ctl.releases.config_path = targets_cfg
+            ctl.releases.kube_repo_override = kube
+
+            rel_rollout = ledger.create_release(
+                release_id="videooperator-su-rollout1",
+                lane_id="videooperator-su-portal-1",
+                issue_id="portal-1",
+                repo_root=str(subrepo),
+                repo_name="videooperator.su",
+                base_branch="master",
+                commit_sha="c" * 40,
+                tag="v0.6.0-24-gccccccc",
+                status="rollout_failed",
+                ci_state="success",
+            )
+            ledger.update_release(rel_rollout.release_id, error_summary="pod CrashLoopBackOff")
+            rel_ci = ledger.create_release(
+                release_id="videooperator-su-ci1",
+                lane_id="videooperator-su-portal-2",
+                issue_id="portal-2",
+                repo_root=str(subrepo),
+                repo_name="videooperator.su",
+                base_branch="master",
+                commit_sha="d" * 40,
+                status="ci_failed",
+                ci_state="failure",
+            )
+            ledger.update_release(rel_ci.release_id, error_summary="build failed")
+
+            created_in: list[Path] = []
+
+            def fake_create_bead(repo_path, title, **_kw):
+                created_in.append(Path(repo_path))
+                return SimpleNamespace(id="auto-fix-1")
+
+            def fake_spawn(repo_path, issue_id, **_kw):
+                return SimpleNamespace(
+                    lane_id=f"{Path(repo_path).name}-{issue_id}",
+                    stage="plan",
+                    status="RUN",
+                    workspace_id="ws-fix",
+                )
+
+            with patch("lib.controller.has_onboarded_beads", side_effect=lambda p: (Path(p) / ".beads/metadata.json").is_file()), \
+                 patch("lib.controller.create_bead", side_effect=fake_create_bead), \
+                 patch.object(ctl, "spawn", side_effect=fake_spawn):
+                res_rollout = ctl.remediate_release(rel_rollout.release_id, auto=True)
+                res_ci = ctl.remediate_release(rel_ci.release_id, auto=True)
+
+            self.assertEqual(res_rollout["action"], "spawned")
+            self.assertEqual(created_in[0].resolve(), kube.resolve())
+            self.assertEqual(res_ci["action"], "spawned")
+            self.assertEqual(created_in[1].resolve(), umbrella.resolve())
+
+            # Local-only worktree safety: exact byte-match untracked file on origin/main is safe; divergent is dirty.
+            origin = root / "df-origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            df = root / "dotfiles"
+            _init_git_repo(df)
+            subprocess.run(["git", "-C", str(df), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(df), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            base_sha = subprocess.check_output(["git", "-C", str(df), "rev-parse", "HEAD"], text=True).strip()
+
+            wt = root / "wt-local"
+            subprocess.run(["git", "-C", str(df), "worktree", "add", "-b", "factory/local-1", str(wt), "HEAD"], check=True, capture_output=True)
+
+            # Commit docs/design.md on main and push to origin/main; fetch in wt.
+            (df / "docs").mkdir()
+            (df / "docs/design.md").write_text("# exact content\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(df), "add", "docs/design.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(df), "commit", "-m", "add design"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(df), "push", "origin", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(wt), "fetch", "origin", "main"], check=True, capture_output=True)
+
+            lane = ledger.create_lane(
+                lane_id="dotfiles-local-1",
+                issue_id="dotfiles-1",
+                repo_root=str(df),
+                repo_name="dotfiles",
+                worktree_path=str(wt),
+                branch="factory/local-1",
+                base_branch="main",
+                base_sha=base_sha,
+                delivery_mode="local-only",
+                delivery_style="local_squash",
+                lane_count=2,
+                builder_model="gemini-helium-high",
+                workspace_id="ws-l1",
+                orch_pane=None,
+                brain_pane="p1",
+                build_pane="p2",
+            )
+            (wt / "docs").mkdir()
+            (wt / "docs/design.md").write_text("# exact content\n", encoding="utf-8")
+            safe_res = ctl._assess_local_only_worktree_safety(lane, wt=wt)
+            self.assertTrue(safe_res["safe"], safe_res)
+
+            (wt / "docs/design.md").write_text("# divergent draft\n", encoding="utf-8")
+            dirty_res = ctl._assess_local_only_worktree_safety(lane, wt=wt)
+            self.assertFalse(dirty_res["safe"])
+            self.assertEqual(dirty_res["reason"], "dirty_worktree")
+
+
 if __name__ == "__main__":
     unittest.main()

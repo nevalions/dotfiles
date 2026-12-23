@@ -2302,14 +2302,31 @@ class FactoryController:
                 "contained_in_ref": "",
             }
         dirty_files: list[str] = []
+        base_ref = f"origin/{lane.base_branch}" if lane.base_branch else ""
         for ln in status_proc.stdout.splitlines():
             if not ln.strip():
                 continue
+            is_untracked = ln.startswith("?? ")
             path = ln[3:].strip()
             if len(path) >= 2 and path.startswith('"') and path.endswith('"'):
                 path = path[1:-1]
             if path == FACTORY_DIR_NAME or (path.startswith(f"{FACTORY_DIR_NAME}/") and " -> " not in path):
                 continue
+            if is_untracked and base_ref:
+                candidate_file = wt / path
+                if candidate_file.is_file() and not candidate_file.is_symlink():
+                    committed = subprocess.run(
+                        ["git", "show", f"{base_ref}:{path}"],
+                        cwd=str(wt),
+                        capture_output=True,
+                        check=False,
+                    )
+                    if committed.returncode == 0:
+                        try:
+                            if candidate_file.read_bytes() == committed.stdout:
+                                continue
+                        except OSError:
+                            pass
             dirty_files.append(path)
         if dirty_files:
             return {
@@ -9518,8 +9535,10 @@ class FactoryController:
         if (
             target.trigger_paths
             and merged_sha
-            and (rel is None or not rel.stages)
-            and not commit_matches_trigger_paths(Path(lane.repo_root), merged_sha, target.trigger_paths)
+            and (rel is None or rel.status != "deployed")
+            and not commit_matches_trigger_paths(
+                Path(lane.repo_root), merged_sha, target.trigger_paths, base_branch=lane.base_branch
+            )
         ):
             return {
                 "state": "not_required",
@@ -9611,6 +9630,14 @@ class FactoryController:
                 "release": rel,
             }
         if rel.status == "skipped":
+            if not rel.stages and "trigger_paths" in (rel.rollout_detail or ""):
+                return {
+                    "state": "not_required",
+                    "reason": "trigger_paths_not_matched",
+                    "release_id": rel.release_id,
+                    "release_status": rel.status,
+                    "release": rel,
+                }
             if self._is_release_manually_skipped(rel):
                 return {
                     "state": "satisfied",
@@ -16693,30 +16720,62 @@ class FactoryController:
             if not target_repo.is_dir():
                 raise RuntimeError(f"Remediation target repo does not exist on this host: {target_repo}")
             if create_bead_fn is None and not has_onboarded_beads(target_repo):
-                skip_payload = {
-                    "action": "skipped_no_beads",
-                    "release_id": rel.release_id,
-                    "repo_name": rel.repo_name,
-                    "scope_key": scope_key,
-                    "status": rel.status,
-                    "target_repo": str(target_repo),
-                    "reason": "no_beads_database",
-                    "auto": bool(auto),
-                }
-                self.ledger.record_event("release_remediation_skipped", skip_payload, lane_id=rel.lane_id)
-                self.ledger.open_alert(
-                    f"Release remediation skipped (no Beads): {rel.repo_name}",
-                    body=(
-                        f"{rel.release_id} ({rel.status}) cannot auto-spawn a fix bead in {target_repo} "
-                        "because the repository has no onboarded .beads database."
-                    ),
-                    lane_id=rel.lane_id,
-                    issue_id=rel.issue_id,
-                    repo=rel.repo_name,
-                    source="release_remediation_skipped",
-                    dedupe_key=f"release_remediation_no_beads:{scope_key}",
-                )
-                return skip_payload
+                fallback_kind: str | None = None
+                fallback_repo: Path | None = None
+                fallback_note = ""
+                if (
+                    rel.status in ("deploy_failed", "rollout_failed")
+                    and deploy_target.kube_repo.is_dir()
+                    and has_onboarded_beads(deploy_target.kube_repo)
+                ):
+                    fallback_kind = "kube"
+                    fallback_repo = deploy_target.kube_repo
+                    fallback_note = f"Routed from beadless sub-repo {target_repo.name} to {deploy_target.kube_repo.name}."
+                else:
+                    home_resolved = Path.home().resolve()
+                    try:
+                        parents = list(target_repo.resolve().parents)[:2]
+                    except OSError:
+                        parents = []
+                    for parent in parents:
+                        if parent in (home_resolved, Path("/"), home_resolved.parent):
+                            break
+                        if parent.is_dir() and has_onboarded_beads(parent):
+                            fallback_kind = target_kind
+                            fallback_repo = parent
+                            fallback_note = (
+                                f"Routed from beadless sub-repo {target_repo} to umbrella Beads repo {parent.name}."
+                            )
+                            break
+                if fallback_repo is not None and fallback_kind is not None:
+                    target_kind = fallback_kind
+                    target_repo = fallback_repo
+                    rationale = f"{rationale} {fallback_note}".strip()
+                else:
+                    skip_payload = {
+                        "action": "skipped_no_beads",
+                        "release_id": rel.release_id,
+                        "repo_name": rel.repo_name,
+                        "scope_key": scope_key,
+                        "status": rel.status,
+                        "target_repo": str(target_repo),
+                        "reason": "no_beads_database",
+                        "auto": bool(auto),
+                    }
+                    self.ledger.record_event("release_remediation_skipped", skip_payload, lane_id=rel.lane_id)
+                    self.ledger.open_alert(
+                        f"Release remediation skipped (no Beads): {rel.repo_name}",
+                        body=(
+                            f"{rel.release_id} ({rel.status}) cannot auto-spawn a fix bead in {target_repo} "
+                            "because the repository has no onboarded .beads database."
+                        ),
+                        lane_id=rel.lane_id,
+                        issue_id=rel.issue_id,
+                        repo=rel.repo_name,
+                        source="release_remediation_skipped",
+                        dedupe_key=f"release_remediation_no_beads:{scope_key}",
+                    )
+                    return skip_payload
 
             spec = build_release_remediation_bead(
                 rel,

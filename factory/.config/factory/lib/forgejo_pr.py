@@ -218,15 +218,32 @@ class ForgejoClient:
         message: str,
         head_commit_id: str,
         delete_branch_after_merge: bool = True,
+        merge_when_checks_succeed: bool = False,
     ) -> Any:
-        payload = {
+        payload: dict[str, Any] = {
             "Do": "squash",
             "MergeTitleField": title,
             "MergeMessageField": message,
             "head_commit_id": head_commit_id,
             "delete_branch_after_merge": delete_branch_after_merge,
         }
+        if merge_when_checks_succeed:
+            payload["merge_when_checks_succeed"] = True
         return self.request("POST", f"repos/{repo}/pulls/{number}/merge", payload)
+
+    def update_pull_branch(self, repo: str, number: int) -> Any:
+        """Merge the base branch into an outdated pull request branch."""
+        return self.request("POST", f"repos/{repo}/pulls/{number}/update", {})
+
+    def cancel_scheduled_merge(self, repo: str, number: int) -> bool:
+        """Cancel any scheduled auto-merge on a pull request (idempotent on 404/405/409)."""
+        try:
+            self.request("DELETE", f"repos/{repo}/pulls/{number}/merge")
+            return True
+        except ForgejoAPIError as exc:
+            if exc.status in (404, 405, 409):
+                return False
+            raise
 
     def get_branch_protection(self, repo: str, branch: str) -> dict[str, Any] | None:
         encoded = urllib.parse.quote(branch, safe="")

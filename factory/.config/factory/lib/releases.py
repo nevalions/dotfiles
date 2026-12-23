@@ -8,11 +8,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -186,6 +188,10 @@ DEFAULT_POST_MERGE_CI_SUPERSEDE_GRACE = 120.0  # 2m before checking git fetch fo
 DEFAULT_POST_MERGE_CI_NO_STATUS_TIMEOUT = 1800.0  # 30m with zero Forgejo commit statuses
 DEFAULT_POST_MERGE_CI_TIMEOUT = 7200.0  # 2h waiting on pending CI or missing release tag
 DEFAULT_AUTODEPLOY_TIMEOUT = 2100.0  # 35m (matches auto-deploy.md 30m alert + grace)
+DEFAULT_AUTODEPLOY_PR_REARM_AFTER = 300.0  # 5m before re-arming green unmerged auto-deploy PRs
+MAX_AUTODEPLOY_PR_UPDATES = 3
+DEFAULT_DEPLOYING_TIMEOUT = 1800.0  # 30m cap on a running bump-image.sh subprocess
+DEFAULT_DEPLOYING_QUEUE_TIMEOUT = 2400.0  # 40m cap waiting behind another running deploy
 DEFAULT_ROLLOUT_TIMEOUT = 900.0  # 15m
 DEFAULT_KUBECTL_TIMEOUT = "10s"
 DEFAULT_REMOTE_EXEC_ENV = "FACTORY_REMOTE_EXEC"
@@ -904,6 +910,8 @@ def commit_matches_trigger_paths(
     repo_root: Path,
     commit_sha: str,
     trigger_paths: Sequence[str],
+    *,
+    base_branch: str | None = None,
 ) -> bool:
     patterns = [str(p).strip().lstrip("/") for p in (trigger_paths or ()) if str(p).strip()]
     if not patterns:
@@ -912,7 +920,14 @@ def commit_matches_trigger_paths(
         return True
     proc = _git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "--first-parent", commit_sha)
     if proc.returncode != 0:
-        return True
+        # Server-side squash merges may not be fetched locally yet; fetch once before failing open.
+        fetch_ref = (base_branch or "").strip() or commit_sha
+        fetched = _git(repo_root, "fetch", "--quiet", "origin", fetch_ref, timeout=20.0)
+        if fetched.returncode != 0 and base_branch:
+            _git(repo_root, "fetch", "--quiet", "origin", timeout=20.0)
+        proc = _git(repo_root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", "--first-parent", commit_sha)
+        if proc.returncode != 0:
+            return True
     changed = [ln.strip().lstrip("/") for ln in proc.stdout.splitlines() if ln.strip()]
     if not changed:
         return False
@@ -1518,6 +1533,41 @@ def _pid_alive(pid: int | None) -> bool:
         return False
 
 
+def _terminate_deploy_pid(pid: int | None) -> None:
+    if not pid or pid <= 0:
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+        return
+    except OSError:
+        pass
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _is_outdated_pull(pr: Mapping[str, Any]) -> bool:
+    merge_base = str(pr.get("merge_base") or "").strip()
+    base = pr.get("base")
+    base_sha = str(base.get("sha") or "").strip() if isinstance(base, Mapping) else ""
+    return bool(merge_base and base_sha and merge_base != base_sha)
+
+
+def _pr_age_seconds(pr: Mapping[str, Any], *, now: float | None = None) -> float | None:
+    raw = str(pr.get("created_at") or "").strip()
+    if not raw:
+        return None
+    try:
+        created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        ref = time.time() if now is None else now
+        return max(0.0, ref - created.timestamp())
+    except ValueError:
+        return None
+
+
 def _parse_bump_log(log_path: Path, kube_repo: Path) -> tuple[int | None, str | None, str | None]:
     if not log_path.is_file():
         return None, None, None
@@ -1567,6 +1617,8 @@ class ReleaseWatcher:
         post_merge_ci_no_status_timeout: float = DEFAULT_POST_MERGE_CI_NO_STATUS_TIMEOUT,
         post_merge_ci_timeout: float = DEFAULT_POST_MERGE_CI_TIMEOUT,
         autodeploy_timeout: float = DEFAULT_AUTODEPLOY_TIMEOUT,
+        deploying_timeout: float = DEFAULT_DEPLOYING_TIMEOUT,
+        deploying_queue_timeout: float = DEFAULT_DEPLOYING_QUEUE_TIMEOUT,
         rollout_timeout: float = DEFAULT_ROLLOUT_TIMEOUT,
         dry_run: bool = False,
     ) -> None:
@@ -1590,6 +1642,8 @@ class ReleaseWatcher:
         self.post_merge_ci_no_status_timeout = post_merge_ci_no_status_timeout
         self.post_merge_ci_timeout = post_merge_ci_timeout
         self.autodeploy_timeout = autodeploy_timeout
+        self.deploying_timeout = deploying_timeout
+        self.deploying_queue_timeout = deploying_queue_timeout
         self.rollout_timeout = rollout_timeout
         self.dry_run = dry_run
         self._clients: dict[str, ForgejoClient] = {}
@@ -1679,7 +1733,9 @@ class ReleaseWatcher:
             config_path=self.config_path,
             kube_repo_override=self.kube_repo_override,
         )
-        trigger_matched = commit_matches_trigger_paths(repo_root, sha, target.trigger_paths)
+        trigger_matched = commit_matches_trigger_paths(
+            repo_root, sha, target.trigger_paths, base_branch=policy.default_branch
+        )
         effective_trigger_matched = force or trigger_matched
         stages = list(target.stages) if effective_trigger_matched else []
         deploy_mode = target.deploy_mode if effective_trigger_matched else "none"
@@ -2360,6 +2416,42 @@ class ReleaseWatcher:
 
         if ci_state != "success":
             if not checks_map:
+                if elapsed >= 60.0:
+                    target = resolve_deploy_target(
+                        rel.repo_name,
+                        config_path=self.config_path,
+                        kube_repo_override=self.kube_repo_override,
+                    )
+                    if target.trigger_paths and not commit_matches_trigger_paths(
+                        repo_root, rel.commit_sha, target.trigger_paths, base_branch=rel.base_branch
+                    ):
+                        detail = (
+                            f"Commit {rel.commit_sha[:10]} did not touch trigger_paths "
+                            f"({', '.join(target.trigger_paths)}); skipping deploy"
+                        )
+                        updated = self.ledger.update_release(
+                            rel.release_id,
+                            repo_slug=slug,
+                            status="skipped",
+                            ci_state="skipped",
+                            stages=[],
+                            deploy_mode="none",
+                            rollout_detail=detail,
+                            error_summary=None,
+                            completed_at=time.time(),
+                        )
+                        self.ledger.record_event(
+                            "release_skipped",
+                            {
+                                "release_id": rel.release_id,
+                                "repo_name": rel.repo_name,
+                                "commit_sha": rel.commit_sha,
+                                "reason": detail,
+                                "trigger_paths_unmatched": True,
+                            },
+                            lane_id=rel.lane_id,
+                        )
+                        return updated
                 if (
                     elapsed >= self.post_merge_ci_supersede_grace
                     and _is_commit_on_origin_branch(repo_root, rel.base_branch, rel.commit_sha) is False
@@ -2404,7 +2496,9 @@ class ReleaseWatcher:
             kube_repo_override=self.kube_repo_override,
         )
         stages = list(rel.stages)
-        if not stages and target.stages and commit_matches_trigger_paths(repo_root, rel.commit_sha, target.trigger_paths):
+        if not stages and target.stages and commit_matches_trigger_paths(
+            repo_root, rel.commit_sha, target.trigger_paths, base_branch=rel.base_branch
+        ):
             stages = list(target.stages)
         if not stages:
             return self.ledger.update_release(
@@ -2456,11 +2550,121 @@ class ReleaseWatcher:
         )
         return self._enter_stage(rel, rel.current_stage_idx)
 
+    def _autodeploy_pr_update_count(self, rel: ReleaseRecord) -> int:
+        events = self.ledger.list_events(lane_id=rel.lane_id, kind="release_autodeploy_pr_updated", limit=50)
+        count = 0
+        for ev in events:
+            payload = (ev.payload if hasattr(ev, "payload") else ev.get("payload")) or {}
+            if (
+                payload.get("release_id") == rel.release_id
+                and int(payload.get("stage_idx", -1)) == rel.current_stage_idx
+            ):
+                count += 1
+        return count
+
+    def _try_unstick_autodeploy_pr(
+        self,
+        rel: ReleaseRecord,
+        stage: Mapping[str, Any],
+        client: Any,
+        kube_slug: str,
+        pr: Mapping[str, Any],
+    ) -> str | None:
+        if self.dry_run:
+            return None
+        eligible, _ = should_auto_deploy_stage(rel, stage, self._get_releases_config())
+        if not eligible:
+            return None
+        if pr.get("mergeable") is False:
+            return None
+        if self._autodeploy_pr_update_count(rel) >= MAX_AUTODEPLOY_PR_UPDATES:
+            return None
+
+        pr_num = int(pr["number"])
+        title = str(pr.get("title") or f"chore: auto-deploy PR #{pr_num}")
+        body = str(pr.get("body") or "").rstrip("\n")
+
+        if _is_outdated_pull(pr) and hasattr(client, "update_pull_branch"):
+            try:
+                client.update_pull_branch(kube_slug, pr_num)
+                refreshed = client.get_pull(kube_slug, pr_num) if hasattr(client, "get_pull") else pr
+                if isinstance(refreshed, Mapping) and refreshed.get("merged"):
+                    return f"Auto-deploy PR #{pr_num} merged after branch update"
+                head = refreshed.get("head") if isinstance(refreshed, Mapping) else pr.get("head")
+                new_sha = str(head.get("sha") or "") if isinstance(head, Mapping) else ""
+                if new_sha and hasattr(client, "merge_pull"):
+                    if hasattr(client, "cancel_scheduled_merge"):
+                        client.cancel_scheduled_merge(kube_slug, pr_num)
+                    client.merge_pull(
+                        kube_slug,
+                        pr_num,
+                        title=str((refreshed or pr).get("title") or title),
+                        message=str((refreshed or pr).get("body") or body).rstrip("\n"),
+                        head_commit_id=new_sha,
+                        delete_branch_after_merge=False,
+                        merge_when_checks_succeed=True,
+                    )
+                self.ledger.record_event(
+                    "release_autodeploy_pr_updated",
+                    {
+                        "release_id": rel.release_id,
+                        "stage_idx": rel.current_stage_idx,
+                        "pr_number": pr_num,
+                        "action": "updated_outdated_branch",
+                        "head_sha": new_sha,
+                    },
+                    lane_id=rel.lane_id,
+                )
+                return f"Auto-deploy PR #{pr_num} was outdated; updated branch and re-armed auto-merge"
+            except Exception:
+                return None
+
+        age_s = _pr_age_seconds(pr)
+        head = pr.get("head")
+        head_sha = str(head.get("sha") or "") if isinstance(head, Mapping) else ""
+        if (
+            age_s is not None
+            and age_s >= DEFAULT_AUTODEPLOY_PR_REARM_AFTER
+            and head_sha
+            and hasattr(client, "get_commit_status")
+            and hasattr(client, "merge_pull")
+        ):
+            try:
+                st = client.get_commit_status(kube_slug, head_sha) or {}
+                if str(st.get("state") or "").lower() == "success":
+                    if hasattr(client, "cancel_scheduled_merge"):
+                        client.cancel_scheduled_merge(kube_slug, pr_num)
+                    client.merge_pull(
+                        kube_slug,
+                        pr_num,
+                        title=title,
+                        message=body,
+                        head_commit_id=head_sha,
+                        delete_branch_after_merge=False,
+                        merge_when_checks_succeed=True,
+                    )
+                    self.ledger.record_event(
+                        "release_autodeploy_pr_updated",
+                        {
+                            "release_id": rel.release_id,
+                            "stage_idx": rel.current_stage_idx,
+                            "pr_number": pr_num,
+                            "action": "rearmed_green_pr",
+                            "head_sha": head_sha,
+                        },
+                        lane_id=rel.lane_id,
+                    )
+                    return f"Auto-deploy PR #{pr_num} was green and unmerged; re-armed auto-merge"
+            except Exception:
+                return None
+        return None
+
     def _tick_watching_autodeploy(self, rel: ReleaseRecord) -> ReleaseRecord:
         stage = rel.current_stage
         if stage is None:
             return self._enter_stage(rel, len(rel.stages))
 
+        elapsed = self._stage_elapsed_seconds(rel, ("release_stage_entered", "release_recheck"))
         target = resolve_deploy_target(
             rel.repo_name,
             config_path=self.config_path,
@@ -2491,6 +2695,23 @@ class ReleaseWatcher:
             closed_prs = client.list_pulls(kube_slug, state="closed", limit=30)
             open_prs = client.list_pulls(kube_slug, state="open", limit=30)
         except Exception as exc:
+            if elapsed > self.autodeploy_timeout:
+                summary = (
+                    f"Auto-deploy poll failed past {int(self.autodeploy_timeout // 60)}m "
+                    f"for {overlay} ({tag}): {str(exc)[:120]}"
+                )
+                rel = self.ledger.update_release(
+                    rel.release_id,
+                    status="deploy_failed",
+                    error_summary=summary,
+                )
+                return self._notify_once(
+                    rel,
+                    f"autodeploy_timeout:{rel.current_stage_idx}:{tag}",
+                    f"Auto-deploy stalled: {rel.repo_name} {tag}",
+                    summary,
+                    sound="request",
+                )
             return self.ledger.update_release(
                 rel.release_id,
                 rollout_detail=f"Auto-deploy poll retry: {str(exc)[:120]}",
@@ -2518,16 +2739,28 @@ class ReleaseWatcher:
                     rollout_detail=f"Auto-deploy PR #{pr_num} merged ({merge_sha[:10]}); verifying Flux rollout",
                 )
 
+        matched_open_pr: Mapping[str, Any] | None = None
         for pr in open_prs:
             if _matches(pr):
-                pr_num = int(pr["number"])
-                pr_url = str(pr.get("html_url") or "")
+                matched_open_pr = pr
+                break
+
+        if matched_open_pr is not None:
+            pr_num = int(matched_open_pr["number"])
+            pr_url = str(matched_open_pr.get("html_url") or "")
+            if elapsed <= self.autodeploy_timeout:
+                unstick_note = self._try_unstick_autodeploy_pr(rel, stage, client, kube_slug, matched_open_pr)
                 return self.ledger.update_release(
                     rel.release_id,
                     kube_pr_number=pr_num,
                     kube_pr_url=pr_url,
-                    rollout_detail=f"Auto-deploy PR #{pr_num} open; waiting for merge",
+                    rollout_detail=unstick_note or f"Auto-deploy PR #{pr_num} open; waiting for merge",
                 )
+            rel = self.ledger.update_release(
+                rel.release_id,
+                kube_pr_number=pr_num,
+                kube_pr_url=pr_url,
+            )
 
         kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=True)
         if _overlay_pins_match_tag(kustomize_text, images, tag) and pin_sha:
@@ -2540,8 +2773,9 @@ class ReleaseWatcher:
                 rollout_detail=f"Overlay already pinned at {tag} ({pin_sha[:10]}); verifying Flux rollout",
             )
 
-        if self._stage_elapsed_seconds(rel, ("release_stage_entered", "release_recheck")) > self.autodeploy_timeout:
-            summary = f"Auto-deploy PR for {overlay} ({tag}) not merged within {int(self.autodeploy_timeout // 60)}m"
+        if elapsed > self.autodeploy_timeout:
+            pr_ref = f" (PR #{rel.kube_pr_number})" if rel.kube_pr_number else ""
+            summary = f"Auto-deploy PR{pr_ref} for {overlay} ({tag}) not merged within {int(self.autodeploy_timeout // 60)}m"
             rel = self.ledger.update_release(
                 rel.release_id,
                 status="deploy_failed",
@@ -2574,6 +2808,27 @@ class ReleaseWatcher:
             and (rel.rollout_detail or "").startswith(QUEUED_DETAIL_PREFIX)
         ):
             if self._has_other_running_deploy(rel.release_id):
+                q_elapsed = self._stage_elapsed_seconds(
+                    rel, ("release_deploy_queued", "release_stage_entered", "release_recheck")
+                )
+                if q_elapsed > self.deploying_queue_timeout:
+                    summary = (
+                        f"Queued bump-image.sh timed out after {int(self.deploying_queue_timeout // 60)}m "
+                        "waiting for another deploy"
+                    )
+                    rel = self.ledger.update_release(
+                        rel.release_id,
+                        status="deploy_failed",
+                        deploy_pid=None,
+                        error_summary=summary,
+                    )
+                    return self._notify_once(
+                        rel,
+                        f"deploy_queue_timeout:{rel.current_stage_idx}",
+                        f"Deploy queue timed out: {rel.repo_name}",
+                        summary,
+                        sound="request",
+                    )
                 return rel
             stage = rel.current_stage
             target = resolve_deploy_target(
@@ -2583,6 +2838,7 @@ class ReleaseWatcher:
             )
             if stage is not None and rel.tag:
                 overlay = str(stage.get("overlay") or "")
+                stage_tag = stage_image_tag(rel, stage) or rel.tag
                 if log_path is None:
                     log_path = self._state_logs_dir() / f"{rel.release_id}-stage{rel.current_stage_idx}.log"
                     exit_path = Path(str(log_path) + ".exit")
@@ -2595,7 +2851,7 @@ class ReleaseWatcher:
                         rel.release_id,
                         deploy_pid=pid,
                         deploy_log_path=str(log_path),
-                        rollout_detail=f"Running bump-image.sh for {overlay} ({rel.tag})",
+                        rollout_detail=f"Running bump-image.sh for {overlay} ({stage_tag})",
                     )
                     self.ledger.record_event(
                         "release_deploy_started",
@@ -2603,7 +2859,7 @@ class ReleaseWatcher:
                             "release_id": rel.release_id,
                             "stage": stage.get("name"),
                             "overlay": overlay,
-                            "tag": rel.tag,
+                            "tag": stage_tag,
                             "pid": pid,
                             "log_path": str(log_path),
                         },
@@ -2612,6 +2868,30 @@ class ReleaseWatcher:
                     return rel
 
         if exit_code is None and _pid_alive(rel.deploy_pid):
+            d_elapsed = self._stage_elapsed_seconds(
+                rel, ("release_deploy_started", "release_stage_entered", "release_recheck")
+            )
+            if d_elapsed > self.deploying_timeout:
+                stuck_pid = rel.deploy_pid
+                if not self.dry_run:
+                    _terminate_deploy_pid(stuck_pid)
+                summary = (
+                    f"bump-image.sh timed out after {int(self.deploying_timeout // 60)}m "
+                    f"(pid {stuck_pid}, log: {log_path})"
+                )
+                rel = self.ledger.update_release(
+                    rel.release_id,
+                    status="deploy_failed",
+                    deploy_pid=None,
+                    error_summary=summary,
+                )
+                return self._notify_once(
+                    rel,
+                    f"deploy_timeout:{rel.current_stage_idx}",
+                    f"Deploy timed out: {rel.repo_name}",
+                    summary,
+                    sound="request",
+                )
             return rel
 
         if exit_code is None and (not log_path or not log_path.is_file() or log_path.stat().st_size == 0):
@@ -3182,11 +3462,11 @@ class ReleaseWatcher:
         }
         updated: list[ReleaseRecord] = []
         for rel in active:
-            if rel.status not in ("ci_failed", "deploy_failed", "await_deploy_approval", "rollout_failed"):
+            if rel.status not in ("ci_failed", "deploy_failed", "await_deploy_approval", "watching_autodeploy", "rollout_failed"):
                 continue
             eligible_superseder_statuses = (
                 {"deployed"}
-                if rel.status == "deploy_failed"
+                if rel.status in ("deploy_failed", "watching_autodeploy")
                 else green_statuses
             )
             repo_root = Path(rel.repo_root) if rel.repo_root else Path("")
@@ -3201,7 +3481,7 @@ class ReleaseWatcher:
                     continue
                 if cand.created_at <= rel.created_at:
                     continue
-                if rel.status == "deploy_failed":
+                if rel.status in ("deploy_failed", "watching_autodeploy"):
                     if cand.status not in eligible_superseder_statuses:
                         continue
                 elif cand.status not in eligible_superseder_statuses and cand.ci_state != "success":
