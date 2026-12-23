@@ -767,6 +767,14 @@ GIT_LANE_HARD_DENY_RULES: tuple[str, ...] = (
 CEO_BD_ALLOW_RULE = r"command(regex:^bd( +(--cwd|--repo)( +|=)[^;&|`$<>\r\n ]+)+ +(show|list|ready|count|search|create|comments)( +[^;&|`$<>\r\n]+)?$)"
 PROACTIVE_BD_ALLOW_RULE = r"command(regex:^bd( +(--cwd|--repo)( +|=)[^;&|`$<>\r\n ]+)+ +(show|list|ready|count|search|create|update|close|label|comments|dolt +(pull|push))( +[^;&|`$<>\r\n]+)?$)"
 
+_KUBECTL_SAFE_GLOBAL_OPT_RE = (
+    r"(--context( +|=)[A-Za-z0-9._-]+"
+    r"|(-n|--namespace)( +|=)[A-Za-z0-9._-]+"
+    r"|--request-timeout( +|=)[0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h)?)"
+)
+_KUBECTL_SAFE_ARG_RE = r'''([^ ;&|`$<>\r\n'"]+|'[^'\r\n]*'|"[^"$`\\\r\n]*")+'''
+_KUBECTL_READONLY_VERBS_RE = r"(kustomize|get|describe|logs|explain|diff|top|version|api-resources|cluster-info|events|rollout +(status|history))"
+
 KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
     "command(kubectl kustomize)",
     "command(kubectl get)",
@@ -795,6 +803,7 @@ KUBECTL_READONLY_ALLOW_RULES: tuple[str, ...] = (
     r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (--context [A-Za-z0-9._-]+|--context=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
     r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history))$)",
     r"command(regex:^kubectl ((-n|--namespace) [A-Za-z0-9._-]+|--namespace=[A-Za-z0-9._-]+) (kustomize|get|describe|logs|explain|diff|top|events|rollout (status|history)) [^;&|`$<>\r\n]+$)",
+    rf"command(regex:^kubectl( +{_KUBECTL_SAFE_GLOBAL_OPT_RE})* +{_KUBECTL_READONLY_VERBS_RE}( +{_KUBECTL_SAFE_ARG_RE})*({_CURL_PIPE_STAGE_RE})*( *\|\| *true)?$)",
 )
 
 KUBECTL_MUTATING_DENY_RULES: tuple[str, ...] = (
@@ -833,8 +842,8 @@ KUBECTL_SECRET_DENY_RULES: tuple[str, ...] = (
     "command(kubectl get secrets)",
     "command(kubectl describe secret)",
     "command(kubectl describe secrets)",
-    "command(regex:^kubectl( +[^ ]+)* +(get|describe)( +[^ ]+)* +([^ ]*,)?secrets?(?:\\.[A-Za-z0-9._-]+)?([,/ ].*)?$)",
-    "command(regex:^kubectl( +[^ ]+)* +get( +[^ ]+)* +--raw(?:=| +)[^ ]*/secrets([/?].*)?$)",
+    r'''command(regex:^kubectl( +[^ ]+)* +(get|describe)( +[^ ]+)* +['"]?([^ '"]*,)?secrets?(?:\.[A-Za-z0-9._-]+)?([,'"/ ].*)?$)''',
+    r'''command(regex:^kubectl( +[^ ]+)* +get( +[^ ]+)* +--raw(?:=| +)[^ ]*/secrets([/?'" ].*)?$)''',
 )
 
 CEO_HARD_DENY: tuple[str, ...] = (
@@ -1907,6 +1916,7 @@ class FactoryController:
             "read_file({config_dir})",
             "read_file({wiki_dir})",
             "write_file({factory_dir})",
+            "write_file({worktree})",
             *(["write_file({wiki_dir}/RW)"] if wiki_cfg.mode == "direct" else []),
             "command(factory-ctl)",
             "command({home}/.local/bin/factory-ctl)",

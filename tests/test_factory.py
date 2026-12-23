@@ -12099,6 +12099,7 @@ class TestIntakeAlerting(unittest.TestCase):
         from lib.controller import KUBECTL_MUTATING_DENY_RULES, KUBECTL_READONLY_ALLOW_RULES, KUBECTL_SECRET_DENY_RULES, CEO_HARD_DENY
 
         perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
+        ceo_allow = perms["ceo"]["allow"]
         lane_allow = perms["lane"]["allow"]
         lane_deny = perms["lane"]["deny"]
         ceo_deny = perms["ceo"]["deny"]
@@ -12108,6 +12109,7 @@ class TestIntakeAlerting(unittest.TestCase):
 
         for rule in KUBECTL_READONLY_ALLOW_RULES:
             self.assertIn(rule, lane_allow)
+            self.assertIn(rule, ceo_allow)
         for rule in KUBECTL_MUTATING_DENY_RULES:
             self.assertIn(rule, lane_deny)
         for rule in KUBECTL_SECRET_DENY_RULES:
@@ -12715,6 +12717,7 @@ class TestIntakeAlerting(unittest.TestCase):
             self.assertIn(rule, CEO_HARD_DENY)
         for rule in KUBECTL_READONLY_ALLOW_RULES:
             self.assertIn(rule, lane_allow)
+            self.assertIn(rule, ceo_allow)
         for rule in KUBECTL_MUTATING_DENY_RULES:
             self.assertIn(rule, lane_deny)
         for rule in KUBECTL_SECRET_DENY_RULES:

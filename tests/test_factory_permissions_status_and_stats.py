@@ -28,8 +28,10 @@ from lib.ledger import FactoryLedger  # noqa: E402
 from lib.permissions_stats import (  # noqa: E402
     compute_permission_stats,
     infer_resolution_outcome,
+    load_permissions_config,
     parse_permission_prompt,
     render_permission_stats,
+    suggest_allow_rule,
 )
 from lib.stats import compute_stats, format_hq_sidebar_badge, format_lane_sidebar_badge  # noqa: E402
 
@@ -529,6 +531,89 @@ class PermissionLedgerStatsAndAdvisorTests(unittest.TestCase):
             self.assertEqual(snap.permission_requests[0].machine, "bay-claw")
             self.assertEqual(snap.permission_requests[0].lane_id, "bay-claw:dotfiles-abc")
             self.assertEqual(snap.permission_requests[0].pane_id, "bay-claw:t9")
+
+    def test_unsafe_and_overbroad_suggestions_suppressed_including_persisted_rows(self) -> None:
+        self.assertEqual(
+            suggest_allow_rule("command", "env NO_PROXY=localhost bash scripts/ship.sh", role="build"),
+            "",
+        )
+        self.assertEqual(
+            suggest_allow_rule("command", "uvx --offline pytest -q", role="build"),
+            "",
+        )
+        self.assertEqual(
+            suggest_allow_rule(
+                "write_file",
+                str(Path.home() / ".herdr/worktrees/portals-evq/scripts/test.sh"),
+                role="build",
+            ),
+            "",
+        )
+        self.assertEqual(
+            suggest_allow_rule(
+                "write_file",
+                "x",
+                normalized_pattern="write_file({worktrees_dir})",
+                role="build",
+            ),
+            "",
+        )
+        self.assertEqual(
+            suggest_allow_rule(
+                "write_file",
+                "x",
+                normalized_pattern="write_file({worktree})",
+                role="build",
+            ),
+            "write_file({worktree})",
+        )
+
+        perms_cfg = load_permissions_config(FACTORY_DIR / "permissions.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = FactoryLedger(db_path=Path(tmp) / "state.db")
+            t0 = time.time() - 100.0
+            rows = [
+                ("build", "kube-lvl47", "command", "env NO_PROXY=localhost bash scripts/ship.sh", "command(env)", "command(env)"),
+                ("build", "dotfiles", "command", "uvx --offline pytest -q", "command(uvx)", "command(uvx)"),
+                (
+                    "build",
+                    "portals",
+                    "write_file",
+                    "/home/linroot/.herdr/worktrees/portals-evq/scripts/test.sh",
+                    "write_file({home}/.herdr/worktrees)",
+                    "write_file({home}/.herdr/worktrees)",
+                ),
+                (
+                    "ceo",
+                    "",
+                    "command",
+                    "kubectl --context bay --request-timeout=10s get svc -o name",
+                    "command(kubectl get)",
+                    "command(kubectl get)",
+                ),
+            ]
+            for idx, (role, repo, tool_kind, action, pattern, persisted_suggested) in enumerate(rows):
+                for dup in range(3):
+                    rec, _ = ledger.open_permission_request(
+                        role=role,
+                        pane_id=f"p-{idx}-{dup}",
+                        lane_id=f"lane-{idx}-{dup}" if role == "build" else "",
+                        repo_name=repo,
+                        stage="implement" if role == "build" else "ceo",
+                        tool_kind=tool_kind,
+                        requested_action=action,
+                        normalized_pattern=pattern,
+                        suggested_rule=persisted_suggested,
+                        now=t0 + idx * 10.0 + dup,
+                    )
+                    ledger.resolve_permission_requests(
+                        request_id=rec.request_id,
+                        outcome="approved",
+                        now=t0 + idx * 10.0 + dup + 5.0,
+                    )
+
+            stats = compute_permission_stats(ledger, existing_permissions=perms_cfg)
+            self.assertEqual(stats["candidate_rules"], [])
 
 
 class ControllerAndSnapshotPermissionSeparationTests(unittest.TestCase):

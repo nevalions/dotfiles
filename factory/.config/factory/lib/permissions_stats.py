@@ -193,6 +193,8 @@ _UNSAFE_COMMANDS: frozenset[str] = frozenset(
         "xargs",
         "curl",
         "wget",
+        "env",
+        "uvx",
     }
 )
 
@@ -869,6 +871,8 @@ def _is_safe_suggested_rule(rule: str, *, raw_action: str = "", role: str = "") 
         low_r = rule.lower()
         if "(*)" in low_r or "/ro" in low_r or "/etc" in low_r or "{home})" in low_r:
             return False
+        if "{home}/.herdr/worktrees)" in low_r or "{worktrees_dir})" in low_r or low_r.endswith("/.herdr/worktrees)"):
+            return False
         if role in ("ceo", "proactive"):
             return False
         return True
@@ -1306,7 +1310,10 @@ def compute_permission_stats(
         pattern = str(d.get("normalized_pattern") or "").strip() or f"{tool_kind}(unknown)"
         action = str(d.get("requested_action") or "").strip()
         suggested = str(d.get("suggested_rule") or "").strip()
-        if not suggested:
+        if suggested:
+            if not _is_safe_suggested_rule(suggested, raw_action=action, role=rec_role):
+                suggested = ""
+        else:
             suggested = suggest_allow_rule(tool_kind, action, normalized_pattern=pattern, role=rec_role)
 
         wait_s = d.get("wait_seconds")
