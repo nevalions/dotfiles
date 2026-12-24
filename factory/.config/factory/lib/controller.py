@@ -174,6 +174,16 @@ _AGY_SAFE_STATUS_CHROME_RE = re.compile(
     re.IGNORECASE,
 )
 
+_RECOVERABLE_STARTUP_ERROR_KINDS = (
+    "startup_blocked",
+    "bootstrap_incomplete",
+    "auto_mode_missing",
+    "model_mismatch",
+    "model_permanently_failed",
+    "network_timeout",
+    "eligibility_network_error",
+)
+
 
 def _prompt_result_not_started(res: Any) -> bool:
     return isinstance(res, dict) and (res.get("started") is False or res.get("ok") is False)
@@ -1688,6 +1698,7 @@ class FactoryController:
         self._proactive_live_status: str | None = None
         self._last_ceo_status: str | None = None
         self._last_startup_bootstrap_pending: set[str] = set()
+        self._last_startup_blocked_reasons: dict[str, str] = {}
         self._startup_auto_mode_missing_since: dict[tuple[str, str], float] = {}
         self._startup_bootstrap_unhealthy_since: dict[tuple[str, str], float] = {}
         self._pane_transient_error_last_probe: dict[tuple[str, ...], float] = {}
@@ -3614,6 +3625,30 @@ class FactoryController:
             )
         except Exception:
             pass
+
+    def _resolve_agy_startup_errors(
+        self,
+        lane_id: str | None,
+        *,
+        role: str | None = None,
+        pane_id: str | None = None,
+        error_kinds: Sequence[str] | None = _RECOVERABLE_STARTUP_ERROR_KINDS,
+        resolved_by: str = "",
+    ) -> int:
+        if not lane_id:
+            return 0
+        try:
+            return int(
+                self.ledger.resolve_agy_startup_errors(
+                    lane_id=lane_id,
+                    role=role,
+                    pane_id=pane_id,
+                    error_kinds=error_kinds,
+                    resolved_by=resolved_by,
+                )
+            )
+        except Exception:
+            return 0
 
     def _agy_watch_startup_errors(self, since: float, *, include_remote: bool = True) -> list[AgyStartupErrorRecord]:
         local_host = self.fleet_config.resolved_host_name()
@@ -6297,6 +6332,23 @@ class FactoryController:
                     b_pane = orch_pane if b_role == "orch" else (build_pane if b_role == "build" else brain_pane)
                     b_model = self._expected_pane_model(lane, b_role)
                     b_st = self._pane_agy_bootstrap_status(b_pane, expected_model=b_model) if b_pane else {}
+                    pane_excerpt = ""
+                    if not b_st.get("excerpt") and b_pane and not self.dry_run:
+                        try:
+                            raw_pane = self.herdr.agent_read(b_pane, lines=40)
+                        except Exception:
+                            raw_pane = ""
+                        if isinstance(raw_pane, str) and raw_pane.strip():
+                            pane_excerpt = summarize_blocked_pane_output(raw_pane, fallback="")
+                            if not pane_excerpt:
+                                tail_lines = [ln.strip() for ln in raw_pane.splitlines() if ln.strip()]
+                                pane_excerpt = " | ".join(tail_lines[-5:])[:300]
+                    start_reason = self._last_startup_blocked_reasons.get(blocked_name, "")
+                    err_meta: dict[str, Any] = {"source": "spawn", "target": blocked_name}
+                    if pane_excerpt:
+                        err_meta["pane_excerpt"] = pane_excerpt[:300]
+                    if start_reason:
+                        err_meta["start_error"] = start_reason[:300]
                     self._record_agy_startup_error(
                         lane,
                         role=b_role,
@@ -6305,8 +6357,8 @@ class FactoryController:
                         status_dict=b_st,
                         expected_model=b_model,
                         recovered=False,
-                        excerpt=str(b_st.get("excerpt") or msg)[:500],
-                        meta={"source": "spawn", "target": blocked_name},
+                        excerpt=str(b_st.get("excerpt") or pane_excerpt or start_reason or msg)[:500],
+                        meta=err_meta,
                     )
         elif root_pane:
             if orch_pane:
@@ -6530,6 +6582,7 @@ class FactoryController:
             ),
         ]
         bootstrap_pending_panes: set[str] = set()
+        blocked_reasons: dict[str, str] = {}
         raw_stagger = os.environ.get("FACTORY_AGY_PANE_STAGGER_SECONDS")
         if raw_stagger is not None:
             stagger_s = self._env_float("FACTORY_AGY_PANE_STAGGER_SECONDS", AGY_PANE_STAGGER_SECONDS, minimum=0.0)
@@ -6550,6 +6603,7 @@ class FactoryController:
             if existing is not None:
                 if existing.get("agent_status") == "blocked" or existing.get("status") == "blocked":
                     blocked_entries.append((pane_id, name))
+                    blocked_reasons[name] = f"agent_not_ready: {name} already blocked"
                 continue
             if started_panes > 0 and stagger_s > 0:
                 time.sleep(stagger_s)
@@ -6562,8 +6616,10 @@ class FactoryController:
                 if "agy bootstrap incomplete" in err_text:
                     bootstrap_pending_panes.add(pane_id)
                     blocked_entries.append((pane_id, name))
+                    blocked_reasons[name] = str(exc).strip()[:300]
                 elif "agent_not_ready" in err_text or "blocked during startup" in err_text:
                     blocked_entries.append((pane_id, name))
+                    blocked_reasons[name] = str(exc).strip()[:300]
                 else:
                     raise
         if blocked_entries and not self.dry_run:
@@ -6588,6 +6644,10 @@ class FactoryController:
             blocked_entries = still_blocked
         self._last_startup_bootstrap_pending = {
             name for pane_id, name in blocked_entries if pane_id in bootstrap_pending_panes
+        }
+        blocked_names = {name for _pane_id, name in blocked_entries}
+        self._last_startup_blocked_reasons = {
+            name: reason for name, reason in blocked_reasons.items() if name in blocked_names and reason
         }
         blocked = [name for _pane_id, name in blocked_entries]
         return orch_pane, brain_pane, build_pane, blocked
@@ -6794,6 +6854,7 @@ class FactoryController:
             )
             reopened = False
             startup_blocked: list[str] = []
+            bootstrap_pending_names: list[str] = []
             if not all_alive and (self.dry_run or self.herdr.is_inside_herdr()):
                 resume_sessions: dict[str, str | None] = {
                     "orch": self._resolve_lane_resume_session(lane, "orch", pane_id=lane.orch_pane) if lane.lane_count == 3 else None,
@@ -6908,7 +6969,7 @@ class FactoryController:
                         self._drop_ceo_inbox_lane(lane.lane_id)
                     reopened = True
             elif all_alive and not self.dry_run and self.herdr.is_inside_herdr():
-                bootstrap_pending_names: list[str] = []
+                bootstrap_pending_names = []
                 for role_key, pid in (
                     ("orch", lane.orch_pane),
                     ("brain", lane.brain_pane),
@@ -7052,6 +7113,8 @@ class FactoryController:
                 target_handle = _lane_prompt_target(lane, nudge_target)
                 self.herdr.agent_prompt(target_handle, nudge_text, wait=False)
             if not startup_blocked:
+                if not bootstrap_pending_names:
+                    self._resolve_agy_startup_errors(lane.lane_id, resolved_by="lane_resumed")
                 (wt_path / FACTORY_DIR_NAME / "intake_questions.json").unlink(missing_ok=True)
                 self._clear_intake_tracking(lane.lane_id)
                 self._resolve_lane_alerts(lane.lane_id, resolved_by="lane_resumed")
@@ -8461,9 +8524,12 @@ class FactoryController:
                     cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
                     if meta_changed:
                         updates["pipeline_meta"] = cleaned_meta
+                    was_startup_blocked = lane.failure_category == "startup_blocked"
                     if lane.failure_category in ("startup_blocked", "permission_blocked"):
                         updates["failure_category"] = None
                     lane = self.ledger.update_lane(lane.lane_id, **updates)
+                    if was_startup_blocked or meta_changed:
+                        self._resolve_agy_startup_errors(lane.lane_id, resolved_by="blocker_cleared")
                     self._lane_idle_since.pop(lane.lane_id, None)
                     self._lane_watchdog_extensions.pop(lane.lane_id, None)
                     self._lane_progress_extensions.pop(lane.lane_id, None)
@@ -8494,9 +8560,12 @@ class FactoryController:
             cleaned_meta, meta_changed = _clear_startup_pending_meta(lane.pipeline_meta)
             if meta_changed:
                 plan_ready_updates["pipeline_meta"] = cleaned_meta
-            if lane.failure_category == "startup_blocked":
+            was_startup_blocked = lane.failure_category == "startup_blocked"
+            if was_startup_blocked:
                 plan_ready_updates["failure_category"] = None
             lane = self.ledger.update_lane(lane.lane_id, **plan_ready_updates)
+            if was_startup_blocked or meta_changed:
+                self._resolve_agy_startup_errors(lane.lane_id, resolved_by="plan_ready")
             self.ledger.record_event(
                 "stage_transition",
                 {"from_stage": "plan", "to_stage": "implement", "status": "RUN", "reason": "plan_ready"},
@@ -11296,6 +11365,12 @@ class FactoryController:
                 cur_st = new_st
                 last_unhealthy_st = new_st
                 cur_pane = new_pane
+        if new_ready:
+            self._resolve_agy_startup_errors(
+                rotated_lane.lane_id,
+                role=role,
+                resolved_by="preprompt_rotate",
+            )
         self._record_agy_startup_error(
             rotated_lane,
             role=role,
@@ -11466,6 +11541,11 @@ class FactoryController:
                     "ccpa_fallback": bool(st.get("ccpa_fallback")),
                 },
                 lane_id=lane.lane_id,
+            )
+            self._resolve_agy_startup_errors(
+                updated.lane_id,
+                role=role,
+                resolved_by="startup_auto_mode_restart",
             )
             self._record_agy_startup_error(
                 updated,
@@ -11669,6 +11749,11 @@ class FactoryController:
             },
             lane_id=lane.lane_id,
         )
+        self._resolve_agy_startup_errors(
+            updated.lane_id,
+            role=role,
+            resolved_by="startup_bootstrap_restart",
+        )
         self._record_agy_startup_error(
             updated,
             role=role,
@@ -11737,21 +11822,22 @@ class FactoryController:
             return restarted
         self._startup_auto_mode_missing_since.pop((lane.lane_id, intake_pane), None)
         self._startup_bootstrap_unhealthy_since.pop((lane.lane_id, intake_pane), None)
-        if meta.get("startup_bootstrap_pending"):
-            pending_names = {str(n) for n in (meta.get("startup_blocked_panes") or []) if n}
-            for role_prefix, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
-                if pid and pid != intake_pane and _agent_name(role_prefix, lane.lane_id) in pending_names:
-                    if not self._is_pane_agy_bootstrap_ready(pid, expected_model=self._expected_pane_model(lane, role_prefix)):
-                        restarted = self._handle_startup_auto_mode_missing(
-                            lane,
-                            role=role_prefix,
-                            pane_id=pid,
-                            meta=meta,
-                            statuses=statuses,
-                        )
-                        return restarted
-                    self._startup_auto_mode_missing_since.pop((lane.lane_id, pid), None)
-                    self._startup_bootstrap_unhealthy_since.pop((lane.lane_id, pid), None)
+        pending_names = {str(n) for n in (meta.get("startup_blocked_panes") or []) if n}
+        for role_prefix, pid in (("orch", lane.orch_pane), ("brain", lane.brain_pane), ("build", lane.build_pane)):
+            if pid and pid != intake_pane and _agent_name(role_prefix, lane.lane_id) in pending_names:
+                if pid in statuses and statuses[pid] not in ("idle", "done"):
+                    return None
+                if not self._is_pane_agy_bootstrap_ready(pid, expected_model=self._expected_pane_model(lane, role_prefix)):
+                    restarted = self._handle_startup_auto_mode_missing(
+                        lane,
+                        role=role_prefix,
+                        pane_id=pid,
+                        meta=meta,
+                        statuses=statuses,
+                    )
+                    return restarted
+                self._startup_auto_mode_missing_since.pop((lane.lane_id, pid), None)
+                self._startup_bootstrap_unhealthy_since.pop((lane.lane_id, pid), None)
         max_attempts = self._env_int("FACTORY_STARTUP_RECOVERY_MAX_ATTEMPTS", STARTUP_RECOVERY_MAX_ATTEMPTS, minimum=1)
         cooldown_s = self._env_float("FACTORY_STARTUP_RECOVERY_COOLDOWN_SECONDS", STARTUP_RECOVERY_COOLDOWN_SECONDS, minimum=0.0)
         attempts = int(meta.get("startup_recovery_attempts") or 0)
@@ -11847,6 +11933,11 @@ class FactoryController:
                 pane_id=lead_pane,
             )
         self._resolve_lane_alerts(lane.lane_id, resolved_by="startup_recovered")
+        resolved_startup_errors = self._resolve_agy_startup_errors(
+            lane.lane_id,
+            error_kinds=_RECOVERABLE_STARTUP_ERROR_KINDS,
+            resolved_by="startup_blocked_recovered",
+        )
         self.ledger.record_event(
             "startup_blocked_recovered",
             {
@@ -11856,6 +11947,8 @@ class FactoryController:
                 "pane_id": lead_pane,
                 "target": target_name,
                 "attempts": attempts + 1,
+                "recovered_panes": sorted(pending_names),
+                "resolved_startup_errors": resolved_startup_errors,
             },
             lane_id=lane.lane_id,
         )

@@ -1275,6 +1275,80 @@ class TestHerdrAppBackend(unittest.TestCase):
             with self.assertRaisesRegex(HerdrError, "agent_not_ready.*blocked during startup"):
                 self.backend._wait_for_agent_ready("brain-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
 
+    def test_wait_for_agent_ready_agy164_chrome_trust_kind_and_summary(self) -> None:
+        polls = iter(
+            [
+                {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"},
+                {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"},
+                {"address": "t4", "status": {"app": "antigravity", "state": "idle"}, "state": "live"},
+            ]
+        )
+        chrome = (
+            "╭──────────────────────────╮\n"
+            "┃ AGY 1.6.4 Promo          ┃\n"
+            "╰──────────────────────────╯\n"
+            "❯\n"
+            "repo | [insert] | 0k/1048k\n"
+            "? for shortcuts\n"
+        )
+
+        def fake_chrome_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {"ok": True, "result": next(polls)}
+            if argv == ["read", "--lines", "40", "t4"]:
+                return chrome
+            return {"ok": True}
+
+        clock_chrome = iter([0.0, 0.0, 0.0, 3.0, 3.0, 4.0, 4.0, 4.0])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_chrome_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_chrome, 4.0)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            self.backend._wait_for_agent_ready("build-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
+        def fake_trust_kind_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {
+                    "ok": True,
+                    "result": {"address": "t4", "status": {"app": "antigravity", "state": "blocked", "kind": "trust"}, "state": "live"},
+                }
+            raise AssertionError("hc read should not be called for kind=trust")
+
+        clock_trust_kind = iter([0.0, 0.0, 0.0, 2.5, 2.5])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_trust_kind_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_trust_kind, 2.5)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            with self.assertRaisesRegex(HerdrError, r"agent_not_ready: build-1 blocked during startup"):
+                self.backend._wait_for_agent_ready("build-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
+        trust_prompt = (
+            "Do you trust the contents of this project?\n"
+            "❯ Yes, I trust this folder\n"
+            "↑/↓ navigate · enter confirm\n"
+        )
+
+        def fake_trust_summary_hc(argv: list[str], *, timeout: float | None = 30.0, parse_json: bool = True) -> Any:
+            if argv == ["get", "--json", "t4"]:
+                return {"ok": True, "result": {"address": "t4", "status": {"app": "antigravity", "state": "blocked"}, "state": "live"}}
+            if argv == ["read", "--lines", "40", "t4"]:
+                return trust_prompt
+            return {"ok": True}
+
+        clock_summary = iter([0.0, 0.0, 0.0, 2.5, 2.5])
+        with (
+            mock.patch.object(self.backend, "_hc", side_effect=fake_trust_summary_hc),
+            mock.patch.object(herdr_backends.time, "monotonic", side_effect=lambda: next(clock_summary, 2.5)),
+            mock.patch.object(herdr_backends.time, "sleep", return_value=None),
+        ):
+            with self.assertRaisesRegex(
+                HerdrError,
+                r"agent_not_ready: build-1 blocked during startup \(Do you trust the contents of this project\?",
+            ):
+                self.backend._wait_for_agent_ready("build-1", "t4", 30000, blocked_grace_s=2.0, non_genuine_blocked_grace_s=10.0)
+
     def test_wait_for_agent_ready_fails_safe_when_non_genuine_banner_never_settles(self) -> None:
         banner = "Auto is now the default agent mode\nesc to dismiss\n0/1048k\n"
 

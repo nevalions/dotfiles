@@ -3010,7 +3010,7 @@ class HerdrAppBackend(HerdrBackend):
                 if blocked_since is None:
                     blocked_since = now
                 if now - blocked_since >= eff_blocked_grace_s:
-                    if str(kind or "").strip().lower() == "permission":
+                    if str(kind or "").strip().lower() in ("permission", "trust"):
                         raise HerdrError(f"agent_not_ready: {name} blocked during startup")
                     raw_out: Any = None
                     try:
@@ -3019,8 +3019,11 @@ class HerdrAppBackend(HerdrBackend):
                         raw_out = None
                     if not isinstance(raw_out, str) or not raw_out.strip():
                         raise HerdrError(f"agent_not_ready: {name} blocked during startup")
-                    if summarize_blocked_pane_output(raw_out, fallback=""):
-                        raise HerdrError(f"agent_not_ready: {name} blocked during startup")
+                    blocked_summary = summarize_blocked_pane_output(raw_out, fallback="")
+                    if blocked_summary:
+                        raise HerdrError(
+                            f"agent_not_ready: {name} blocked during startup ({blocked_summary[:120]})"
+                        )
                     if now - blocked_since >= eff_non_genuine_grace_s:
                         raise HerdrError(f"agent_not_ready: {name} blocked during startup")
             elif status is not None:

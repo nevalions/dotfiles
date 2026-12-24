@@ -295,6 +295,36 @@ class TestSpinnerOnlyFooterExclusion(unittest.TestCase):
         self.assertIn("Do you trust the contents of this project?", summary)
         self.assertIn("Yes, I trust this folder", summary)
 
+    def test_agy16_chrome_lines_excluded_and_prompts_preserved(self) -> None:
+        chrome = "\n".join(
+            [
+                "╭────────────────────────────╮",
+                "┃ Promo banner text          ┃",
+                "╰────────────────────────────╯",
+                "━━━━━━━━━━━━━━━━━━━━",
+                "❯",
+                "›",
+                "factory | Gemini Helium (High) | [auto]",
+                "dev | [insert] | 0k/1048k",
+                "dev | [normal] | 12.5k/1048k | Σ 12k | ↻ 4h",
+                "5h [██░░] 10%",
+                "7d [████] 50%",
+                "? for shortcuts",
+                "esc to cancel",
+                "accept edits on",
+                "bypass permissions",
+                "[hc] incomplete: older output may be missing",
+            ]
+        )
+        self.assertEqual(summarize_blocked_pane_output(chrome, fallback=""), "")
+        self.assertEqual(summarize_blocked_pane_output("──\n>\n[hc] foo", fallback="fallback"), "fallback")
+
+        trust = "Do you trust the contents of this project?\n❯ Yes, I trust this folder\n"
+        self.assertIn("Yes, I trust this folder", summarize_blocked_pane_output(trust, fallback=""))
+        perm = "Requesting permission for:\nRun this command?\n"
+        self.assertIn("Requesting permission for:", summarize_blocked_pane_output(perm, fallback=""))
+        self.assertIn("Run this command?", summarize_blocked_pane_output(perm, fallback=""))
+
 
 if __name__ == "__main__":
     unittest.main()

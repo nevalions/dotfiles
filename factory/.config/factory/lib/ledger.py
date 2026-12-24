@@ -4505,6 +4505,71 @@ class FactoryLedger:
         assert row is not None
         return self._row_to_agy_startup_error(row)
 
+    def resolve_agy_startup_errors(
+        self,
+        *,
+        lane_id: str | None = None,
+        role: str | None = None,
+        pane_id: str | None = None,
+        error_kinds: Sequence[str] | None = None,
+        resolved_by: str = "",
+        now: float | None = None,
+    ) -> int:
+        if self.read_only or not (lane_id or role or pane_id):
+            return 0
+        clauses = ["recovered = 0"]
+        params: list[Any] = []
+        if lane_id:
+            clauses.append("lane_id = ?")
+            params.append(str(lane_id))
+        if role:
+            clauses.append("role = ?")
+            params.append(str(role))
+        if pane_id:
+            clauses.append("pane_id = ?")
+            params.append(str(pane_id))
+        if error_kinds is not None:
+            kinds = [str(k).strip() for k in error_kinds if str(k).strip()]
+            if not kinds:
+                return 0
+            placeholders = ", ".join("?" for _ in kinds)
+            clauses.append(f"error_kind IN ({placeholders})")
+            params.extend(kinds)
+        ts = time.time() if now is None else float(now)
+        resolved_label = str(resolved_by or "").strip()
+        where = " AND ".join(clauses)
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT error_id, resolved_at, meta_json FROM agy_startup_errors WHERE {where}",
+                    params,
+                ).fetchall()
+                if not rows:
+                    return 0
+                for row in rows:
+                    new_resolved_at = row["resolved_at"] if row["resolved_at"] is not None else ts
+                    if resolved_label:
+                        try:
+                            meta = json.loads(row["meta_json"] or "{}")
+                            if not isinstance(meta, dict):
+                                meta = {}
+                        except (TypeError, ValueError):
+                            meta = {}
+                        meta["resolved_by"] = resolved_label
+                        new_meta_json = json.dumps(meta, sort_keys=True, ensure_ascii=False)
+                        conn.execute(
+                            "UPDATE agy_startup_errors SET recovered = 1, resolved_at = ?, meta_json = ? WHERE error_id = ?",
+                            (new_resolved_at, new_meta_json, row["error_id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE agy_startup_errors SET recovered = 1, resolved_at = ? WHERE error_id = ?",
+                            (new_resolved_at, row["error_id"]),
+                        )
+                return len(rows)
+        except sqlite3.OperationalError:
+            return 0
+
     def list_agy_startup_errors(
         self,
         *,

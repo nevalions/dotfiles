@@ -264,7 +264,7 @@ def attention_key(item: AttentionItem) -> str:
 
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_DIVIDER_CHARS = frozenset("─═-_=·")
+_DIVIDER_CHARS = frozenset("─━═▀▄╭╮╰╯│┃├┤┬┴┼-_=·•")
 
 _SPINNER_BRAILLE_LO = "\u2800"
 _SPINNER_BRAILLE_HI = "\u28ff"
@@ -315,11 +315,27 @@ _AGY_TRUST_OR_QUESTION_MARKERS = (
 _AGY_NON_BLOCKER_CHROME_MARKERS = (
     "auto is now the default agent mode",
     "esc to dismiss",
+    "esc to cancel",
+    "? for shortcuts",
     "auto mode: edits & safe commands auto-approved",
+    "accept edits",
+    "bypass permissions",
     "shift+tab to cycle",
 )
 
-_AGY_CONTEXT_COUNTER_RE = re.compile(r"^\d+/\d+[kKmM]?$")
+_AGY_CONTEXT_COUNTER_RE = re.compile(r"^\d+(?:\.\d+)?[kKmM]?/\d+(?:\.\d+)?[kKmM]?$")
+_AGY_CHROME_STATUS_RE = re.compile(
+    r"(?:"
+    r"^\s*┃"
+    r"|\|\s*(?:\[(?:auto|edits|accept-edits|plan|default|normal|insert)\]|(?:gemini|orchestrator)\b|sub:\d+|tasks:\d+|err\b)"
+    r"|\b\d+(?:\.\d+)?[kKmM]/\d+(?:\.\d+)?[kKmM]\b"
+    r"|Σ\s*\d+(?:\.\d+)?[kKmM]\b"
+    r"|↻\s*\d+[dhms]"
+    r"|\b[57][hd]\s*\["
+    r"|^\s*\[hc\]\s+incomplete\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _clean(text: Any) -> str:
@@ -350,6 +366,8 @@ def is_spinner_or_status_line(text: Any) -> bool:
         return False
     if _AGY_CONTEXT_COUNTER_RE.match(line):
         return True
+    if _AGY_CHROME_STATUS_RE.search(line):
+        return True
     return any(marker in lowered for marker in _AGY_NON_BLOCKER_CHROME_MARKERS)
 
 
@@ -368,7 +386,7 @@ def summarize_blocked_pane_output(
         if not line or set(line) <= _DIVIDER_CHARS:
             continue
         lower = line.lower()
-        if line == ">" or line.startswith("[hc] ") or line.startswith("[░") or " | gemini " in lower:
+        if line in (">", "❯", "›") or line.startswith("[hc] ") or line.startswith("[░") or " | gemini " in lower:
             continue
         if "ctrl+o to expand" in lower or lower.startswith("factory | "):
             continue

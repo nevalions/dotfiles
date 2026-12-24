@@ -16279,6 +16279,235 @@ class TestStartupBlockedRecovery(unittest.TestCase):
             events = fresh_ledger.list_events(lane_id=lane.lane_id)
             self.assertTrue(any(e.kind == "startup_blocked_recovered" for e in events))
 
+    def test_build_startup_blocked_waits_for_build_readiness_and_resolves_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-build-sb-resolve-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+            herdr.calls.clear()
+
+            orig_start = herdr.agent_start
+
+            def fail_build_start(name: str, kind: str, pane_id: str, args: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+                if name.startswith("build-"):
+                    raise HerdrError(f"agent_not_ready: {name} blocked during startup (Do you trust this project?)")
+                return orig_start(name, kind=kind, pane_id=pane_id, args=args, **kwargs)
+
+            with (
+                mock.patch.object(herdr, "agent_start", side_effect=fail_build_start),
+                mock.patch.object(
+                    herdr,
+                    "agent_read",
+                    return_value="Do you trust the contents of this project?\n❯ Yes, I trust this folder\n",
+                ),
+            ):
+                lane = ctl.spawn(repo, "ci-16d", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+
+            self.assertEqual(lane.status, "NEEDS_USER")
+            self.assertEqual(lane.failure_category, "startup_blocked")
+            meta = lane.pipeline_meta or {}
+            self.assertIn(f"build-{lane.lane_id}", meta.get("startup_blocked_panes") or [])
+            self.assertFalse(meta.get("startup_bootstrap_pending"))
+
+            errs = ledger.list_agy_startup_errors(lane_id=lane.lane_id)
+            self.assertEqual(len(errs), 1)
+            self.assertEqual(errs[0].role, "build")
+            self.assertEqual(errs[0].error_kind, "startup_blocked")
+            self.assertFalse(errs[0].recovered)
+            self.assertIn("Do you trust this project?", errs[0].excerpt)
+            self.assertEqual(errs[0].meta.get("start_error"), f"agent_not_ready: build-{lane.lane_id} blocked during startup (Do you trust this project?)")
+
+            ledger.record_agy_startup_error(
+                error_kind="eligibility_permanent",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id=lane.lane_id,
+                role="build",
+                recovered=False,
+                excerpt="permanent eligibility error",
+            )
+
+            herdr.calls.clear()
+            waited_status = ctl.process_lane(
+                lane,
+                agent_statuses={lane.brain_pane: "idle", lane.build_pane: "starting"},
+            )
+            self.assertEqual(waited_status.status, "NEEDS_USER")
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+
+            with mock.patch.object(
+                ctl,
+                "_is_pane_agy_bootstrap_ready",
+                side_effect=lambda pid, expected_model=None: pid != lane.build_pane,
+            ):
+                waited_bootstrap = ctl.process_lane(
+                    waited_status,
+                    agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"},
+                )
+            self.assertEqual([c for c in herdr.calls if c[0] == "agent_prompt"], [])
+            self.assertEqual(waited_bootstrap.status, "NEEDS_USER")
+
+            with mock.patch.object(ctl, "_is_pane_agy_bootstrap_ready", return_value=True):
+                recovered = ctl.process_lane(
+                    waited_bootstrap,
+                    agent_statuses={lane.brain_pane: "idle", lane.build_pane: "idle"},
+                )
+
+            self.assertEqual(recovered.status, "RUN")
+            self.assertIsNone(recovered.failure_category)
+            prompts = [c for c in herdr.calls if c[0] == "agent_prompt"]
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(prompts[0][1][0], f"brain-{lane.lane_id}")
+
+            rec_events = ledger.list_events(lane_id=lane.lane_id, kind="startup_blocked_recovered")
+            self.assertEqual(len(rec_events), 1)
+            self.assertEqual(rec_events[0].payload.get("recovered_panes"), [f"build-{lane.lane_id}"])
+            self.assertEqual(rec_events[0].payload.get("resolved_startup_errors"), 1)
+
+            after_errs = {e.error_kind: e for e in ledger.list_agy_startup_errors(lane_id=lane.lane_id)}
+            self.assertTrue(after_errs["startup_blocked"].recovered)
+            self.assertIsNotNone(after_errs["startup_blocked"].resolved_at)
+            self.assertEqual(after_errs["startup_blocked"].meta.get("resolved_by"), "startup_blocked_recovered")
+            self.assertEqual(after_errs["startup_blocked"].meta.get("source"), "spawn")
+            self.assertFalse(after_errs["eligibility_permanent"].recovered)
+
+    def test_resolve_agy_startup_errors_guards_and_clear_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-resolve-guards-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            wt_dir = base / "worktrees"
+            self._init_disposable_repo(repo)
+            ctl, ledger, herdr = self._make_ctl(base)
+            ctl.up(hq_cwd=base / "hq")
+
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id="scope-lane",
+                role="build",
+                recovered=False,
+                excerpt="blocked",
+                meta={"source": "spawn"},
+            )
+            self.assertEqual(ledger.resolve_agy_startup_errors(resolved_by="empty_scope"), 0)
+            self.assertEqual(ledger.list_agy_startup_errors(lane_id="scope-lane", unrecovered_only=True).__len__(), 1)
+
+            ro_ledger = FactoryLedger(db_path=ledger.db_path, read_only=True)
+            self.assertEqual(ro_ledger.resolve_agy_startup_errors(lane_id="scope-lane", resolved_by="ro"), 0)
+
+            missing_db = base / "missing.db"
+            missing_ledger = FactoryLedger(db_path=missing_db)
+            with missing_ledger._connect() as conn:
+                conn.execute("DROP TABLE agy_startup_errors")
+            self.assertEqual(missing_ledger.resolve_agy_startup_errors(lane_id="scope-lane", resolved_by="nomig"), 0)
+
+            lane_bc = ctl.spawn(repo, "bc-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            lane_bc = ledger.update_lane(
+                lane_bc.lane_id,
+                status="NEEDS_USER",
+                failure_category="startup_blocked",
+                blocker_summary="Startup prompt blocked",
+            )
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id=lane_bc.lane_id,
+                role="brain",
+                recovered=False,
+                excerpt="blocked",
+                meta={"source": "spawn"},
+            )
+            ctl.process_lane(lane_bc, agent_statuses={lane_bc.brain_pane: "working", lane_bc.build_pane: "idle"})
+            bc_err = ledger.list_agy_startup_errors(lane_id=lane_bc.lane_id)[0]
+            self.assertTrue(bc_err.recovered)
+            self.assertEqual(bc_err.meta.get("resolved_by"), "blocker_cleared")
+
+            lane_pr = ctl.spawn(repo, "pr-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            lane_pr = ledger.update_lane(
+                lane_pr.lane_id,
+                status="NEEDS_USER",
+                failure_category="startup_blocked",
+                blocker_summary="Startup prompt blocked",
+            )
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id=lane_pr.lane_id,
+                role="build",
+                recovered=False,
+                excerpt="blocked",
+                meta={"source": "spawn"},
+            )
+            (Path(lane_pr.worktree_path) / ".factory" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            ctl.process_lane(lane_pr, agent_statuses={lane_pr.brain_pane: "idle", lane_pr.build_pane: "idle"})
+            pr_err = ledger.list_agy_startup_errors(lane_id=lane_pr.lane_id)[0]
+            self.assertTrue(pr_err.recovered)
+            self.assertEqual(pr_err.meta.get("resolved_by"), "plan_ready")
+
+            lane_rs = ctl.spawn(repo, "rs-1", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            lane_rs = ledger.update_lane(
+                lane_rs.lane_id,
+                status="NEEDS_USER",
+                failure_category="startup_blocked",
+                blocker_summary="Startup prompt blocked",
+            )
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id=lane_rs.lane_id,
+                role="build",
+                recovered=False,
+                excerpt="blocked",
+                meta={"source": "spawn"},
+            )
+            ctl.resume(lane_rs.lane_id)
+            rs_err = ledger.list_agy_startup_errors(lane_id=lane_rs.lane_id)[0]
+            self.assertTrue(rs_err.recovered)
+            self.assertEqual(rs_err.meta.get("resolved_by"), "lane_resumed")
+
+            lane_rs_fail = ctl.spawn(repo, "rs-2", title="temp", lanes_opt="2", worktree_base_dir=wt_dir)
+            lane_rs_fail = ledger.update_lane(
+                lane_rs_fail.lane_id,
+                status="NEEDS_USER",
+                failure_category="startup_blocked",
+                blocker_summary="Startup prompt blocked",
+            )
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id=lane_rs_fail.lane_id,
+                role="build",
+                recovered=False,
+                excerpt="blocked",
+                meta={"source": "spawn"},
+            )
+            live_agents = [
+                {"pane_id": lane_rs_fail.brain_pane, "name": f"brain-{lane_rs_fail.lane_id}", "status": "idle"},
+                {"pane_id": lane_rs_fail.build_pane, "name": f"build-{lane_rs_fail.lane_id}", "status": "idle"},
+            ]
+            ctl_live, _ledger_live, herdr_live = self._make_ctl(base, herdr=herdr, dry_run=False)
+            with (
+                mock.patch.object(herdr_live, "is_inside_herdr", return_value=True),
+                mock.patch.object(herdr_live, "agent_list", return_value=live_agents),
+                mock.patch.object(
+                    ctl_live,
+                    "_pane_agy_bootstrap_status",
+                    return_value={"log_readable": True, "ready": False, "model_permanently_failed": True},
+                ),
+                mock.patch.object(ctl_live, "_rotate_pane", side_effect=lambda l, _r, **k: (l, False)),
+            ):
+                ctl_live.resume(lane_rs_fail.lane_id)
+            rs_fail_errs = ledger.list_agy_startup_errors(lane_id=lane_rs_fail.lane_id)
+            self.assertTrue(all(not e.recovered for e in rs_fail_errs))
+
     def test_legacy_await_intake_startup_blocked_recovers_without_meta(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-startup-legacy-") as td:
             base = Path(td)

@@ -1616,6 +1616,119 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(res_clean_perm["failed_checks"], ["cli_log_markers"])
             self.assertFalse(res_clean_perm["checks"]["cli_log_markers"]["network_induced"])
 
+    def test_resolved_startup_blocked_error_does_not_trigger_post_upgrade_bead(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-watch-resolved-sb-") as td:
+            root = Path(td)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            repo = root / "dotfiles"
+            repo.mkdir()
+
+            now_val = [20_000.0]
+            current_ver = ["1.6.3"]
+            created_calls: list[dict[str, object]] = []
+
+            def fake_smoke(**kwargs):
+                ver = current_ver[0]
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "host": kwargs.get("host_name") or "bay-claw",
+                    "version": ver,
+                    "failed_checks": [],
+                    "warn_checks": [],
+                    "summary": f"agy {ver}: ok",
+                }
+
+            def fake_create(repo_root, title, **kwargs):
+                created_calls.append({"title": title, **kwargs})
+                return BeadIssue(id=f"dotfiles-sb-{len(created_calls)}", title=title, status="open", priority=kwargs.get("priority", 1))
+
+            watcher = aw_mod.AgyWatcher(
+                ledger,
+                host_name="bay-claw",
+                local_version_fn=lambda: current_ver[0],
+                local_smoke_fn=fake_smoke,
+                list_open_beads_fn=lambda _r: ([], None),
+                create_bead_fn=fake_create,
+                dolt_push_fn=lambda _r: True,
+                now_fn=lambda: now_val[0],
+            )
+            cfg = aw_mod.AgyWatchConfig(
+                enabled=True,
+                mode="auto_fix",
+                dotfiles_repo=str(repo),
+                check_upstream=False,
+                check_fleet=False,
+                startup_error_window_s=3600.0,
+                startup_error_unrecovered_threshold=1,
+                startup_error_burst_threshold=3,
+                startup_error_post_upgrade_burst_threshold=2,
+            )
+
+            watcher.tick(cfg_override=cfg, force=True)
+            now_val[0] += 400.0
+            current_ver[0] = "1.6.4"
+            watcher.tick(cfg_override=cfg)
+
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id="ci-images-ci-16d",
+                role="build",
+                expected_model="gemini-helium-high",
+                recovered=False,
+                excerpt="Startup prompt blocked build",
+                now=now_val[0] + 10.0,
+            )
+            resolved_n = ledger.resolve_agy_startup_errors(
+                lane_id="ci-images-ci-16d",
+                error_kinds=("startup_blocked",),
+                resolved_by="startup_blocked_recovered",
+                now=now_val[0] + 11.0,
+            )
+            self.assertEqual(resolved_n, 1)
+
+            now_val[0] += 400.0
+            r_resolved = watcher.tick(cfg_override=cfg)
+            self.assertEqual(created_calls, [])
+            self.assertEqual(r_resolved["startup_error_alerts"], [])
+
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id="lane-burst-2",
+                role="build",
+                expected_model="gemini-helium-high",
+                recovered=True,
+                excerpt="Recovered burst 2",
+                now=now_val[0] + 5.0,
+            )
+            now_val[0] += 400.0
+            r_burst = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 1)
+            self.assertEqual(len(r_burst["startup_error_alerts"]), 1)
+
+            now_val[0] += 400.0
+            watcher.tick(cfg_override=cfg)
+
+            ledger.record_agy_startup_error(
+                error_kind="startup_blocked",
+                machine="bay-claw",
+                agy_version="1.6.4",
+                lane_id="lane-unrec",
+                role="build",
+                expected_model="gemini-helium-high",
+                recovered=False,
+                excerpt="Genuine unrecovered prompt",
+                now=now_val[0] + 5.0,
+            )
+            now_val[0] += 400.0
+            r_unrec = watcher.tick(cfg_override=cfg)
+            self.assertEqual(len(created_calls), 2)
+            self.assertEqual(r_unrec["beads_created"][0]["unrecovered_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
