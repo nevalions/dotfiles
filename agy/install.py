@@ -12,6 +12,7 @@ import tempfile
 
 DEFAULT_SETTINGS: dict[str, object] = {
     "editorMode": "vim",
+    "vimInsertFirst": True,
     "altScreenMode": "always",
 }
 

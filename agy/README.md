@@ -17,12 +17,12 @@ This links `~/.gemini/antigravity-cli/statusline.py` without folding
 directories (`brain/`, `conversations/`, `daemon/`, `settings.json`) remain
 outside the repository.
 
-Merge tracked non-secret defaults (`"editorMode": "vim"`, `"altScreenMode": "always"`)
-into `~/.gemini/antigravity-cli/settings.json` and Vim Insert-mode submit
-bindings (`vim.insert.insert_newline` without `"enter"`, `vim.insert.submit`
-including `"enter"`, keeping `Shift+Enter`, `Alt+Enter`, and `Ctrl+J` for
-newlines) into `~/.gemini/antigravity-cli/keybindings.json` without
-overwriting existing keys:
+Merge tracked non-secret defaults (`"editorMode": "vim"`, `"vimInsertFirst": true`,
+`"altScreenMode": "always"`) into `~/.gemini/antigravity-cli/settings.json` and
+Vim Insert-mode submit bindings (`vim.insert.insert_newline` without `"enter"`,
+`vim.insert.submit` including `"enter"`, keeping `Shift+Enter`, `Alt+Enter`,
+and `Ctrl+J` for newlines) into `~/.gemini/antigravity-cli/keybindings.json`
+without overwriting existing keys:
 
 ```sh
 python3 agy/install.py

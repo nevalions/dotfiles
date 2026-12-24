@@ -6943,7 +6943,7 @@ class TestFleetSyncDotfiles(unittest.TestCase):
             self.assertTrue(agy_settings.is_file())
             self.assertEqual(
                 json.loads(agy_settings.read_text(encoding="utf-8")),
-                {"editorMode": "vim", "altScreenMode": "always"},
+                {"editorMode": "vim", "vimInsertFirst": True, "altScreenMode": "always"},
             )
             agy_keybindings = home / ".gemini/antigravity-cli/keybindings.json"
             self.assertTrue(agy_keybindings.is_file())

@@ -30,17 +30,17 @@ class AgyInstallTests(unittest.TestCase):
             home = Path(tmp)
             ok, changed, _msg = inst.merge_settings(home, check=True)
             self.assertTrue(ok)
-            self.assertEqual(changed, ["editorMode", "altScreenMode"])
+            self.assertEqual(changed, ["editorMode", "vimInsertFirst", "altScreenMode"])
             settings = home / ".gemini/antigravity-cli/settings.json"
             self.assertFalse(settings.exists())
 
             ok, changed, _msg = inst.merge_settings(home, check=False)
             self.assertTrue(ok)
-            self.assertEqual(changed, ["editorMode", "altScreenMode"])
+            self.assertEqual(changed, ["editorMode", "vimInsertFirst", "altScreenMode"])
             self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
             self.assertEqual(
                 json.loads(settings.read_text(encoding="utf-8")),
-                {"editorMode": "vim", "altScreenMode": "always"},
+                {"editorMode": "vim", "vimInsertFirst": True, "altScreenMode": "always"},
             )
 
     def test_merges_without_overwriting_existing_keys_or_mode(self) -> None:
@@ -49,7 +49,14 @@ class AgyInstallTests(unittest.TestCase):
             settings = home / ".gemini/antigravity-cli/settings.json"
             settings.parent.mkdir(parents=True, exist_ok=True)
             settings.write_text(
-                json.dumps({"model": "Gemini Helium", "altScreenMode": "default"}) + "\n",
+                json.dumps(
+                    {
+                        "model": "Gemini Helium",
+                        "vimInsertFirst": False,
+                        "altScreenMode": "default",
+                    }
+                )
+                + "\n",
                 encoding="utf-8",
             )
             settings.chmod(0o640)
@@ -60,7 +67,12 @@ class AgyInstallTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o640)
             self.assertEqual(
                 json.loads(settings.read_text(encoding="utf-8")),
-                {"model": "Gemini Helium", "altScreenMode": "default", "editorMode": "vim"},
+                {
+                    "model": "Gemini Helium",
+                    "vimInsertFirst": False,
+                    "altScreenMode": "default",
+                    "editorMode": "vim",
+                },
             )
 
     def test_rejects_corrupt_json_without_overwriting(self) -> None:
