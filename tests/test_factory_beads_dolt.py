@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -977,6 +978,347 @@ class TestBeadsPythonHooksDiagnostics(unittest.TestCase):
             controller_mod._append_corrupted_python_hook_hint(self.repo, "clean error"),
             "clean error",
         )
+
+
+class TestReadOnlySandboxSupport(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.repo = self.tmp_path / "repo"
+        self.repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(self.repo), capture_output=True, text=True, check=True)
+        self._locked_dirs: list[tuple[Path, list[Path]]] = []
+
+    def tearDown(self) -> None:
+        for d, files in reversed(self._locked_dirs):
+            if d.exists():
+                d.chmod(0o755)
+            for f in files:
+                if f.exists():
+                    f.chmod(0o644)
+        self._tmp.cleanup()
+
+    def _lock_dir(self, directory: Path) -> list[Path]:
+        files = [p for p in directory.iterdir() if p.is_file()]
+        for f in files:
+            f.chmod(0o444)
+        directory.chmod(0o555)
+        self._locked_dirs.append((directory, files))
+        return files
+
+    def _seed_wal_ledger(self, db_dir: Path) -> Path:
+        db_dir.mkdir(parents=True, exist_ok=True)
+        db_path = db_dir / "state.db"
+        ledger = FactoryLedger(db_path=db_path)
+        ledger.create_lane(
+            lane_id="repo-inh",
+            issue_id="repo-inh",
+            repo_root=str(self.repo.resolve()),
+            repo_name="repo",
+            worktree_path=str(self.repo.resolve()),
+            branch="factory/repo-inh",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="local_squash_no_ci",
+            lane_count=2,
+            builder_model="gemini-helium-high",
+        )
+        ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:TestAlert:monitoring:pod-1",
+            source_type="alert",
+            cluster="bay",
+            repo_name="repo",
+            repo_root=str(self.repo.resolve()),
+            title="TestAlert",
+            severity="warning",
+            bead_id="repo-inh",
+        )
+        ledger.create_release(
+            release_id="rel-1",
+            repo_root=str(self.repo.resolve()),
+            repo_name="repo",
+            commit_sha="deadbeef1234",
+            status="deployed",
+            ci_state="success",
+        )
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+        for sidecar in (db_dir / "state.db-shm", db_dir / "state.db-wal"):
+            if sidecar.exists():
+                sidecar.unlink()
+        return db_path
+
+    def test_ledger_readonly_wal_in_ro_dir_falls_back_to_immutable(self) -> None:
+        ro_dir = self.tmp_path / "ro-db"
+        db_path = self._seed_wal_ledger(ro_dir)
+        self._lock_dir(ro_dir)
+        before_entries = sorted(p.name for p in ro_dir.iterdir())
+
+        ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+        lanes = ro_ledger.list_lanes(active_only=True)
+        self.assertEqual([ln.lane_id for ln in lanes], ["repo-inh"])
+        self.assertEqual(sorted(p.name for p in ro_dir.iterdir()), before_entries)
+        self.assertFalse((ro_dir / "state.db-shm").exists())
+
+    def test_ledger_readonly_live_wal_visibility_on_writable_dir(self) -> None:
+        rw_dir = self.tmp_path / "rw-db"
+        db_path = self._seed_wal_ledger(rw_dir)
+        ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+        self.assertEqual(len(ro_ledger.list_lanes(active_only=True)), 1)
+
+        rw_conn = sqlite3.connect(str(db_path), timeout=5.0)
+        try:
+            rw_conn.execute("PRAGMA journal_mode=WAL")
+            rw_conn.execute(
+                """
+                INSERT INTO lanes (
+                    lane_id, issue_id, repo_root, repo_name, worktree_path, branch,
+                    base_branch, base_sha, delivery_mode, delivery_style, lane_count,
+                    builder_model, stage, status, created_at, updated_at
+                ) VALUES ('repo-2', 'repo-2', ?, 'repo', ?, 'factory/repo-2',
+                    'main', 'abc123', 'deliver', 'local_squash_no_ci', 1,
+                    'gemini-helium-high', 'IMPLEMENT', 'active', 9999999999.0, 9999999999.0)
+                """,
+                (str(self.repo.resolve()), str(self.repo.resolve())),
+            )
+            rw_conn.commit()
+            self.assertEqual([ln.lane_id for ln in ro_ledger.list_lanes(active_only=True)], ["repo-inh", "repo-2"])
+        finally:
+            rw_conn.close()
+
+    def test_ledger_readonly_non_readonly_error_is_not_swallowed(self) -> None:
+        rw_dir = self.tmp_path / "err-db"
+        db_path = self._seed_wal_ledger(rw_dir)
+        ro_ledger = FactoryLedger(db_path=db_path, read_only=True)
+        seen_uris: list[str] = []
+        real_connect = sqlite3.connect
+
+        def fake_connect(database: str, *args: object, **kwargs: object) -> sqlite3.Connection:
+            seen_uris.append(database)
+            if "immutable=1" in database:
+                return real_connect(database, *args, **kwargs)
+            raise sqlite3.OperationalError("database is locked")
+
+        with mock.patch("lib.ledger.sqlite3.connect", side_effect=fake_connect):
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                with ro_ledger._connect():
+                    pass
+        self.assertIn("database is locked", str(ctx.exception))
+        self.assertEqual(len(seen_uris), 1)
+        self.assertNotIn("immutable=1", seen_uris[0])
+
+    def test_run_bd_readonly_proactive_and_reactive_dolt_root_fallback(self) -> None:
+        ro_home = self.tmp_path / "ro-home"
+        ro_home.mkdir()
+        self._lock_dir(ro_home)
+        captured_temp_dirs: list[Path] = []
+
+        def fake_run_proactive(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env")
+            self.assertIsInstance(env, dict)
+            dolt_root = Path(str(env["DOLT_ROOT_PATH"]))
+            self.assertTrue(dolt_root.is_dir())
+            captured_temp_dirs.append(dolt_root)
+            return _make_cp(cmd, returncode=0, stdout="[]")
+
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(ro_home)}, clear=False),
+            mock.patch.object(Path, "home", return_value=ro_home),
+        ):
+            os.environ.pop("DOLT_ROOT_PATH", None)
+            proc = beads_mod._run_bd_readonly(self.repo, ["list", "--json"], timeout=10.0, run_fn=fake_run_proactive)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(captured_temp_dirs), 1)
+        self.assertFalse(captured_temp_dirs[0].exists())
+
+        calls: list[dict[str, object]] = []
+        reactive_dirs: list[Path] = []
+
+        def fake_run_reactive(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(dict(kwargs))
+            if len(calls) == 1:
+                self.assertNotIn("env", kwargs)
+                return _make_cp(
+                    cmd,
+                    returncode=1,
+                    stderr="failed to load database configuration: mkdir /home/linroot/.dolt: read-only file system",
+                )
+            env = kwargs.get("env")
+            self.assertIsInstance(env, dict)
+            dolt_root = Path(str(env["DOLT_ROOT_PATH"]))
+            self.assertTrue(dolt_root.is_dir())
+            reactive_dirs.append(dolt_root)
+            return _make_cp(cmd, returncode=0, stdout="[]")
+
+        with (
+            mock.patch("lib.beads.os.access", return_value=True),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("DOLT_ROOT_PATH", None)
+            proc = beads_mod._run_bd_readonly(self.repo, ["list", "--json"], timeout=10.0, run_fn=fake_run_reactive)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(reactive_dirs), 1)
+        self.assertFalse(reactive_dirs[0].exists())
+
+        ro_dolt = self.tmp_path / "rw-home" / ".dolt"
+        ro_dolt.mkdir(parents=True)
+        self._lock_dir(ro_dolt)
+        dolt_dirs: list[Path] = []
+
+        def fake_run_ro_dolt(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env")
+            self.assertIsInstance(env, dict)
+            dolt_root = Path(str(env["DOLT_ROOT_PATH"]))
+            self.assertTrue(dolt_root.is_dir())
+            dolt_dirs.append(dolt_root)
+            return _make_cp(cmd, returncode=0, stdout="[]")
+
+        with (
+            mock.patch.object(Path, "home", return_value=ro_dolt.parent),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("DOLT_ROOT_PATH", None)
+            proc = beads_mod._run_bd_readonly(self.repo, ["show", "x", "--json"], timeout=10.0, run_fn=fake_run_ro_dolt)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(len(dolt_dirs), 1)
+        self.assertFalse(dolt_dirs[0].exists())
+
+    def test_cli_bead_inspect_readonly_and_degraded_paths(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        fake_ctx = {
+            "issue_id": "repo-inh",
+            "repo_root": str(self.repo.resolve()),
+            "bead": {"id": "repo-inh", "title": "Test RO", "status": "open"},
+            "recent_commits": [],
+            "grep_matches": [],
+        }
+        ro_dir = self.tmp_path / "ro-inspect"
+        db_path = self._seed_wal_ledger(ro_dir)
+        self._lock_dir(ro_dir)
+
+        with mock.patch.object(ctl_mod, "inspect_bead_context", return_value=dict(fake_ctx)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ctl_mod.main(["--db", str(db_path), "bead", "inspect", "--repo", str(self.repo), "repo-inh", "--json"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["bead"]["id"], "repo-inh")
+        self.assertEqual([ln["lane_id"] for ln in out["active_lanes"]], ["repo-inh"])
+        self.assertNotIn("ledger_warning", out)
+
+        missing_dir = self.tmp_path / "missing-ro"
+        missing_dir.mkdir()
+        self._lock_dir(missing_dir)
+        missing_db = missing_dir / "state.db"
+
+        with mock.patch.object(ctl_mod, "inspect_bead_context", return_value=dict(fake_ctx)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ctl_mod.main(["--db", str(missing_db), "bead", "inspect", "--repo", str(self.repo), "repo-inh", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(missing_db.exists())
+        self.assertEqual(list(missing_dir.iterdir()), [])
+        out_missing = json.loads(buf.getvalue())
+        self.assertEqual(out_missing["active_lanes"], [])
+        self.assertIn("ledger_warning", out_missing)
+
+        with (
+            mock.patch.object(ctl_mod, "inspect_bead_context", return_value=dict(fake_ctx)),
+            mock.patch.object(FactoryLedger, "list_lanes", side_effect=sqlite3.OperationalError("unable to open database file")),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ctl_mod.main(["--db", str(db_path), "bead", "inspect", "--repo", str(self.repo), "repo-inh", "--json"])
+        self.assertEqual(rc, 0)
+        out_err = json.loads(buf.getvalue())
+        self.assertEqual(out_err["active_lanes"], [])
+        self.assertIn("unable to open database file", out_err["ledger_warning"])
+
+    def test_cli_other_allowlisted_readonly_commands_in_ro_sandbox(self) -> None:
+        ctl_mod = _load_factory_ctl_module()
+        ro_dir = self.tmp_path / "ro-allowlist"
+        db_path = self._seed_wal_ledger(ro_dir)
+        self._lock_dir(ro_dir)
+        missing_dir = self.tmp_path / "ro-allowlist-missing"
+        missing_dir.mkdir()
+        self._lock_dir(missing_dir)
+        missing_db = missing_dir / "state.db"
+        cfg_path = self.tmp_path / "kube-watch.json"
+        cfg_path.write_text(json.dumps({"clusters": ["bay"], "kube_repo": str(self.repo)}), encoding="utf-8")
+
+        for label, target_db, expect_items in (("ro_wal", db_path, 1), ("missing_ro", missing_db, 0)):
+            with self.subTest(cmd="kube-watch status", case=label):
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(ctl_mod, "inspect_alertmanager_auth_status", return_value={}),
+                    redirect_stdout(buf),
+                ):
+                    rc = ctl_mod.main(["--db", str(target_db), "kube-watch", "status", "--config", str(cfg_path)])
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(len(payload["tracked_items"]), expect_items)
+                if expect_items == 0:
+                    self.assertIn("ledger_warning", payload)
+                else:
+                    self.assertNotIn("ledger_warning", payload)
+
+            with self.subTest(cmd="kube-watch verify", case=label):
+                fake_verify = mock.Mock(return_value={"verified": True, "firing": False, "read_only": True})
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(ctl_mod, "verify_kube_alert", fake_verify),
+                    redirect_stdout(buf),
+                ):
+                    rc = ctl_mod.main(
+                        ["--db", str(target_db), "kube-watch", "verify", "--config", str(cfg_path), "repo-inh"]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertTrue(fake_verify.call_args.kwargs["ledger"].read_only)
+
+            with self.subTest(cmd="release list", case=label):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = ctl_mod.main(["--db", str(target_db), "release", "list", "--local", "--json"])
+                self.assertEqual(rc, 0)
+                rels = json.loads(buf.getvalue())
+                self.assertEqual(len(rels), expect_items)
+
+            with self.subTest(cmd="ci-logs", case=label):
+                fake_slug_report = mock.Mock(return_value={"available": True, "target": "owner/repo"})
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(ctl_mod, "collect_ci_failure_report", fake_slug_report),
+                    redirect_stdout(buf),
+                ):
+                    rc = ctl_mod.main(["--db", str(target_db), "ci-logs", "owner/repo", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue())["target"], "owner/repo")
+
+        self.assertEqual(list(missing_dir.iterdir()), [])
+        self.assertFalse((ro_dir / "state.db-shm").exists())
+
+        res_missing = kube_watch_mod.verify_kube_alert(
+            ledger=FactoryLedger(db_path=missing_db, read_only=True),
+            config_path=cfg_path,
+            issue_id="repo-inh",
+            cluster="bay",
+            alertname="TestAlert",
+            get_bead_detail_fn=lambda _r, _i: (None, "not found"),
+            kubectl_runner=lambda *a, **kw: _make_cp([], returncode=0, stdout="[]"),
+        )
+        self.assertTrue(res_missing["verified"])
+        self.assertFalse(res_missing["firing"])
 
 
 if __name__ == "__main__":

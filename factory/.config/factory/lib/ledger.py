@@ -1722,6 +1722,18 @@ class AgyStartupErrorRecord:
         )
 
 
+def _is_sqlite_readonly_open_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "unable to open database file",
+            "readonly",
+            "read-only",
+        )
+    )
+
+
 class FactoryLedger:
     def __init__(self, db_path: Path | None = None, *, read_only: bool = False) -> None:
         self.db_path = db_path or DEFAULT_DB_PATH
@@ -1739,11 +1751,26 @@ class FactoryLedger:
         if self.read_only:
             if not self.db_path.exists():
                 raise FileNotFoundError(str(self.db_path))
-            uri = f"file:{urllib.parse.quote(str(self.db_path.resolve()))}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=20.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout=20000")
-            conn.execute("PRAGMA query_only=ON")
+            resolved_quoted = urllib.parse.quote(str(self.db_path.resolve()))
+
+            def _open_ro(uri: str) -> sqlite3.Connection:
+                c = sqlite3.connect(uri, uri=True, timeout=20.0)
+                try:
+                    c.row_factory = sqlite3.Row
+                    c.execute("PRAGMA busy_timeout=20000")
+                    c.execute("PRAGMA query_only=ON")
+                    c.execute("PRAGMA schema_version").fetchone()
+                except Exception:
+                    c.close()
+                    raise
+                return c
+
+            try:
+                conn = _open_ro(f"file:{resolved_quoted}?mode=ro")
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_readonly_open_error(exc):
+                    raise
+                conn = _open_ro(f"file:{resolved_quoted}?mode=ro&immutable=1")
             try:
                 yield conn
             finally:

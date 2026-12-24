@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -2011,13 +2012,16 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
             if cand.is_dir():
                 worktree_path = cand.resolve()
             else:
-                ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
-                lane = ledger.get_lane(target)
-                if lane is None:
-                    for item in ledger.list_lanes(active_only=False):
-                        if item.issue_id == target or item.lane_id == target:
-                            lane = item
-                            break
+                try:
+                    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None, read_only=True)
+                    lane = ledger.get_lane(target)
+                    if lane is None:
+                        for item in ledger.list_lanes(active_only=False):
+                            if item.issue_id == target or item.lane_id == target:
+                                lane = item
+                                break
+                except (FileNotFoundError, PermissionError, OSError, sqlite3.Error):
+                    lane = None
                 if lane is not None and Path(lane.worktree_path).is_dir():
                     worktree_path = Path(lane.worktree_path).resolve()
                 elif "/" in target:
@@ -2051,6 +2055,14 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
     return 0 if report.get("available") else 1
 
 
+def _list_releases_readonly(db_path: Path | None, *, active_only: bool) -> list[ReleaseRecord]:
+    try:
+        ledger = FactoryLedger(db_path=db_path, read_only=True)
+        return ledger.list_releases(active_only=active_only)
+    except (FileNotFoundError, PermissionError, OSError, sqlite3.Error):
+        return []
+
+
 def _collect_releases_for_list(
     args: argparse.Namespace,
     *,
@@ -2060,14 +2072,12 @@ def _collect_releases_for_list(
     db_arg = getattr(args, "db", None)
     local_only = bool(getattr(args, "local", False))
     if local_only or db_arg:
-        ledger = FactoryLedger(db_path=Path(db_arg) if db_arg else None)
-        return ledger.list_releases(active_only=active_only)
+        return _list_releases_readonly(Path(db_arg) if db_arg else None, active_only=active_only)
 
     fleet_cfg = load_fleet_config()
     if fleet_cfg.is_master():
-        ledger = FactoryLedger()
         by_id: dict[str, ReleaseRecord] = {
-            r.release_id: r for r in ledger.list_releases(active_only=active_only)
+            r.release_id: r for r in _list_releases_readonly(None, active_only=active_only)
         }
         try:
             snaps = collect_fleet_snapshots(
@@ -2119,7 +2129,7 @@ def _collect_releases_for_list(
         except Exception:
             pass
 
-    return FactoryLedger().list_releases(active_only=active_only)
+    return _list_releases_readonly(None, active_only=active_only)
 
 
 def _resolve_release_target(
@@ -2175,12 +2185,6 @@ def _resolve_release_target(
 
 
 def cmd_release(args: argparse.Namespace) -> int:
-    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
-    watcher = ReleaseWatcher(
-        ledger,
-        herdr=_make_herdr_client(dry_run=bool(args.dry_run), backend=getattr(args, "backend", None)),
-        dry_run=bool(args.dry_run),
-    )
     action = args.release_cmd
     if action == "list":
         rels = _collect_releases_for_list(args, active_only=bool(args.active_only))
@@ -2189,6 +2193,12 @@ def cmd_release(args: argparse.Namespace) -> int:
         else:
             print(render_releases_board(rels))
         return 0
+    ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+    watcher = ReleaseWatcher(
+        ledger,
+        herdr=_make_herdr_client(dry_run=bool(args.dry_run), backend=getattr(args, "backend", None)),
+        dry_run=bool(args.dry_run),
+    )
     if action == "wait":
         timeout = max(0.0, float(getattr(args, "timeout", 120.0) or 0.0))
         interval = max(1.0, float(getattr(args, "interval", 10.0) or 10.0))
@@ -4121,12 +4131,16 @@ def cmd_bead(args: argparse.Namespace) -> int:
             git_log_limit=int(getattr(args, "commits", 15) or 15),
             timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
         )
-        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
-        active_lanes = [
-            {"lane_id": ln.lane_id, "issue_id": ln.issue_id, "stage": ln.stage, "status": ln.status}
-            for ln in ledger.list_lanes(active_only=True)
-            if ln.repo_root == str(repo_path) or ln.issue_id == args.issue_id
-        ]
+        try:
+            ledger = FactoryLedger(db_path=Path(args.db) if args.db else None, read_only=True)
+            active_lanes = [
+                {"lane_id": ln.lane_id, "issue_id": ln.issue_id, "stage": ln.stage, "status": ln.status}
+                for ln in ledger.list_lanes(active_only=True)
+                if ln.repo_root == str(repo_path) or ln.issue_id == args.issue_id
+            ]
+        except (FileNotFoundError, PermissionError, OSError, sqlite3.Error) as exc:
+            active_lanes = []
+            ctx["ledger_warning"] = f"ledger unavailable (read-only): {exc}"
         ctx["active_lanes"] = active_lanes
         print(json.dumps(ctx, indent=2))
         return 0
@@ -4315,15 +4329,23 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
 
     if action == "status":
         cfg = load_kube_watch_config(config_path=cfg_path)
-        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
-        items = ledger.list_kube_watch_items(status=None if getattr(args, "all", False) else "open")
-        providers = [p.to_dict() for p in ledger.list_provider_health()]
+        ledger_warning: str | None = None
+        try:
+            ledger = FactoryLedger(db_path=Path(args.db) if args.db else None, read_only=True)
+            items = ledger.list_kube_watch_items(status=None if getattr(args, "all", False) else "open")
+            providers = [p.to_dict() for p in ledger.list_provider_health()]
+        except (FileNotFoundError, PermissionError, OSError, sqlite3.Error) as exc:
+            items = []
+            providers = []
+            ledger_warning = f"ledger unavailable (read-only): {exc}"
         payload = {
             "config": cfg.to_dict(),
             "alertmanager_auth_status": inspect_alertmanager_auth_status(cfg),
             "tracked_items": [i.to_dict() for i in items],
             "flash_providers_health": providers,
         }
+        if ledger_warning:
+            payload["ledger_warning"] = ledger_warning
         print(json.dumps(payload, indent=2))
         return 0
 
@@ -4342,7 +4364,12 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
         return 0
 
     if action == "verify":
-        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        auto_close = bool(getattr(args, "auto_close", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        ledger = FactoryLedger(
+            db_path=Path(args.db) if args.db else None,
+            read_only=(not auto_close or dry_run),
+        )
         res = verify_kube_alert(
             ledger=ledger,
             config_path=cfg_path,
@@ -4355,8 +4382,8 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
             repo_root=getattr(args, "repo", None),
             inspect=getattr(args, "inspect", None),
             tail_lines=int(getattr(args, "tail", 40) or 40),
-            auto_close=bool(getattr(args, "auto_close", False)),
-            dry_run=bool(getattr(args, "dry_run", False)),
+            auto_close=auto_close,
+            dry_run=dry_run,
             no_push=bool(getattr(args, "no_push", False)),
         )
         print(json.dumps(res, indent=2))

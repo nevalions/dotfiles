@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -2392,7 +2393,13 @@ def verify_kube_alert(
     matched_items: list[KubeWatchItem] = []
 
     if clean_issue and ledger is not None:
-        matched_items = ledger.get_kube_watch_items_by_bead(clean_issue)
+        if getattr(ledger, "read_only", False):
+            try:
+                matched_items = ledger.get_kube_watch_items_by_bead(clean_issue)
+            except (FileNotFoundError, PermissionError, OSError, sqlite3.Error):
+                matched_items = []
+        else:
+            matched_items = ledger.get_kube_watch_items_by_bead(clean_issue)
         if matched_items:
             preferred = next((it for it in matched_items if it.status == "open"), matched_items[0])
             if not eff_repo_root and preferred.repo_root:

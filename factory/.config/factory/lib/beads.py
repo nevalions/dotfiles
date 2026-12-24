@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone, tzinfo
 import errno
@@ -504,6 +504,29 @@ def _is_unknown_readonly_flag(proc: subprocess.CompletedProcess[str]) -> bool:
     )
 
 
+def _dolt_root_needs_ro_fallback() -> bool:
+    raw_root = os.environ.get("DOLT_ROOT_PATH", "").strip()
+    try:
+        if raw_root:
+            candidate = Path(raw_root).expanduser()
+            while not candidate.exists() and candidate.parent != candidate:
+                candidate = candidate.parent
+        else:
+            home = Path.home()
+            dolt_dir = home / ".dolt"
+            candidate = dolt_dir if dolt_dir.exists() else home
+        return not os.access(candidate, os.W_OK)
+    except OSError:
+        return True
+
+
+def _is_dolt_root_ro_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+    has_ro_err = "read-only file system" in combined or "permission denied" in combined
+    has_dolt_marker = ".dolt" in combined or "failed to load database configuration" in combined
+    return has_ro_err and has_dolt_marker
+
+
 def _run_bd_readonly(
     repo_path: str | Path,
     subcmd: Sequence[str],
@@ -517,28 +540,38 @@ def _run_bd_readonly(
     runner = run_fn or subprocess.run
     sleeper = sleep_fn or time.sleep
     use_readonly = True
+    use_temp_dolt_root = _dolt_root_needs_ro_fallback()
+    temp_dolt_root: str | None = None
     attempt = 0
-    while True:
-        cmd = ["bd", "--readonly", *subcmd] if use_readonly else ["bd", *subcmd]
-        proc = runner(
-            cmd,
-            cwd=str(repo_path),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if proc.returncode == 0:
+    with ExitStack() as stack:
+        while True:
+            cmd = ["bd", "--readonly", *subcmd] if use_readonly else ["bd", *subcmd]
+            kwargs: dict[str, Any] = {
+                "cwd": str(repo_path),
+                "capture_output": True,
+                "text": True,
+                "timeout": timeout,
+                "check": False,
+            }
+            if use_temp_dolt_root:
+                if temp_dolt_root is None:
+                    temp_dolt_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="factory-dolt-ro-"))
+                kwargs["env"] = {**os.environ, "DOLT_ROOT_PATH": temp_dolt_root}
+            proc = runner(cmd, **kwargs)
+            if proc.returncode == 0:
+                return proc
+            if use_readonly and _is_unknown_readonly_flag(proc):
+                use_readonly = False
+                continue
+            if not use_temp_dolt_root and _is_dolt_root_ro_error(proc):
+                use_temp_dolt_root = True
+                continue
+            combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+            if classify_bd_error(combined) == "lock_busy" and attempt < max_lock_retries:
+                attempt += 1
+                sleeper(0.25)
+                continue
             return proc
-        if use_readonly and _is_unknown_readonly_flag(proc):
-            use_readonly = False
-            continue
-        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
-        if classify_bd_error(combined) == "lock_busy" and attempt < max_lock_retries:
-            attempt += 1
-            sleeper(0.25)
-            continue
-        return proc
 
 
 def _resolve_beads_dir(root: Path) -> tuple[Path, str | None]:

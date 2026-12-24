@@ -2313,7 +2313,7 @@ class TestCveLeverDedupeAndSuppression(unittest.TestCase):
     def test_list_closed_beads_command_and_filtering(self) -> None:
         captured: dict = {}
 
-        def _fake_run(cmd, cwd, capture_output, text, timeout, check):
+        def _fake_run(cmd, cwd, capture_output, text, timeout, check, **_kwargs):
             captured["cmd"] = list(cmd)
             payload = [
                 {
