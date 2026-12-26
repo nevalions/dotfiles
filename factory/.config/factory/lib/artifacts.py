@@ -44,6 +44,15 @@ CLEANUP_AUDIT_NETWORK_ENV_KEYS: tuple[str, ...] = (
     "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
 )
+_HEADLESS_AGY_STRIP_ENV_KEYS: tuple[str, ...] = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_CURRENT_DESKTOP",
+    "DESKTOP_SESSION",
+    "KDE_FULL_SESSION",
+    "GNOME_DESKTOP_SESSION_ID",
+)
+_HEADLESS_AGY_BROWSER = "/bin/false"
 SHA_RE = re.compile(r"\b([0-9a-f]{64})\b", re.IGNORECASE)
 FINDING_KEY_RE = re.compile(r"\[(KEY-[A-Za-z0-9_-]+)\]")
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
@@ -643,16 +652,98 @@ def apply_agy_proxy_env(
     return mod.build_agy_proxy_env(out, force=False, zshrc_local_path=zshrc_local_path)
 
 
+def prepare_isolated_agy_home(iso_home: Path, *, real_home: Path | None = None) -> None:
+    """Create an isolated HOME linking only AGY auth/state (no global rules/plugins).
+
+    Links ``~/.gemini/antigravity-cli``, ``~/.gemini/antigravity-unified-session``,
+    and ``~/.config/antigravity/credential-user-scope`` (inside a real
+    ``iso_home/.config/antigravity`` dir so ``plugin-secrets.json`` stays isolated).
+    Omitting ``~/.gemini/config`` prevents global user rules/plugins from hijacking
+    headless runs; callers needing custom hooks may write into ``iso_home/.gemini/config``.
+    """
+    base_home = Path.home() if real_home is None else real_home
+    iso_gemini = iso_home / ".gemini"
+    iso_gemini.mkdir(parents=True, exist_ok=True)
+    if os.path.realpath(iso_home) == os.path.realpath(base_home):
+        return
+
+    real_agy_cli = base_home / ".gemini" / "antigravity-cli"
+    iso_agy_cli = iso_gemini / "antigravity-cli"
+    if real_agy_cli.is_dir() and not iso_agy_cli.exists() and not iso_agy_cli.is_symlink():
+        try:
+            os.symlink(real_agy_cli, iso_agy_cli)
+        except OSError:
+            pass
+
+    real_unified = base_home / ".gemini" / "antigravity-unified-session"
+    iso_unified = iso_gemini / "antigravity-unified-session"
+    if real_unified.is_file() and not iso_unified.exists() and not iso_unified.is_symlink():
+        try:
+            os.symlink(real_unified, iso_unified)
+        except OSError:
+            pass
+
+    real_scope = base_home / ".config" / "antigravity" / "credential-user-scope"
+    if real_scope.is_file():
+        iso_cfg_dir = iso_home / ".config" / "antigravity"
+        iso_cfg_dir.mkdir(parents=True, exist_ok=True)
+        iso_scope = iso_cfg_dir / "credential-user-scope"
+        if not iso_scope.exists() and not iso_scope.is_symlink():
+            try:
+                os.symlink(real_scope, iso_scope)
+            except OSError:
+                pass
+
+
+def build_headless_agy_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    env_path: Path | None = None,
+    apply_proxy: bool = True,
+    backfill_secure_env: bool = False,
+    home_dir: Path | None = None,
+    zshrc_local_path: Path | None = None,
+    proxy_fn: Callable[..., dict[str, str]] | None = None,
+) -> dict[str, str]:
+    """Build a headless AGY subprocess env that cannot auto-spawn a GUI browser.
+
+    Strips ``ANTIGRAVITY_*`` and desktop/display launcher vars, sets
+    ``BROWSER=/bin/false`` so ``xdg-open`` fails fast instead of launching
+    Firefox/Chromium when auth is missing, and optionally backfills proxy/CA env.
+    """
+    out = dict(os.environ if env is None else env)
+    if backfill_secure_env:
+        for key in CLEANUP_AUDIT_NETWORK_ENV_KEYS:
+            if str(out.get(key) or "").strip():
+                continue
+            val = read_secure_env_key(key, env_path=env_path)
+            if val:
+                out[key] = val
+    for key in list(out):
+        if key.startswith("ANTIGRAVITY_"):
+            out.pop(key, None)
+    if apply_proxy:
+        fn = proxy_fn or apply_agy_proxy_env
+        out = dict(fn(out, zshrc_local_path=zshrc_local_path))
+        for key in list(out):
+            if key.startswith("ANTIGRAVITY_"):
+                out.pop(key, None)
+    for key in _HEADLESS_AGY_STRIP_ENV_KEYS:
+        out.pop(key, None)
+    out["BROWSER"] = _HEADLESS_AGY_BROWSER
+    if home_dir is not None:
+        out["HOME"] = str(home_dir)
+    return out
+
+
 def _cleanup_audit_env(*, env_path: Path | None = None) -> dict[str, str]:
     """Build subprocess env for cleanup audit, backfilling proxy/CA vars from 0600 .env."""
-    env = dict(os.environ)
-    for key in CLEANUP_AUDIT_NETWORK_ENV_KEYS:
-        if str(env.get(key) or "").strip():
-            continue
-        val = read_secure_env_key(key, env_path=env_path)
-        if val:
-            env[key] = val
-    return apply_agy_proxy_env(env)
+    return build_headless_agy_env(
+        os.environ,
+        env_path=env_path,
+        apply_proxy=True,
+        backfill_secure_env=True,
+    )
 
 
 def _run_cleanup_audit_flash(

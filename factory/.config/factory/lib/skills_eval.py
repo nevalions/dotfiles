@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .advisor import DEFAULT_OPENCODE_MODEL, OpenCodeGoClient, load_opencode_go_api_key
-from .artifacts import apply_agy_proxy_env
+from .artifacts import build_headless_agy_env, prepare_isolated_agy_home
 from .jev_questions import (
     MODEL_BRAIN,
     MODEL_BUILDER_DEFAULT,
@@ -235,14 +235,7 @@ class AgyHeadlessEvalAdapter:
             }
         settings_path = home_dir / ".gemini" / "isolated-settings.json"
         settings_path.parent.mkdir(parents=True, exist_ok=True)
-        real_agy_cli = Path.home() / ".gemini" / "antigravity-cli"
-        iso_agy_cli = home_dir / ".gemini" / "antigravity-cli"
-        if real_agy_cli.is_dir() and not iso_agy_cli.exists():
-            try:
-                if os.path.realpath(home_dir) != os.path.realpath(Path.home()):
-                    os.symlink(real_agy_cli, iso_agy_cli)
-            except OSError:
-                pass
+        prepare_isolated_agy_home(home_dir)
         settings_payload = {
             "trustedWorkspaces": [str(workspace_dir)],
             "permissions": {
@@ -265,8 +258,12 @@ class AgyHeadlessEvalAdapter:
             cmd.append("--disable-slash-commands")
         cmd.extend(["--print", prompt])
 
-        env = apply_agy_proxy_env(os.environ, zshrc_local_path=Path.home() / ".zshrc.local")
-        env["HOME"] = str(home_dir)
+        env = build_headless_agy_env(
+            os.environ,
+            apply_proxy=True,
+            home_dir=home_dir,
+            zshrc_local_path=Path.home() / ".zshrc.local",
+        )
         effective_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
         t0 = time.monotonic()
         try:

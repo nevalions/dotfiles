@@ -19,7 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.parse
 
-from .artifacts import FACTORY_DIR_NAME, _cleanup_audit_env, read_json
+from .artifacts import FACTORY_DIR_NAME, _cleanup_audit_env, prepare_isolated_agy_home, read_json
 from .beads import (
     _extract_json,
     _extract_single_issue_dict,
@@ -1489,24 +1489,8 @@ def _build_stage2_settings(
 
 
 def _prepare_isolated_agy_home(iso_home: Path, *, real_home: Path | None = None) -> None:
-    """Create an isolated HOME containing only auth/state (~/.gemini/antigravity-cli).
-
-    Omitting ~/.gemini/config prevents global user rules/plugins (e.g., mandatory
-    subagent delegation or Honcho MCP recall) from hijacking headless Stage 1/2 runs.
-    """
-    base_home = Path.home() if real_home is None else real_home
-    real_agy_cli = base_home / ".gemini" / "antigravity-cli"
-    if not real_agy_cli.is_dir():
-        return
-    iso_gemini = iso_home / ".gemini"
-    iso_gemini.mkdir(parents=True, exist_ok=True)
-    iso_agy_cli = iso_gemini / "antigravity-cli"
-    if not iso_agy_cli.exists():
-        try:
-            if os.path.realpath(iso_home) != os.path.realpath(base_home):
-                os.symlink(real_agy_cli, iso_agy_cli)
-        except OSError:
-            pass
+    """Create an isolated HOME containing only AGY auth/state (omitting ~/.gemini/config)."""
+    prepare_isolated_agy_home(iso_home, real_home=real_home)
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .artifacts import apply_agy_proxy_env
+from .artifacts import apply_agy_proxy_env, build_headless_agy_env, prepare_isolated_agy_home
 from .beads import BeadIssue, _best_effort_bd_dolt_push, close_bead, create_bead, list_open_beads
 from .capabilities import probe_agy_version
 from .experiments import load_experiments_config
@@ -164,6 +164,11 @@ _LOG_HARD_ERROR_RE = re.compile(
     r"(?:--effort is not supported|plan model not specified|failed to construct executor|failed to parse hooks\.json)",
     re.IGNORECASE,
 )
+_LOG_AUTH_REQUIRED_RE = re.compile(
+    r"(?:print mode:\s*silent auth failed|print mode:\s*triggering interactive oauth|consumeroauth:\s*starting oauth flow|authentication required)",
+    re.IGNORECASE,
+)
+_LOG_SILENT_AUTH_OK_MARKER = "Print mode: silent auth succeeded"
 _MODELS_TIMEOUT_RE = re.compile(
     r"(?:timed?\s*out|timeout|unexpected\s+eof|\beof\b|connection\s+reset|tls\s+handshake\s+timeout)",
     re.IGNORECASE,
@@ -520,13 +525,13 @@ def _smoke_env(
     *,
     apply_proxy: bool = False,
 ) -> dict[str, str]:
-    """Build a subprocess env for run_agy_smoke without inherited ANTIGRAVITY_* vars."""
-    source = os.environ if env is None else env
-    cleaned = {k: v for k, v in source.items() if not k.startswith("ANTIGRAVITY_")}
-    if apply_proxy:
-        cleaned = apply_agy_proxy_env(cleaned, zshrc_local_path=Path.home() / ".zshrc.local")
-        cleaned = {k: v for k, v in cleaned.items() if not k.startswith("ANTIGRAVITY_")}
-    return cleaned
+    """Build a headless subprocess env for run_agy_smoke without browser or ANTIGRAVITY_* leakage."""
+    return build_headless_agy_env(
+        env,
+        apply_proxy=apply_proxy,
+        zshrc_local_path=Path.home() / ".zshrc.local",
+        proxy_fn=apply_agy_proxy_env,
+    )
 
 
 def _is_models_timeout_output(stdout: str | None, stderr: str | None) -> bool:
@@ -688,14 +693,7 @@ def run_agy_smoke(
             agents_dir = ws_dir / ".agents"
             gemini_dir.mkdir(parents=True, exist_ok=True)
             agents_dir.mkdir(parents=True, exist_ok=True)
-
-            real_agy_cli = Path.home() / ".gemini" / "antigravity-cli"
-            iso_agy_cli = gemini_dir / "antigravity-cli"
-            if real_agy_cli.is_dir() and not iso_agy_cli.exists():
-                try:
-                    os.symlink(str(real_agy_cli), str(iso_agy_cli))
-                except OSError:
-                    pass
+            prepare_isolated_agy_home(home_dir)
 
             hook_seen_path = root / "hook-seen.json"
             hook_script_path = root / "smoke_hook.py"
@@ -846,17 +844,23 @@ def run_agy_smoke(
                         model_flag_failed = sum(1 for line in lines if AGY_MODEL_FLAG_FAILED_RE.search(line))
                         experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(log_text))
                         model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
+                        auth_failed_lines = (
+                            []
+                            if _LOG_SILENT_AUTH_OK_MARKER in log_text
+                            else [line.strip() for line in lines if _LOG_AUTH_REQUIRED_RE.search(line)]
+                        )
+                        auth_required = bool(auth_failed_lines)
                         hard_log_errors = [
                             line.strip()
                             for line in lines
                             if _LOG_HARD_ERROR_RE.search(line)
-                        ]
+                        ] + auth_failed_lines
                         log_errors = [
                             line.strip()
                             for line in lines
                             if _LOG_HARD_ERROR_RE.search(line)
                             or (not model_ok and AGY_MODEL_ERROR_RE.search(line))
-                        ]
+                        ] + auth_failed_lines
                         transient_model_errors = [
                             line.strip()
                             for line in lines
@@ -909,6 +913,7 @@ def run_agy_smoke(
                             "experiments_failed": experiments_failed,
                             "model_permanently_failed": model_permanently_failed,
                             "network_induced": network_induced,
+                            "auth_required": auth_required,
                             "log_errors": log_errors[:10],
                             "transient_model_errors": transient_model_errors[:10],
                             "network_timeouts": network_timeouts[:10],

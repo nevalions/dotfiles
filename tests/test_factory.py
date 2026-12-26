@@ -15526,9 +15526,11 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             ws_dir = root / "ws"
             ws_dir.mkdir()
             recorded_cmds: list[list[str]] = []
+            recorded_envs: list[dict[str, str]] = []
 
             def fake_runner(cmd, **kwargs):
                 recorded_cmds.append(list(cmd))
+                recorded_envs.append(dict(kwargs.get("env") or {}))
                 return subprocess.CompletedProcess(
                     cmd,
                     0,
@@ -15536,28 +15538,43 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                     stderr="",
                 )
 
-            adapter = se_mod.AgyHeadlessEvalAdapter(runner=fake_runner)
-            adapter.run_prompt(
-                prompt="hi",
-                model="gemini-4-hydrogen-medium",
-                effort="medium",
-                home_dir=home_dir,
-                workspace_dir=ws_dir,
-                skill_index_by_realpath={},
-            )
-            adapter.run_prompt(
-                prompt="hi",
-                model="gemini-4-hydrogen",
-                effort="medium",
-                home_dir=home_dir,
-                workspace_dir=ws_dir,
-                skill_index_by_realpath={},
-            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "DISPLAY": ":0",
+                    "WAYLAND_DISPLAY": "wayland-0",
+                    "XDG_CURRENT_DESKTOP": "COSMIC",
+                    "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1",
+                    "BROWSER": "firefox",
+                },
+            ):
+                adapter = se_mod.AgyHeadlessEvalAdapter(runner=fake_runner)
+                adapter.run_prompt(
+                    prompt="hi",
+                    model="gemini-4-hydrogen-medium",
+                    effort="medium",
+                    home_dir=home_dir,
+                    workspace_dir=ws_dir,
+                    skill_index_by_realpath={},
+                )
+                adapter.run_prompt(
+                    prompt="hi",
+                    model="gemini-4-hydrogen",
+                    effort="medium",
+                    home_dir=home_dir,
+                    workspace_dir=ws_dir,
+                    skill_index_by_realpath={},
+                )
             self.assertIn("--no-server", recorded_cmds[0])
             self.assertNotIn("--effort", recorded_cmds[0])
             self.assertIn("--no-server", recorded_cmds[1])
             self.assertIn("--effort", recorded_cmds[1])
             self.assertEqual(recorded_cmds[1][recorded_cmds[1].index("--effort") + 1], "medium")
+            for env in recorded_envs:
+                self.assertEqual(env.get("BROWSER"), "/bin/false")
+                self.assertEqual(env.get("HOME"), str(home_dir))
+                for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "ANTIGRAVITY_LS_ADDRESS"):
+                    self.assertNotIn(key, env)
 
     def test_stats_and_stats_view_all_gates_and_token_scopes(self) -> None:
         from lib import stats as stats_mod

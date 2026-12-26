@@ -2383,6 +2383,9 @@ class TestThinkerStage2TimeoutHardening(unittest.TestCase):
         fake_real = self.root / "real-home"
         (fake_real / ".gemini" / "antigravity-cli").mkdir(parents=True)
         (fake_real / ".gemini" / "antigravity-cli" / "auth.json").write_text("{}", encoding="utf-8")
+        (fake_real / ".gemini" / "antigravity-unified-session").write_text("", encoding="utf-8")
+        (fake_real / ".config" / "antigravity").mkdir(parents=True)
+        (fake_real / ".config" / "antigravity" / "credential-user-scope").write_text("scope", encoding="utf-8")
         (fake_real / ".gemini" / "config" / "plugins" / "workflow").mkdir(parents=True)
         (fake_real / ".gemini" / "config" / "plugins" / "workflow" / "AGENTS.md").write_text("rules", encoding="utf-8")
 
@@ -2392,6 +2395,14 @@ class TestThinkerStage2TimeoutHardening(unittest.TestCase):
 
         self.assertTrue((iso_home / ".gemini" / "antigravity-cli").is_symlink())
         self.assertTrue((iso_home / ".gemini" / "antigravity-cli" / "auth.json").is_file())
+        self.assertTrue((iso_home / ".gemini" / "antigravity-unified-session").is_symlink())
+        self.assertTrue((iso_home / ".config" / "antigravity").is_dir())
+        self.assertFalse((iso_home / ".config" / "antigravity").is_symlink())
+        self.assertTrue((iso_home / ".config" / "antigravity" / "credential-user-scope").is_symlink())
+        self.assertEqual(
+            (iso_home / ".config" / "antigravity" / "credential-user-scope").read_text(encoding="utf-8"),
+            "scope",
+        )
         self.assertFalse((iso_home / ".gemini" / "config").exists())
 
     def test_default_agy_runner_uses_isolated_home_and_kills_process_group_on_timeout(self) -> None:
@@ -2413,6 +2424,15 @@ class TestThinkerStage2TimeoutHardening(unittest.TestCase):
                 return ("", "")
 
         with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DISPLAY": ":0",
+                    "WAYLAND_DISPLAY": "wayland-0",
+                    "XDG_CURRENT_DESKTOP": "COSMIC",
+                    "ANTIGRAVITY_PARENT_PID": "1234",
+                },
+            ),
             mock.patch("lib.thinker_watch.subprocess.Popen", side_effect=_FakeProc),
             mock.patch("lib.thinker_watch.os.killpg", side_effect=lambda pgid, sig: killed_pgs.append((pgid, sig))),
         ):
@@ -2430,6 +2450,9 @@ class TestThinkerStage2TimeoutHardening(unittest.TestCase):
         child_env = seen_kwargs.get("env")
         assert isinstance(child_env, dict)
         self.assertNotEqual(child_env.get("HOME"), str(Path.home()))
+        self.assertEqual(child_env.get("BROWSER"), "/bin/false")
+        for gui_key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "ANTIGRAVITY_PARENT_PID"):
+            self.assertNotIn(gui_key, child_env)
         self.assertTrue(any(pgid == 424242 for pgid, _ in killed_pgs))
 
     def test_stage2_timeout_stepdown_exponential_backoff_and_retry_cap(self) -> None:

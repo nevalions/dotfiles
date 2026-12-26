@@ -73,7 +73,20 @@ class TestAdversarialReviewEnv(unittest.TestCase):
             wt = Path(td)
             (wt / ".factory").mkdir()
             with (
-                mock.patch.dict(os.environ, {"PATH": "/usr/bin", "HTTP_PROXY": "http://existing:3128"}, clear=True),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "PATH": "/usr/bin",
+                        "HTTP_PROXY": "http://existing:3128",
+                        "DISPLAY": ":0",
+                        "WAYLAND_DISPLAY": "wayland-0",
+                        "XDG_CURRENT_DESKTOP": "COSMIC",
+                        "DESKTOP_SESSION": "cosmic",
+                        "BROWSER": "firefox",
+                        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:42424",
+                    },
+                    clear=True,
+                ),
                 mock.patch("lib.artifacts.read_secure_env_key", side_effect=fake_read),
                 mock.patch("lib.artifacts.subprocess.run") as mock_run,
             ):
@@ -83,6 +96,9 @@ class TestAdversarialReviewEnv(unittest.TestCase):
                 self.assertEqual(env["HTTP_PROXY"], "http://existing:3128")
                 self.assertEqual(env["HTTPS_PROXY"], "http://proxy.internal:8443")
                 self.assertEqual(env["NODE_EXTRA_CA_CERTS"], "/etc/ssl/internal-ca.pem")
+                self.assertEqual(env["BROWSER"], "/bin/false")
+                for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "ANTIGRAVITY_LS_ADDRESS"):
+                    self.assertNotIn(key, env)
                 self.assertNotIn("HTTPS_PROXY", os.environ)
                 self.assertNotIn("NODE_EXTRA_CA_CERTS", os.environ)
 

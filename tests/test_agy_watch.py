@@ -680,6 +680,11 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             {
                 "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:42424",
                 "ANTIGRAVITY_PARENT_PID": "99999",
+                "DISPLAY": ":0",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_CURRENT_DESKTOP": "COSMIC",
+                "DESKTOP_SESSION": "cosmic",
+                "BROWSER": "firefox",
                 "REGULAR_KEEP_VAR": "keep-me",
                 "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
                 "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
@@ -702,6 +707,9 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
         for sub, env in observed_envs:
             ag_keys = [k for k in env if k.startswith("ANTIGRAVITY_")]
             self.assertEqual(ag_keys, [], f"ANTIGRAVITY_* leaked to {sub}: {ag_keys}")
+            for gui_key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"):
+                self.assertNotIn(gui_key, env, f"{gui_key} leaked to {sub}")
+            self.assertEqual(env.get("BROWSER"), "/bin/false", f"Missing BROWSER=/bin/false in {sub}")
             self.assertEqual(env.get("REGULAR_KEEP_VAR"), "keep-me", f"Missing REGULAR_KEEP_VAR in {sub}")
             if sub in ("models", "--print"):
                 self.assertEqual(env.get("HTTPS_PROXY"), "http://127.0.0.1:10809", f"Missing proxy in {sub}")
@@ -1615,6 +1623,63 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(res_clean_perm["status"], "fail")
             self.assertEqual(res_clean_perm["failed_checks"], ["cli_log_markers"])
             self.assertFalse(res_clean_perm["checks"]["cli_log_markers"]["network_induced"])
+
+    def test_run_agy_smoke_auth_failure_does_not_retry_and_silent_auth_ok_passes(self) -> None:
+        auth_fail_log = (
+            "I1226 14:35:59.917929 1 printmode.go:430] Print mode: not authenticated, trying silent auth\n"
+            "W1226 14:35:59.918858 237 composite_token_storage.go:987] Failed to load stored token from keyring, falling back to file: The name is not activatable\n"
+            "I1226 14:35:59.918899 1 printmode.go:436] Print mode: silent auth failed\n"
+            "I1226 14:35:59.918905 1 printmode.go:453] Print mode: triggering interactive OAuth\n"
+            "I1226 14:35:59.918917 1 browser.go:58] consumerOAuth: starting OAuth flow\n"
+        )
+        auth_ok_log = (
+            "I1226 14:45:22.868282 1 printmode.go:430] Print mode: not authenticated, trying silent auth\n"
+            "I1226 14:45:27.539835 1 printmode.go:432] Print mode: silent auth succeeded\n"
+            "I1226 14:45:29.042234 226 experiment_manager.go:118] Experiments refreshed after login\n"
+            "I1226 14:45:29.042234 226 model_resolver.go:99] Propagating selected model override to backend: Gemini Helium (High)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-auth-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ):
+            # 1) Silent auth failure + timeout stops after 1 attempt and reports auth_required
+            calls_fail = {"n": 0}
+            base_fail = _make_fake_agy_runner()
+
+            def timeout_auth_runner(cmd, **kwargs):
+                if "--print" in cmd:
+                    calls_fail["n"] += 1
+                    log_path = Path(cmd[cmd.index("--log-file") + 1])
+                    log_path.write_text(auth_fail_log, encoding="utf-8")
+                    raise subprocess.TimeoutExpired(cmd, 60.0)
+                return base_fail(cmd, **kwargs)
+
+            res_fail = aw_mod.run_agy_smoke(
+                host_name="asus-nix",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=timeout_auth_runner,
+            )
+            self.assertEqual(calls_fail["n"], 1)
+            self.assertEqual(res_fail["status"], "fail")
+            self.assertIn("cli_log_markers", res_fail["failed_checks"])
+            self.assertTrue(res_fail["checks"]["cli_log_markers"]["auth_required"])
+
+            # 2) Early "not authenticated, trying silent auth" followed by success is NOT auth_required
+            res_ok = aw_mod.run_agy_smoke(
+                host_name="asus-nix",
+                model="gemini-helium-high",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _b: "/usr/local/bin/agy",
+                run_fn=_make_fake_agy_runner(log_text=auth_ok_log),
+            )
+            self.assertEqual(res_ok["status"], "ok", res_ok)
+            self.assertFalse(res_ok["checks"]["cli_log_markers"]["auth_required"])
 
     def test_resolved_startup_blocked_error_does_not_trigger_post_upgrade_bead(self) -> None:
         with tempfile.TemporaryDirectory(prefix="agy-watch-resolved-sb-") as td:
