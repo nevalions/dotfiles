@@ -375,7 +375,21 @@ def _resolve_repo_and_issue(args: argparse.Namespace) -> tuple[str, str | None]:
     return ".", None
 
 
+def _enable_line_editing() -> bool:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        import readline
+
+        if hasattr(readline, "set_auto_history"):
+            readline.set_auto_history(False)
+    except (ImportError, OSError):
+        return False
+    return True
+
+
 def _prompt_new_bead(repo_root: Path) -> BeadIssue | None:
+    _enable_line_editing()
     try:
         title = input("New bead title (blank to cancel): ").strip()
     except EOFError:
