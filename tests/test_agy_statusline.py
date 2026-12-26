@@ -45,7 +45,7 @@ class AgyStatuslineTests(unittest.TestCase):
         out = statusline.format_statusline(payload, now=now, color=False, home=Path("/home/user"))
         self.assertEqual(
             out,
-            "dotfiles (main*) | Gemini 4 Hydrogen (high) | [▓▓▓▓▓░░░░░] 550k/1000k | Σ 210k $0.42 | 5h [▓▓░░░] 43% ↻2h10m | 7d [░░░░░] 12% ↻3d3h",
+            "dotfiles (main*) | Gemini 4 Hydrogen (high) | [▓▓▓▓▓░░░░░] 55% | Σ 210k $0.42 | 5h [▓▓░░░] 43% ↻2h10m | 7d [░░░░░] 12% ↻3d3h",
         )
 
     def test_wraps_to_two_lines_when_narrow(self):
@@ -61,7 +61,7 @@ class AgyStatuslineTests(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(len(lines), 2)
         self.assertEqual(lines[0], "dotfiles (feat/status) | Gemini 4 Argon (Medium)")
-        self.assertEqual(lines[1], "[▓░░░░░░░░░] 149k/1048k | 7d [░░░░░] 6% ↻6d11h")
+        self.assertEqual(lines[1], "[▓░░░░░░░░░] 14% | 7d [░░░░░] 6% ↻6d11h")
 
     def test_filters_multiple_families_by_active_model(self):
         payload = {
@@ -98,7 +98,7 @@ class AgyStatuslineTests(unittest.TestCase):
         out = statusline.format_statusline(payload, color=True, home=Path("/home/user"))
         self.assertIn("~\033[2m | \033[0mGemini 4", out)
         self.assertIn("[plan] [NORMAL] sub:1 tasks:2", out)
-        self.assertIn("\033[31m[▓▓▓▓▓▓▓▓░░] 160k/200k\033[0m", out)
+        self.assertIn("\033[31m[▓▓▓▓▓▓▓▓░░] 80%\033[0m", out)
         self.assertIn("\033[31m5h [▓▓▓▓░] 95%\033[0m", out)
 
     def test_cli_handles_empty_or_invalid_stdin_without_failing(self):
@@ -130,7 +130,119 @@ class AgyStatuslineTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0)
-        self.assertEqual(res.stdout, "demo | Gemini 4 | [▓▓░░░░░░░░] 20k/100k | 5h [▓░░░░] 20% ↻10m")
+        self.assertEqual(res.stdout, "demo | Gemini 4 | [▓▓░░░░░░░░] 20% | 5h [▓░░░░] 20% ↻10m")
+
+    def test_context_uses_current_usage_with_compaction_percentage(self):
+        payload = {
+            "cwd": "/tmp/demo",
+            "model": {"display_name": "Gemini 4"},
+            "context_window": {
+                "context_window_size": 1_048_576,
+                "used_percentage": 57.0,
+                "current_usage": {
+                    "input_tokens": 6_105,
+                    "cache_read_input_tokens": 138_785,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": 420,
+                },
+            },
+            "terminal_width": 200,
+        }
+        out = statusline.format_statusline(payload, color=True)
+        self.assertIn("\033[33m[▓▓▓▓▓░░░░░] 145k (57%)\033[0m", out)
+        self.assertNotIn("597k/1048k", out)
+
+    def test_context_falls_back_to_current_usage_when_percentage_unusable(self):
+        base_usage = {
+            "input_tokens": 6_105,
+            "cache_read_input_tokens": 138_785,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 420,
+        }
+        cases = (
+            {"context_window_size": 1_048_576, "used_percentage": 0, "current_usage": base_usage},
+            {"context_window_size": 1_048_576, "used_percentage": None, "current_usage": base_usage},
+            {"context_window_size": 1_048_576, "current_usage": base_usage},
+            {"context_window_size": 1_048_576, "used_percentage": True, "current_usage": base_usage},
+            {"context_window_size": 1_048_576, "used_percentage": float("nan"), "current_usage": base_usage},
+            {"context_window_size": 1_048_576, "used_percentage": float("inf"), "current_usage": base_usage},
+        )
+        for cw in cases:
+            with self.subTest(cw=cw):
+                out = statusline.format_statusline({"context_window": cw}, color=False)
+                self.assertEqual(out, "[▓░░░░░░░░░] 145k/1048k")
+
+    def test_context_current_usage_with_zero_window_size(self):
+        cw = {
+            "context_window_size": 0,
+            "current_usage": {
+                "input_tokens": 6_105,
+                "cache_read_input_tokens": 138_785,
+                "output_tokens": 420,
+            },
+        }
+        out = statusline.format_statusline({"context_window": cw}, color=True)
+        self.assertEqual(out, "[░░░░░░░░░░] 145k")
+
+    def test_context_without_positive_current_usage_renders_percentage_only(self):
+        for current_usage in (
+            None,
+            {
+                "input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "output_tokens": 0,
+            },
+        ):
+            with self.subTest(current_usage=current_usage):
+                cw = {
+                    "context_window_size": 100_000,
+                    "used_percentage": 20,
+                    "current_usage": current_usage,
+                }
+                out = statusline.format_statusline({"context_window": cw}, color=False)
+                self.assertEqual(out, "[▓▓░░░░░░░░] 20%")
+                self.assertNotIn("0k (20%)", out)
+                self.assertNotIn("20k/100k", out)
+
+    def test_total_tokens_and_cost_guardrails(self):
+        payload = {
+            "context_window": {
+                "total_input_tokens": 12_000,
+                "total_output_tokens": -500,
+                "context_window_size": 1_048_576,
+                "used_percentage": 10,
+                "current_usage": {
+                    "input_tokens": 1_000,
+                    "cache_read_input_tokens": 200_000,
+                    "output_tokens": 200,
+                },
+            },
+            "terminal_width": 200,
+        }
+        out = statusline.format_statusline(payload, color=False)
+        self.assertEqual(out, "[▓░░░░░░░░░] 201k (10%) | Σ 12k")
+
+        for bad_in, bad_out in ((True, False), (float("nan"), float("inf")), (-100, -200)):
+            with self.subTest(bad_in=bad_in, bad_out=bad_out):
+                bad_payload = {
+                    "context_window": {
+                        "total_input_tokens": bad_in,
+                        "total_output_tokens": bad_out,
+                        "used_percentage": 10,
+                    }
+                }
+                out = statusline.format_statusline(bad_payload, color=False)
+                self.assertEqual(out, "[▓░░░░░░░░░] 10%")
+
+        for bad_usd in (True, float("nan"), float("inf"), -1.5, 0):
+            with self.subTest(bad_usd=bad_usd):
+                cost_payload = {
+                    "context_window": {"total_input_tokens": 5_000, "used_percentage": 10},
+                    "cost": {"total_usd": bad_usd},
+                }
+                out = statusline.format_statusline(cost_payload, color=False)
+                self.assertEqual(out, "[▓░░░░░░░░░] 10% | Σ 5k")
 
 
 if __name__ == "__main__":

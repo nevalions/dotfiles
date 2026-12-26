@@ -63,12 +63,12 @@ Single line when `terminal_width` fits, splitting cleanly onto two lines in
 narrow panes:
 
 ```text
-dotfiles (main*) | Gemini Helium (High) | [▓▓░░░░░░░░] 149k/1048k | Σ 210k $0.42 | 5h [▓▓░░░] 43% ↻2h10m | 7d [░░░░░] 12% ↻3d3h
+dotfiles (main*) | Gemini Helium (High) | [▓▓▓▓▓░░░░░] 145k (57%) | Σ 210k $0.42 | 5h [▓▓░░░] 43% ↻2h10m | 7d [░░░░░] 12% ↻3d3h
 ```
 
 - **Directory & branch**: current folder basename, plus VCS branch and `*` when dirty.
 - **Model & effort**: active model display name and reasoning effort, plus compact `[plan]` / `[auto]` / `[edits]`, Vim mode, and active subagent/task badges when active.
-- **Context window**: 10-cell bar (`▓`/`░`) with `used/window` (`k`), turning yellow at 50% and red at 75%.
+- **Context window**: 10-cell bar (`▓`/`░`) with `used (pct%)` (exact `current_usage` tokens and compaction-aligned `used_percentage`), falling back to `used/window` when `used_percentage` is absent or `0` (or `used` when `context_window_size` is `0`), and `pct%` when `current_usage` is unavailable, turning yellow at 50% and red at 75%.
 - **Current session usage**: cumulative tokens (`Σ`) and estimated USD spend when reported.
 - **Limits**: active 5-hour (`5h`) and weekly (`7d`) quota bars (`used %` + `↻` reset countdown), turning yellow at 70% and red at 90%, plus positive AI credit balances when present.
 

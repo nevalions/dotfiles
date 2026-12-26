@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -173,24 +174,43 @@ def _model_label(payload: dict) -> str:
     return name
 
 
-def _context_segment(cw: dict) -> tuple[str, str | None]:
-    size = int(cw.get("context_window_size") or 0)
-    raw_pct = cw.get("used_percentage")
-    pct: float | None = None
-    if isinstance(raw_pct, (int, float)):
-        pct = max(0.0, min(100.0, float(raw_pct)))
-    elif size > 0 and isinstance(cw.get("current_usage"), dict):
-        cur = cw["current_usage"]
-        used_cur = sum(
-            int(cur.get(k) or 0)
-            for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
-        )
-        pct = max(0.0, min(100.0, (used_cur / size) * 100.0))
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
-    pct_val = 0.0 if pct is None else pct
-    if size > 0:
-        used = int((size * int(pct_val)) // 100) if pct_val == int(pct_val) else round(size * pct_val / 100.0)
-        return (f"[{fmt_bar(pct_val, 10)}] {fmt_k(used)}/{fmt_k(size)}", _tone_for(pct_val, 50.0, 75.0))
+
+def _safe_nonneg_int(value: object) -> int:
+    return max(0, int(value)) if _is_finite_number(value) else 0
+
+
+def _current_usage_tokens(cw: dict) -> int | None:
+    cur = cw.get("current_usage")
+    if not isinstance(cur, dict):
+        return None
+    total = sum(
+        _safe_nonneg_int(cur.get(k))
+        for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
+    )
+    return total if total > 0 else None
+
+
+def _context_segment(cw: dict) -> tuple[str, str | None]:
+    size = _safe_nonneg_int(cw.get("context_window_size"))
+    raw_pct = cw.get("used_percentage")
+    pct_from_raw = max(0.0, min(100.0, float(raw_pct))) if _is_finite_number(raw_pct) else None
+    used_cur = _current_usage_tokens(cw)
+
+    if used_cur is not None and pct_from_raw is not None and pct_from_raw > 0.0:
+        return (
+            f"[{fmt_bar(pct_from_raw, 10)}] {fmt_k(used_cur)} ({round(pct_from_raw)}%)",
+            _tone_for(pct_from_raw, 50.0, 75.0),
+        )
+    if used_cur is not None:
+        if size > 0:
+            pct_val = max(0.0, min(100.0, (used_cur / size) * 100.0))
+            return (f"[{fmt_bar(pct_val, 10)}] {fmt_k(used_cur)}/{fmt_k(size)}", _tone_for(pct_val, 50.0, 75.0))
+        return (f"[{fmt_bar(0.0, 10)}] {fmt_k(used_cur)}", None)
+
+    pct_val = 0.0 if pct_from_raw is None else pct_from_raw
     return (f"[{fmt_bar(pct_val, 10)}] {round(pct_val)}%", _tone_for(pct_val, 50.0, 75.0))
 
 
@@ -260,13 +280,13 @@ def format_statusline(
     if cw:
         metrics.append(_context_segment(cw))
 
-    total_tokens = int(cw.get("total_input_tokens") or 0) + int(cw.get("total_output_tokens") or 0)
+    total_tokens = _safe_nonneg_int(cw.get("total_input_tokens")) + _safe_nonneg_int(cw.get("total_output_tokens"))
     cost = payload.get("cost") if isinstance(payload.get("cost"), dict) else {}
     total_usd = cost.get("total_usd")
     usage_parts: list[str] = []
     if total_tokens > 0:
         usage_parts.append(f"Σ {fmt_tokens(total_tokens)}")
-    if isinstance(total_usd, (int, float)) and total_usd > 0:
+    if _is_finite_number(total_usd) and float(total_usd) > 0:
         usage_parts.append(f"${total_usd:.2f}")
     if usage_parts:
         metrics.append((" ".join(usage_parts), "dim"))

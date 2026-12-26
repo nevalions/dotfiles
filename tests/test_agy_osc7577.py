@@ -376,7 +376,7 @@ class AgyOsc7577Tests(unittest.TestCase):
         ):
             rc = statusline.main()
         self.assertEqual(rc, 0)
-        self.assertEqual(stdout.getvalue(), "demo | Gemini 4 | [▓▓░░░░░░░░] 20k/100k")
+        self.assertEqual(stdout.getvalue(), "demo | Gemini 4 | [▓▓░░░░░░░░] 20%")
 
     def test_mac_is_secret_suffix_sha256_for_protocol_compat(self):
         token = "secret-token-123"
