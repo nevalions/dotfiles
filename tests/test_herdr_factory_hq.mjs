@@ -2144,6 +2144,11 @@ test("beads tab + New Work validates empty title then creates and spawns with ch
   assert.match(view.flash.text, /Enter a bead title/);
 
   // Pick remote repo worker1/other, priority P0, lanes 3, mode pr, enter title and annotation.
+  const allNodesChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "All nodes");
+  assert.ok(allNodesChip, "All nodes toggle chip rendered");
+  allNodesChip.fn({}, cx);
+  sink.handlers.length = 0;
+  view.render(cx);
   const repoChip = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "worker1/other");
   assert.ok(repoChip, "remote repo chip rendered");
   repoChip.fn({}, cx);
@@ -2979,4 +2984,332 @@ test("factory-decisions and factory-deployments headers and footers wrap cleanly
   assert.ok(depFooter && depFooter.calls.includes("flex_wrap"), "dep-footer uses flex_wrap");
   assert.ok(!depFooter.calls.includes("overflow_hidden"), "dep-footer omits overflow_hidden");
   assert.ok(!depFooter.calls.includes("h"), "dep-footer omits fixed h()");
+});
+
+test("attentionBeadContext, local prefix normalization, and resolveRepoTargetForAlert resolve repos automatically", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    autospawn_repos: [
+      { repo: "dotfiles", repo_paths: ["local:/home/linroot/dotfiles", "archlinux:/home/linroot/dotfiles"] },
+      { repo: "agent-ui", repo_paths: ["/home/linroot/code/agent-ui", "archlinux:/home/linroot/code/agent-ui"] },
+      { repo: "purpleflow", repo_paths: ["/home/linroot/code/purpleflow"] },
+      { repo: "news-writer", repo_paths: ["/home/linroot/code/news-writer"] },
+      { repo: "news-writer-backend", repo_paths: ["/home/linroot/code/news-writer-backend"] },
+      { repo: "kube-lvl47", repo_paths: ["/home/linroot/code/kube-lvl47", "archlinux:/home/linroot/code/kube-lvl47"] },
+    ],
+    beads: {
+      ...SNAPSHOT.beads,
+      issues: [
+        {
+          id: "kube-vgq8o.6",
+          title: "Fix cert alert",
+          status: "open",
+          priority: 1,
+          repo: "kube-lvl47",
+          repo_path: "/home/linroot/code/kube-lvl47",
+          machine: "archlinux",
+        },
+      ],
+    },
+    alerts: [
+      {
+        alert_id: "al-bead-ref",
+        source: "proactive_notify",
+        title: "Alert referencing bead",
+        body: "Bead: kube-vgq8o.6 (kube-lvl47)\nSee logs",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+      {
+        alert_id: "al-issue-pipe",
+        source: "human_notify",
+        title: "Escalation",
+        body: "Issue: missing-1 | Repo: purpleflow\nAction needed",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+      {
+        alert_id: "alert-9158409efb4c",
+        source: "git_freshness",
+        title: "2 local repo(s) auto-pull blocked",
+        body: "Automatic fast-forward pull blocked on: agent-ui (dirty_conflict: edit); purpleflow (diverged: ahead 1).",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+      {
+        alert_id: "al-bound",
+        source: "human_notify",
+        title: "Check rollout",
+        body: "Failure in news-writer-backend pod",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+      {
+        alert_id: "al-title-wins",
+        source: "human_notify",
+        title: "Regression in kube-lvl47",
+        body: "See news-writer for comparison",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+      {
+        alert_id: "al-qual",
+        source: "human_notify",
+        title: "Inspect archlinux:kube-lvl47",
+        body: "Mentioned news-writer",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+      {
+        alert_id: "al-hq",
+        source: "proactive_permission",
+        title: "Permission waiting",
+        body: "No repo mentioned here",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+    ],
+  };
+
+  const { view } = await boot(snap, { props: { tab: "dash" } });
+
+  const localDf = view.findRepoTarget("local:dotfiles", "", "", { fallbackFirst: false });
+  assert.equal(localDf.machine, "");
+  assert.equal(localDf.repoPath, "/home/linroot/dotfiles");
+
+  const catalog = view.spawnRepoCatalog();
+  assert.ok(catalog.some((r) => r.repo === "dotfiles" && r.machine === ""), "local: prefix normalized to empty machine");
+
+  const beadCtx = view.attentionBeadContext({ kind: "alert", target_id: "al-bead-ref", label: "Alert referencing bead" });
+  assert.equal(beadCtx.issueId, "kube-vgq8o.6");
+  assert.equal(beadCtx.machine, "archlinux", "attentionBeadContext copies hit.machine when repo_path lacks prefix");
+
+  const issuePipe = view.resolveRepoTargetForAlert(
+    { kind: "alert", target_id: "al-issue-pipe", label: "Escalation", detail: "" },
+    null,
+    snap.alerts[1],
+    null,
+    null,
+  );
+  assert.equal(issuePipe.repo, "purpleflow");
+  assert.equal(issuePipe.machine, "");
+
+  const fresh = view.resolveRepoTargetForAlert(
+    { kind: "alert", target_id: "alert-9158409efb4c", label: "2 local repo(s) auto-pull blocked", detail: "" },
+    null,
+    snap.alerts[2],
+    null,
+    null,
+  );
+  assert.equal(fresh.repo, "agent-ui");
+  assert.equal(fresh.machine, "");
+
+  const bound = view.resolveRepoTargetForAlert(
+    { kind: "alert", target_id: "al-bound", label: "Check rollout", detail: "" },
+    null,
+    snap.alerts[3],
+    null,
+    null,
+  );
+  assert.equal(bound.repo, "news-writer-backend");
+
+  const titleWins = view.resolveRepoTargetForAlert(
+    { kind: "alert", target_id: "al-title-wins", label: "Regression in kube-lvl47", detail: "" },
+    null,
+    snap.alerts[4],
+    null,
+    null,
+  );
+  assert.equal(titleWins.repo, "kube-lvl47");
+  assert.equal(titleWins.machine, "");
+
+  const qual = view.resolveRepoTargetForAlert(
+    { kind: "alert", target_id: "al-qual", label: "Inspect archlinux:kube-lvl47", detail: "" },
+    null,
+    snap.alerts[5],
+    null,
+    null,
+  );
+  assert.equal(qual.repo, "kube-lvl47");
+  assert.equal(qual.machine, "archlinux");
+
+  const hq = view.resolveRepoTargetForAlert(
+    { kind: "alert", target_id: "al-hq", label: "Permission waiting", detail: "" },
+    null,
+    snap.alerts[6],
+    null,
+    null,
+  );
+  assert.equal(hq.repo, "dotfiles");
+  assert.equal(hq.machine, "");
+
+  const ceoHit = view.resolveRepoTargetForAlert({ kind: "ceo", target_id: "ceo", label: "CEO blocked", detail: "" }, null, null, null, null);
+  assert.equal(ceoHit.repo, "dotfiles");
+
+  const noDfSnap = {
+    ...snap,
+    autospawn_repos: [{ repo: "agent-ui", repo_paths: ["/home/linroot/code/agent-ui"] }],
+  };
+  const { view: viewNoDf } = await boot(noDfSnap, { props: { tab: "dash" } });
+  const ceoMiss = viewNoDf.resolveRepoTargetForAlert({ kind: "ceo", target_id: "ceo", label: "CEO blocked", detail: "" }, null, null, null, null);
+  assert.deepEqual(ceoMiss, { repo: "", repoPath: "", machine: "" });
+});
+
+test("spawnComposer collapses auto-matched repo, deduplicates nodes, and filters past index 16 without render mutations", async () => {
+  const manyRepos = [];
+  for (let i = 0; i < 26; i += 1) {
+    const name = `repo-${String(i).padStart(2, "0")}`;
+    manyRepos.push({ repo: name, repo_paths: [`/home/linroot/code/${name}`, `archlinux:/home/linroot/code/${name}`] });
+  }
+  const snap = {
+    ...SNAPSHOT,
+    autospawn_repos: manyRepos,
+    alerts: [
+      {
+        alert_id: "al-auto",
+        source: "git_freshness",
+        title: "repo-25 auto-pull blocked",
+        body: "Automatic fast-forward pull blocked on: repo-25 (dirty)",
+        status: "open",
+        machine: "",
+        issue_id: "",
+        repo: "",
+        repo_path: "",
+      },
+    ],
+    attention: [
+      {
+        severity: "warn",
+        kind: "alert",
+        target_id: "al-auto",
+        tab: "dash",
+        label: "repo-25 auto-pull blocked",
+        detail: "Automatic fast-forward pull blocked on: repo-25 (dirty)",
+        sort_ts: NOW - 10,
+      },
+    ],
+  };
+
+  const { view, cx, sink } = await boot(snap, { props: { tab: "dash" } });
+  view.openSpawnFromAlert(snap.attention[0], cx, { preferNew: true });
+  assert.equal(view.spawnDraft.repo, "repo-25");
+  assert.equal(view.spawnDraft.repoAutoMatched, true);
+  assert.equal(view.spawnRepoPickerOpen, false);
+
+  sink.handlers.length = 0;
+  const collapsedText = text(view.render(cx)[ELEMENT]);
+  assert.match(collapsedText, /auto/);
+  assert.match(collapsedText, /Change repo/);
+  assert.equal(
+    sink.handlers.some((h) => h.kind === "on_click" && text(h.node).trim() === "repo-00"),
+    false,
+    "auto-matched composer hides flat repo chips by default",
+  );
+
+  const toggleBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Change repo");
+  assert.ok(toggleBtn);
+  toggleBtn.fn({ stop_propagation: () => {} }, cx);
+  assert.equal(view.spawnRepoPickerOpen, true);
+
+  sink.handlers.length = 0;
+  const openText = text(view.render(cx)[ELEMENT]);
+  assert.match(openText, /All nodes/);
+  assert.match(openText, /\+4 more — type to filter/);
+  assert.equal(
+    sink.handlers.some((h) => h.kind === "on_click" && text(h.node).trim() === "archlinux/repo-00"),
+    false,
+    "deduplicates remote duplicate when All nodes is off",
+  );
+
+  view.spawnRepoFilterInput.emit("focus", {}, cx);
+  assert.equal(view.spawnRepoFilterFocused, true);
+  view.onKey({ key: "1" }, cx);
+  assert.equal(view.tab, "dash", "typing in repo filter does not switch tabs");
+  view.spawnRepoFilterInput.set_value("archlinux");
+  view.spawnRepoFilterInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  assert.ok(
+    sink.handlers.some((h) => h.kind === "on_click" && text(h.node).trim() === "archlinux/repo-00"),
+    "filtering by machine name finds remote duplicates without toggling All nodes",
+  );
+  assert.ok(
+    sink.handlers.some((h) => h.kind === "on_click" && text(h.node).trim() === "archlinux/repo-24"),
+    "filtering by machine name reveals remote repos past index 16",
+  );
+
+  view.spawnRepoFilterInput.set_value("archlinux/repo-24");
+  view.spawnRepoFilterInput.emit("change", {}, cx);
+  sink.handlers.length = 0;
+  view.render(cx);
+  assert.ok(
+    sink.handlers.some((h) => h.kind === "on_click" && text(h.node).trim() === "archlinux/repo-24"),
+    "filtering by machine/repo finds remote duplicate without toggling All nodes",
+  );
+
+  view.spawnRepoFilterInput.set_value("archlinux:repo-24");
+  view.spawnRepoFilterInput.emit("change", {}, cx);
+  sink.handlers.length = 0;
+  view.render(cx);
+  assert.ok(
+    sink.handlers.some((h) => h.kind === "on_click" && text(h.node).trim() === "archlinux/repo-24"),
+    "filtering by machine:repo finds remote duplicate without toggling All nodes",
+  );
+
+  view.spawnRepoFilterInput.set_value("repo-24");
+  view.spawnRepoFilterInput.emit("change", {}, cx);
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  const chip24 = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "repo-24");
+  assert.ok(chip24, "filtering reveals repo past index 16");
+  chip24.fn({}, cx);
+
+  assert.equal(view.spawnDraft.repo, "repo-24");
+  assert.equal(view.spawnDraft.repoAutoMatched, false);
+  assert.equal(view.spawnRepoPickerOpen, false);
+  assert.equal(view.spawnRepoFilterFocused, false);
+  assert.equal(view.spawnRepoQuery, "");
+  assert.equal(view.spawnRepoFilterInput.value(), "");
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  const reopenBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Change repo");
+  assert.ok(reopenBtn);
+  reopenBtn.fn({ stop_propagation: () => {} }, cx);
+  view.spawnRepoFilterInput.emit("focus", {}, cx);
+  assert.equal(view.spawnRepoFilterFocused, true);
+
+  sink.handlers.length = 0;
+  view.render(cx);
+  const hideBtn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).trim() === "Hide repos");
+  assert.ok(hideBtn);
+  hideBtn.fn({ stop_propagation: () => {} }, cx);
+  assert.equal(view.spawnRepoPickerOpen, false);
+  assert.equal(view.spawnRepoFilterFocused, false);
+
+  view.onKey({ key: "Escape" }, cx);
+  assert.equal(view.spawnDraft, null, "Escape closes spawn modal on first press after collapsing repo picker");
 });

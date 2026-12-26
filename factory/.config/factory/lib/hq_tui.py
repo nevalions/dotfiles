@@ -84,6 +84,7 @@ from .ledger import (
     SkillEvaluationRecord,
     SkillObservationRecord,
     TokenUsageRecord,
+    extract_alert_bead_refs,
 )
 from .proactive import (
     ProactiveConfig,
@@ -244,6 +245,7 @@ class HqTuiState:
     spawn_issue_title: str = ""
     spawn_repo_options: list[tuple[str, str, str]] = field(default_factory=list)
     spawn_repo_index: int = 0
+    spawn_repo_query: str = ""
     spawn_existing_repo_index: int = 0
     spawn_title: str = ""
     spawn_priority: int = 2
@@ -618,9 +620,14 @@ def _render_footer(state: HqTuiState, width: int) -> RenderedLine:
         return RenderedLine(clamp_text(hint, width), "accent")
     if state.spawn_mode:
         if state.spawn_kind == "new":
-            hint = "Tab:next field  Left/Right:repo/prio  Ctrl+T:toggle  Enter:start  Esc:cancel"
-            if width < 82:
-                hint = "Tab:field  L/R:repo/prio  ^T:mode  Enter:start  Esc:cancel"
+            if state.spawn_field == "repo":
+                hint = "Tab:next field  Type:filter  Left/Right:match  Ctrl+U:clear  Ctrl+T:toggle  Enter:start  Esc:cancel"
+                if width < 96:
+                    hint = "Tab:field  Type:filter  L/R:repo  ^U:clr  ^T:mode  Enter:start  Esc:cancel"
+            else:
+                hint = "Tab:next field  Left/Right:repo/prio  Ctrl+T:toggle  Enter:start  Esc:cancel"
+                if width < 82:
+                    hint = "Tab:field  L/R:repo/prio  ^T:mode  Enter:start  Esc:cancel"
         else:
             hint = "Type:annotation  Ctrl+T:new bead  Enter:start  Esc:cancel"
             if width < 72:
@@ -1639,6 +1646,131 @@ def render_decision_modal(state: HqTuiState, width: int, height: int) -> list[Re
 
 _SPAWN_NEW_FIELDS: tuple[str, ...] = ("title", "repo", "priority", "note")
 
+_HQ_DOTFILES_ALERT_SOURCES: frozenset[str] = frozenset(
+    {
+        "ceo_blocked",
+        "ceo_permission",
+        "proactive_permission",
+        "proactive_timeout",
+        "proactive_fallback",
+        "proactive_undelivered",
+        "honcho_not_configured",
+        "agy_watch",
+        "agy_host_error",
+        "agy_model_error",
+        "agy_eligibility_error",
+        "startup_blocked",
+    }
+)
+
+
+def _spawn_option_canonical_name(label: str, repo_path: str, machine: str) -> str:
+    clean_lbl = label[len(machine) + 1 :] if (machine and label.startswith(f"{machine}:")) else label
+    return canonical_repo_name(clean_lbl, repo_path, machine)
+
+
+def _filtered_spawn_repo_indices(state: HqTuiState) -> list[int]:
+    options = state.spawn_repo_options
+    q = state.spawn_repo_query.strip().lower()
+    if not q:
+        return list(range(len(options)))
+    return [i for i, (lbl, path, _mach) in enumerate(options) if q in f"{lbl} {path}".lower()]
+
+
+def _lookup_repo_in_options(
+    options: Sequence[tuple[str, str, str]],
+    repo_name: str,
+    *,
+    preferred_machine: str = "",
+) -> tuple[str, str, str]:
+    target = canonical_repo_name(repo_name, "", preferred_machine).lower()
+    if not target:
+        return ("", "", "")
+    matches: list[tuple[str, str, str]] = []
+    for opt_lbl, opt_p, opt_m in options:
+        opt_canon = _spawn_option_canonical_name(opt_lbl, opt_p, opt_m)
+        if opt_canon.lower() == target:
+            matches.append((opt_canon, opt_p, opt_m))
+    if not matches:
+        return ("", "", "")
+    pref = preferred_machine.strip()
+    if pref == "local":
+        pref = ""
+    if pref:
+        for row in matches:
+            if row[2] == pref:
+                return row
+    for row in matches:
+        if not row[2]:
+            return row
+    return matches[0]
+
+
+def _infer_repo_from_text(
+    options: Sequence[tuple[str, str, str]],
+    *,
+    primary_text: str,
+    secondary_text: str,
+    preferred_machine: str = "",
+) -> tuple[str, str, str]:
+    if not options:
+        return ("", "", "")
+    canon_entries: list[tuple[str, str, str, str]] = [
+        (_spawn_option_canonical_name(opt_lbl, opt_p, opt_m), opt_lbl, opt_p, opt_m)
+        for opt_lbl, opt_p, opt_m in options
+    ]
+    unique_repos: dict[str, str] = {}
+    for canon, _opt_lbl, _opt_p, _opt_m in canon_entries:
+        if canon and len(canon) >= 3:
+            key = canon.lower()
+            if key not in unique_repos:
+                unique_repos[key] = canon
+
+    for raw in (primary_text, secondary_text):
+        text = (raw or "").strip()
+        if not text:
+            continue
+        best_qual: tuple[int, int, str, str, str] | None = None
+        for canon, _opt_lbl, opt_p, opt_m in canon_entries:
+            if not opt_m or not canon:
+                continue
+            for sep in ("/", ":"):
+                pat = re.compile(
+                    rf"(?:^|(?<![A-Za-z0-9_-])){re.escape(f'{opt_m}{sep}{canon}')}(?=$|(?![A-Za-z0-9_-]))",
+                    re.IGNORECASE,
+                )
+                match = pat.search(text)
+                if match is None:
+                    continue
+                cand = (match.start(), -len(canon), canon, opt_p, opt_m)
+                if best_qual is None or cand[:2] < best_qual[:2]:
+                    best_qual = cand
+        if best_qual is not None:
+            return (best_qual[2], best_qual[3], best_qual[4])
+
+        best_plain: tuple[int, int, str] | None = None
+        for canon in unique_repos.values():
+            pat = re.compile(
+                rf"(?:^|(?<![A-Za-z0-9_-])){re.escape(canon)}(?=$|(?![A-Za-z0-9_-]))",
+                re.IGNORECASE,
+            )
+            match = pat.search(text)
+            if match is None:
+                continue
+            cand_plain = (match.start(), -len(canon), canon)
+            if best_plain is None or cand_plain[:2] < best_plain[:2]:
+                best_plain = cand_plain
+        if best_plain is not None:
+            resolved = _lookup_repo_in_options(
+                options,
+                best_plain[2],
+                preferred_machine=preferred_machine,
+            )
+            if resolved[1]:
+                return resolved
+
+    return ("", "", "")
+
 
 def _split_repo_path_and_machine(raw_path: str, machine_hint: str = "") -> tuple[str, str]:
     raw_s = (raw_path or "").strip()
@@ -1704,6 +1836,7 @@ def _collect_spawn_repo_options(state: HqTuiState) -> list[tuple[str, str, str]]
     for rel in state.releases:
         _add(rel.repo_name, rel.repo_root, rel.machine)
 
+    options.sort(key=lambda item: (1 if item[2] else 0, item[0].lower(), item[1]))
     return options
 
 
@@ -1780,6 +1913,7 @@ def _open_spawn_modal(
     state.spawn_issue_title = issue_title.strip()
     state.spawn_repo_options = options
     state.spawn_repo_index = selected_idx
+    state.spawn_repo_query = ""
     state.spawn_existing_repo_index = selected_idx
     state.spawn_title = title
     state.spawn_priority = max(0, min(4, int(priority)))
@@ -1864,8 +1998,14 @@ def render_spawn_modal(state: HqTuiState, width: int, height: int) -> list[Rende
         ("Target Repo: ", "muted"),
         (repo_label, "accent" if repo_active else "normal"),
     ]
-    if repo_active and len(state.spawn_repo_options) > 1:
-        repo_segs.append(("  (←/→)", "muted"))
+    if state.spawn_repo_query:
+        matched_count = len(_filtered_spawn_repo_indices(state))
+        total_count = len(state.spawn_repo_options)
+        repo_segs.append(
+            (f"  [{state.spawn_repo_query}_] {matched_count}/{total_count}", "key" if repo_active else "muted")
+        )
+    elif repo_active and len(state.spawn_repo_options) > 1:
+        repo_segs.append(("  (←/→, type to filter)", "muted"))
     top_lines.append(_dl(clamp_segments(tuple(repo_segs), w), "normal"))
 
     if state.spawn_kind == "new":
@@ -3172,11 +3312,12 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
             )
 
     if item.kind in ("alert", "permission"):
-        matched_alert = next((a for a in state.open_alerts if a.alert_id == item.target_id), None)
+        _, raw_target_id = split_machine_key(item.target_id)
+        target_ids = {t for t in (item.target_id, raw_target_id) if t}
+        matched_alert = next((a for a in state.open_alerts if a.alert_id in target_ids), None)
         if matched_alert is None and item.kind == "permission":
-            matched_lane = next((ln for ln in state.lanes if ln.lane_id == item.target_id), None)
-            _, raw_lid = split_machine_key(item.target_id)
-            lane_alert = next((a for a in state.open_alerts if a.lane_id in (item.target_id, raw_lid)), None)
+            matched_lane = next((ln for ln in state.lanes if ln.lane_id in target_ids), None)
+            lane_alert = next((a for a in state.open_alerts if a.lane_id in target_ids), None)
             if matched_lane is not None:
                 _from_lane(matched_lane, lane_alert)
                 return
@@ -3189,10 +3330,14 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
             machine = (matched_alert.machine or "").strip()
             issue_title = ""
             prio = 2
+            ref_ids, ref_repo = extract_alert_bead_refs(matched_alert.body, title=matched_alert.title)
+            if not issue_id and ref_ids:
+                issue_id = ref_ids[0]
 
             if matched_alert.lane_id:
                 _, raw_lid = split_machine_key(matched_alert.lane_id)
-                ln = next((l for l in state.lanes if l.lane_id in (matched_alert.lane_id, raw_lid)), None)
+                lane_ids = {t for t in (matched_alert.lane_id, raw_lid) if t}
+                ln = next((l for l in state.lanes if l.lane_id in lane_ids), None)
                 if ln is not None:
                     issue_id = issue_id or (ln.issue_id or "").strip()
                     repo = repo or (ln.repo_name or "").strip()
@@ -3217,6 +3362,9 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 issue_title = issue_title or (prop.title or "").strip()
                 prio = prop.priority
 
+            if not repo and ref_repo:
+                repo = ref_repo
+
             matched_iss = _find_issue(issue_id, repo, machine)
             if matched_iss is not None:
                 repo = repo or matched_iss.repo
@@ -3224,6 +3372,21 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 machine = machine or matched_iss.machine
                 issue_title = issue_title or matched_iss.title
                 prio = matched_iss.priority
+
+            if not repo_path and not repo:
+                options = _collect_spawn_repo_options(state)
+                inferred_repo, inferred_path, inferred_machine = _infer_repo_from_text(
+                    options,
+                    primary_text=f"{matched_alert.title or ''} {item.label or ''}",
+                    secondary_text=f"{matched_alert.body or ''} {item.detail or ''}",
+                    preferred_machine=machine,
+                )
+                if not inferred_path and (matched_alert.source or "").strip().lower() in _HQ_DOTFILES_ALERT_SOURCES:
+                    inferred_repo, inferred_path, inferred_machine = _lookup_repo_in_options(options, "dotfiles")
+                if inferred_path:
+                    repo = inferred_repo
+                    repo_path = inferred_path
+                    machine = inferred_machine
 
             title_str = (matched_alert.title or item.label or "").strip()
             body_str = (matched_alert.body or "").replace("\\n", "\n").strip()
@@ -3262,10 +3425,19 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 )
             return
 
+        options = _collect_spawn_repo_options(state)
+        inferred_repo, inferred_path, inferred_machine = _infer_repo_from_text(
+            options,
+            primary_text=item.label or "",
+            secondary_text=item.detail or "",
+        )
         _open_spawn_modal(
             state,
             mode="new",
             source_label=f"Attention: {item.kind}",
+            repo=inferred_repo,
+            repo_path=inferred_path,
+            machine=inferred_machine,
             title=item.label,
             alert_context=(item.detail or item.label or "").strip(),
             allow_default_repo=False,
@@ -3355,10 +3527,21 @@ def _open_spawn_from_attention(state: HqTuiState, item: AttentionItem) -> None:
                 )
             return
 
+    options = _collect_spawn_repo_options(state)
+    inferred_repo, inferred_path, inferred_machine = _infer_repo_from_text(
+        options,
+        primary_text=item.label or "",
+        secondary_text=item.detail or "",
+    )
+    if not inferred_path and item.kind == "ceo":
+        inferred_repo, inferred_path, inferred_machine = _lookup_repo_in_options(options, "dotfiles")
     _open_spawn_modal(
         state,
         mode="new",
         source_label=f"Attention: {item.kind}",
+        repo=inferred_repo,
+        repo_path=inferred_path,
+        machine=inferred_machine,
         title="" if item.kind == "ceo" else item.label,
         alert_context=(item.detail or item.label or "").strip(),
         allow_default_repo=False,
@@ -3462,12 +3645,19 @@ def handle_key(
         elif k in ("KEY_LEFT", "KEY_RIGHT"):
             delta = -1 if k == "KEY_LEFT" else 1
             if state.spawn_field == "repo" and state.spawn_repo_options:
-                if state.spawn_repo_index < 0:
-                    state.spawn_repo_index = 0 if k == "KEY_RIGHT" else len(state.spawn_repo_options) - 1
+                filtered = _filtered_spawn_repo_indices(state)
+                if not filtered:
+                    state.spawn_repo_index = -1
+                elif state.spawn_repo_index not in filtered:
+                    state.spawn_repo_index = filtered[0] if k == "KEY_RIGHT" else filtered[-1]
                 else:
-                    state.spawn_repo_index = (state.spawn_repo_index + delta) % len(state.spawn_repo_options)
+                    pos = filtered.index(state.spawn_repo_index)
+                    state.spawn_repo_index = filtered[(pos + delta) % len(filtered)]
             elif state.spawn_field == "priority" and state.spawn_kind == "new":
                 state.spawn_priority = max(0, min(4, state.spawn_priority + delta))
+        elif k == "\x15":
+            if state.spawn_field == "repo" and state.spawn_kind == "new":
+                state.spawn_repo_query = ""
         elif k in ("\n", "\r", "KEY_ENTER"):
             target_machine, sub_argv, err_msg = _build_spawn_argv(state)
             if err_msg is not None:
@@ -3480,11 +3670,21 @@ def handle_key(
         elif k in ("\x7f", "\b", "KEY_BACKSPACE"):
             if state.spawn_field == "title" and state.spawn_kind == "new":
                 state.spawn_title = state.spawn_title[:-1]
+            elif state.spawn_field == "repo" and state.spawn_kind == "new":
+                state.spawn_repo_query = state.spawn_repo_query[:-1]
+                filtered = _filtered_spawn_repo_indices(state)
+                if state.spawn_repo_index not in filtered:
+                    state.spawn_repo_index = filtered[0] if filtered else -1
             elif state.spawn_field == "note" or state.spawn_kind == "existing":
                 state.spawn_note = state.spawn_note[:-1]
         elif len(k) == 1 and k.isprintable():
             if state.spawn_field == "title" and state.spawn_kind == "new":
                 state.spawn_title += k
+            elif state.spawn_field == "repo" and state.spawn_kind == "new":
+                state.spawn_repo_query += k
+                filtered = _filtered_spawn_repo_indices(state)
+                if state.spawn_repo_index not in filtered:
+                    state.spawn_repo_index = filtered[0] if filtered else -1
             elif state.spawn_field == "priority" and state.spawn_kind == "new":
                 if k in "01234":
                     state.spawn_priority = int(k)

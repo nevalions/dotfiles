@@ -29,6 +29,79 @@ const LANE_FILTERS = ["active", "attention", "running", "done", "all"];
 const LANE_SORTS = ["urgency", "updated", "created", "stage", "elapsed", "lane"];
 const BEAD_STATUSES = ["all", "open", "in_progress", "blocked", "closed"];
 const REPO_FILTERS = ["all", "enabled", "prioritized", "disabled"];
+const HQ_DOTFILES_ALERT_SOURCES = new Set([
+  "ceo_blocked",
+  "ceo_permission",
+  "proactive_permission",
+  "proactive_timeout",
+  "proactive_fallback",
+  "proactive_undelivered",
+  "honcho_not_configured",
+  "agy_watch",
+  "agy_host_error",
+  "agy_model_error",
+  "agy_eligibility_error",
+  "startup_blocked",
+]);
+const ALERT_BEAD_LINE_RE = /^(?:Beads?|Issue):\s*(.+)$/m;
+const ALERT_PIPE_REPO_RE = /\|\s*Repo:\s*([A-Za-z0-9_.-]+)/;
+const ALERT_REPO_LINE_RE = /^Repo:\s*([A-Za-z0-9_.-]+)/m;
+const ALERT_IN_REPO_RE = /\bin\s+([A-Za-z0-9_.-]+)\s*$/;
+const ALERT_PAREN_REPO_RE = /^[A-Za-z0-9_.-]+\s*\(([^)]+)\)/;
+const ALERT_PROPOSAL_TITLE_RE = /^Proposal:\s*([A-Za-z0-9_.-]+)\b/;
+
+function extractAlertBeadRefs(body, title = "") {
+  const beadIds = [];
+  let repo = "";
+  const bodyStr = String(body ?? "");
+  if (bodyStr) {
+    const match = bodyStr.match(ALERT_BEAD_LINE_RE);
+    if (match) {
+      const line = match[1].trim();
+      const pipeRepo = line.match(ALERT_PIPE_REPO_RE);
+      let head = "";
+      if (pipeRepo) {
+        repo = pipeRepo[1].trim();
+        head = line.slice(0, pipeRepo.index).trim();
+      } else {
+        const lineBeforePipe = line.split("|", 1)[0].trim();
+        head = lineBeforePipe.split(/\.(?:\s|$)/, 2)[0].trim();
+        const inRepo = head.match(ALERT_IN_REPO_RE);
+        if (inRepo) {
+          repo = inRepo[1].trim();
+          head = head.slice(0, inRepo.index).trim();
+        } else {
+          const paren = head.match(ALERT_PAREN_REPO_RE);
+          if (paren) {
+            for (const seg of paren[1].split(",")) {
+              const candRepo = seg.trim();
+              if (candRepo && !candRepo.includes(" ") && !candRepo.includes(":") && !/^P[0-4]$/.test(candRepo)) {
+                repo = candRepo;
+                break;
+              }
+            }
+          }
+        }
+      }
+      const withoutParens = head.replace(/\([^)]*\)/g, "");
+      for (const part of withoutParens.split(",")) {
+        const tok = part.trim().replace(/[.:;]+$/, "");
+        if (tok && /^[A-Za-z0-9_.-]+$/.test(tok) && !beadIds.includes(tok)) {
+          beadIds.push(tok);
+        }
+      }
+    }
+    if (!repo) {
+      const repoLine = bodyStr.match(ALERT_REPO_LINE_RE);
+      if (repoLine) repo = repoLine[1].trim();
+    }
+  }
+  if (beadIds.length === 0 && title) {
+    const tmatch = String(title).trim().match(ALERT_PROPOSAL_TITLE_RE);
+    if (tmatch) beadIds.push(tmatch[1].trim());
+  }
+  return { beadIds, repo };
+}
 
 function cfgNumeric(v) {
   return v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null;
@@ -811,8 +884,13 @@ export default class FactoryHq extends View {
     this.spawnDraft = null;
     this.spawnTitleFocused = false;
     this.spawnNoteFocused = false;
+    this.spawnRepoPickerOpen = false;
+    this.spawnRepoAllNodes = false;
+    this.spawnRepoQuery = "";
+    this.spawnRepoFilterFocused = false;
     this.spawnTitleInput = null;
     this.spawnNoteInput = null;
+    this.spawnRepoFilterInput = null;
     this.cfgInputs = new Map();
     this.cfgFocusedId = null;
     this.focus = cx.focus_handle();
@@ -868,6 +946,40 @@ export default class FactoryHq extends View {
       });
       this.spawnNoteInput.on("submit", (_e, cx) => {
         if (this.spawnDraft) this.submitSpawnWork(cx);
+      });
+      this.spawnRepoFilterInput = InputState.new({ placeholder: "Filter repos (name, node, or path)…" });
+      this.spawnRepoFilterInput.on("change", (_e, cx) => {
+        this.spawnRepoQuery = this.spawnRepoFilterInput.value();
+        cx.notify();
+      });
+      this.spawnRepoFilterInput.on("focus", (_e, cx) => {
+        this.spawnRepoFilterFocused = true;
+        cx.notify();
+      });
+      this.spawnRepoFilterInput.on("blur", (_e, cx) => {
+        this.spawnRepoFilterFocused = false;
+        cx.notify();
+      });
+      this.spawnRepoFilterInput.on("submit", (_e, cx) => {
+        const d = this.spawnDraft;
+        if (!d) return;
+        const catalog = this.spawnRepoCatalog();
+        const selectedKey = d.repoPath ? `${d.machine || ""}:${d.repoPath}` : "";
+        const { choices } = this.spawnRepoPickerChoices(catalog, selectedKey);
+        if (choices.length === 1) {
+          const hit = choices[0];
+          d.repo = hit.repo;
+          d.repoPath = hit.repoPath;
+          d.machine = hit.machine;
+          d.repoAutoMatched = false;
+          this.spawnRepoPickerOpen = false;
+          this.spawnRepoQuery = "";
+          this.spawnRepoFilterFocused = false;
+          this.spawnRepoFilterInput?.set_value?.("");
+          if (d.title) this.spawnNoteInput?.focus?.();
+          else this.spawnTitleInput?.focus?.();
+          cx.notify();
+        }
       });
       this.syncCfgInputs();
     }
@@ -1535,7 +1647,7 @@ export default class FactoryHq extends View {
       }
       return;
     }
-    if (this.spawnTitleFocused || this.spawnNoteFocused) {
+    if (this.spawnTitleFocused || this.spawnNoteFocused || this.spawnRepoFilterFocused) {
       if (key === "escape") {
         if (this.spawnTitleFocused) {
           this.spawnTitleInput?.blur?.();
@@ -1544,6 +1656,10 @@ export default class FactoryHq extends View {
         if (this.spawnNoteFocused) {
           this.spawnNoteInput?.blur?.();
           this.spawnNoteFocused = false;
+        }
+        if (this.spawnRepoFilterFocused) {
+          this.spawnRepoFilterInput?.blur?.();
+          this.spawnRepoFilterFocused = false;
         }
         this.focus?.focus();
         cx.stop_propagation();
@@ -1997,6 +2113,7 @@ export default class FactoryHq extends View {
         beadRepo = String(hit.repo ?? "");
         repo = repo || beadRepo;
         repoPath = repoPath || String(hit.repo_path ?? "");
+        machine = machine || String(hit.machine ?? "");
       }
     }
     if (!issueId) return null;
@@ -2027,7 +2144,8 @@ export default class FactoryHq extends View {
       const split = this.splitMachineRepo(rawPath, explicitMachine);
       const repoPath = String(split.repoPath ?? "").trim();
       if (!repoPath) return;
-      const machine = String(split.machine ?? "").trim();
+      const rawMach = String(split.machine ?? "").trim();
+      const machine = rawMach === "local" ? "" : rawMach;
       const key = `${machine}:${repoPath}`;
       if (byKey.has(key)) return;
       const repo = this.bareRepoName(rawRepo, machine, repoPath);
@@ -2075,7 +2193,8 @@ export default class FactoryHq extends View {
     const catalog = this.spawnRepoCatalog();
     const split = this.splitMachineRepo(preferredPath, preferredMachine);
     const prefPath = String(split.repoPath ?? "").trim();
-    const prefMach = String(split.machine ?? "").trim();
+    const rawPrefMach = String(split.machine ?? "").trim();
+    const prefMach = rawPrefMach === "local" ? "" : rawPrefMach;
     const rawRepo = String(preferredRepo ?? "").trim();
     let repoMach = prefMach;
     let bareSource = rawRepo;
@@ -2136,6 +2255,69 @@ export default class FactoryHq extends View {
     return catalog[0] ?? emptyTarget;
   }
 
+  inferRepoFromText(catalog, primaryText, secondaryText, preferredMachine = "") {
+    const empty = { repo: "", repoPath: "", machine: "" };
+    if (!Array.isArray(catalog) || catalog.length === 0) return empty;
+    const rawPref = String(preferredMachine ?? "").trim();
+    const prefMach = rawPref === "local" ? "" : rawPref;
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const matchBounds = (text, token) => {
+      const re = new RegExp(`(?:^|[^A-Za-z0-9_-])${esc(token)}(?=$|[^A-Za-z0-9_-])`, "i");
+      const m = re.exec(text);
+      if (!m) return -1;
+      const offset = m[0].length - token.length;
+      return m.index + Math.max(0, offset);
+    };
+    const pickBestForRepo = (repoLower) => {
+      const matches = catalog.filter((item) => item.repo && item.repo.toLowerCase() === repoLower);
+      if (matches.length === 0) return null;
+      if (prefMach) {
+        const prefHit = matches.find((item) => (item.machine || "") === prefMach);
+        if (prefHit) return prefHit;
+      }
+      const localHit = matches.find((item) => !item.machine);
+      return localHit ?? matches[0];
+    };
+    const seenRepos = new Map();
+    for (const item of catalog) {
+      if (item.repo && item.repo.length >= 3) {
+        const lower = item.repo.toLowerCase();
+        if (!seenRepos.has(lower)) seenRepos.set(lower, item.repo);
+      }
+    }
+    for (const raw of [primaryText, secondaryText]) {
+      const text = String(raw ?? "");
+      if (!text.trim()) continue;
+      let bestQual = null;
+      for (const item of catalog) {
+        if (!item.machine || !item.repo) continue;
+        for (const sep of ["/", ":"]) {
+          const idx = matchBounds(text, `${item.machine}${sep}${item.repo}`);
+          if (idx < 0) continue;
+          const len = item.repo.length;
+          if (!bestQual || idx < bestQual.idx || (idx === bestQual.idx && len > bestQual.len)) {
+            bestQual = { idx, len, item };
+          }
+        }
+      }
+      if (bestQual) return bestQual.item;
+      let bestPlain = null;
+      for (const [lower, repoName] of seenRepos.entries()) {
+        const idx = matchBounds(text, repoName);
+        if (idx < 0) continue;
+        const len = repoName.length;
+        if (!bestPlain || idx < bestPlain.idx || (idx === bestPlain.idx && len > bestPlain.len)) {
+          bestPlain = { idx, len, lower };
+        }
+      }
+      if (bestPlain) {
+        const hit = pickBestForRepo(bestPlain.lower);
+        if (hit) return hit;
+      }
+    }
+    return empty;
+  }
+
   resolveRepoTargetForAlert(a, ctx, al, rel, lane) {
     if (a?.kind === "beads") {
       const rawErrors = this.data?.beads?.errors ?? {};
@@ -2161,7 +2343,8 @@ export default class FactoryHq extends View {
       return this.findRepoTarget(al.repo, al.repo_path, al.machine, { fallbackFirst: false });
     }
     if (al?.lane_id) {
-      const ln = (this.data?.lanes ?? []).find((x) => x.lane_id === al.lane_id);
+      const { rawId } = this.splitMachineId(al.lane_id, al.machine);
+      const ln = (this.data?.lanes ?? []).find((x) => x.lane_id === al.lane_id || (rawId && x.lane_id === rawId));
       if (ln && (ln.repo_root || ln.repo_name)) {
         return this.findRepoTarget(ln.repo_name, ln.repo_root, ln.machine, { fallbackFirst: false });
       }
@@ -2175,31 +2358,99 @@ export default class FactoryHq extends View {
     if (ctx?.repo) {
       return this.findRepoTarget(ctx.repo, "", ctx.machine, { fallbackFirst: false });
     }
+    const refs = extractAlertBeadRefs(al?.body, al?.title);
+    if (refs.repo) {
+      const refTarget = this.findRepoTarget(refs.repo, "", al?.machine || "", { fallbackFirst: false });
+      if (refTarget?.repoPath) return refTarget;
+    }
     const catalog = this.spawnRepoCatalog();
-    const hay = `${al?.title ?? ""} ${al?.body ?? ""} ${a?.label ?? ""} ${a?.detail ?? ""}`;
-    for (const item of catalog) {
-      if (item.repo && item.repo.length >= 3) {
-        const escaped = item.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        if (new RegExp(`(^|[^A-Za-z0-9_-])${escaped}($|[^A-Za-z0-9_-])`).test(hay)) return item;
-      }
+    const inferred = this.inferRepoFromText(
+      catalog,
+      `${al?.title ?? ""} ${a?.label ?? ""}`,
+      `${al?.body ?? ""} ${a?.detail ?? ""}`,
+      al?.machine || lane?.machine || rel?.machine || "",
+    );
+    if (inferred?.repoPath) return inferred;
+    const src = String(al?.source ?? "").trim().toLowerCase();
+    if (a?.kind === "ceo" || HQ_DOTFILES_ALERT_SOURCES.has(src)) {
+      const hqHit = this.findRepoTarget("dotfiles", "", "", { fallbackFirst: false });
+      if (hqHit?.repoPath) return hqHit;
     }
     return { repo: "", repoPath: "", machine: "" };
+  }
+
+  spawnRepoPickerChoices(catalog, selectedKey) {
+    const query = String(this.spawnRepoQuery ?? "").trim().toLowerCase();
+    const seenRepoCount = new Map();
+    for (const item of catalog) {
+      const k = String(item.repo || item.label || "").toLowerCase();
+      seenRepoCount.set(k, (seenRepoCount.get(k) ?? 0) + 1);
+    }
+    const hasMultiNodeDupes = [...seenRepoCount.values()].some((cnt) => cnt > 1);
+    let base = catalog;
+    if (!this.spawnRepoAllNodes && hasMultiNodeDupes) {
+      const byRepo = new Map();
+      for (const item of catalog) {
+        const k = String(item.repo || item.label || "").toLowerCase();
+        const prev = byRepo.get(k);
+        if (!prev) {
+          byRepo.set(k, item);
+        } else if (selectedKey && item.key === selectedKey) {
+          byRepo.set(k, item);
+        } else if (selectedKey && prev.key === selectedKey) {
+          continue;
+        } else if (prev.machine && !item.machine) {
+          byRepo.set(k, item);
+        }
+      }
+      base = [...byRepo.values()];
+    }
+    if (query) {
+      const matches = (r) => `${r.label} ${r.repo} ${r.machine} ${r.machine ? `${r.machine}:${r.repo}` : ""} ${r.repoPath}`.toLowerCase().includes(query);
+      const targetsQualifier =
+        query.includes("/") || query.includes(":") || catalog.some((r) => r.machine && r.machine.toLowerCase().includes(query));
+      const pool = this.spawnRepoAllNodes || targetsQualifier ? catalog : base;
+      let choices = pool.filter(matches);
+      let totalCount = pool.length;
+      if (choices.length === 0 && pool !== catalog) {
+        choices = catalog.filter(matches);
+        totalCount = catalog.length;
+      }
+      return { choices, totalCount, hiddenCount: 0, hasMultiNodeDupes };
+    }
+    const limit = 24;
+    let choices = base.slice(0, limit);
+    if (selectedKey && !choices.some((r) => r.key === selectedKey)) {
+      const hit = base.find((r) => r.key === selectedKey);
+      if (hit) choices = [hit, ...choices.slice(0, limit - 1)];
+    }
+    return { choices, totalCount: base.length, hiddenCount: Math.max(0, base.length - choices.length), hasMultiNodeDupes };
   }
 
   closeSpawnWork(cx = null) {
     this.spawnDraft = null;
     this.spawnTitleFocused = false;
     this.spawnNoteFocused = false;
+    this.spawnRepoPickerOpen = false;
+    this.spawnRepoAllNodes = false;
+    this.spawnRepoQuery = "";
+    this.spawnRepoFilterFocused = false;
     this.spawnTitleInput?.set_value?.("");
     this.spawnNoteInput?.set_value?.("");
+    this.spawnRepoFilterInput?.set_value?.("");
     cx?.notify?.();
   }
 
   syncSpawnInputs(draft) {
     this.spawnTitleFocused = false;
     this.spawnNoteFocused = false;
+    this.spawnRepoFilterFocused = false;
+    this.spawnRepoQuery = "";
+    this.spawnRepoAllNodes = false;
+    this.spawnRepoPickerOpen = !draft?.repoPath || (draft?.source === "beads-new" && !draft?.repoAutoMatched);
     this.spawnTitleInput?.set_value?.(draft?.title || "");
     this.spawnNoteInput?.set_value?.(draft?.note || "");
+    this.spawnRepoFilterInput?.set_value?.("");
   }
 
   openSpawnFromAlert(a, cx, { preferNew = false } = {}) {
@@ -2255,6 +2506,7 @@ export default class FactoryHq extends View {
       repo: target.repo || "",
       repoPath: target.repoPath || "",
       machine: target.machine || "",
+      repoAutoMatched: Boolean(target.repoPath),
       existingRepo: ctx?.repo || target.repo || "",
       existingRepoPath: ctx?.repoPath || target.repoPath || "",
       existingMachine: ctx?.machine || target.machine || "",
@@ -2287,6 +2539,7 @@ export default class FactoryHq extends View {
       repo: target.repo || String(i.repo || ""),
       repoPath: target.repoPath || "",
       machine: target.machine || "",
+      repoAutoMatched: Boolean(target.repoPath),
       existingRepo: target.repo || String(i.repo || ""),
       existingRepoPath: target.repoPath || "",
       existingMachine: target.machine || "",
@@ -2317,6 +2570,7 @@ export default class FactoryHq extends View {
       repo: target.repo || "",
       repoPath: target.repoPath || "",
       machine: target.machine || "",
+      repoAutoMatched: Boolean((repo || this.beadRepo) && target.repoPath),
       existingRepo: "",
       existingRepoPath: "",
       existingMachine: "",
@@ -2427,17 +2681,8 @@ export default class FactoryHq extends View {
     const busy = this.busyAction === "spawn-composer";
     const catalog = this.spawnRepoCatalog();
     const selectedKey = d.repoPath ? `${d.machine || ""}:${d.repoPath}` : "";
-    let repoChoices = catalog.slice(0, 16);
-    if (selectedKey && !repoChoices.some((r) => r.key === selectedKey)) {
-      const hit = catalog.find((r) => r.key === selectedKey) ?? {
-        key: selectedKey,
-        repo: d.repo || this.bareRepoName("", d.machine, d.repoPath),
-        repoPath: d.repoPath,
-        machine: d.machine || "",
-        label: d.machine ? `${d.machine}/${d.repo || this.bareRepoName("", d.machine, d.repoPath)}` : d.repo || d.repoPath,
-      };
-      repoChoices = [hit, ...repoChoices.slice(0, 15)];
-    }
+    const pickerOpen = !d.repoPath || this.spawnRepoPickerOpen;
+    const { choices: repoChoices, hiddenCount, hasMultiNodeDupes } = this.spawnRepoPickerChoices(catalog, selectedKey);
     const ctxLines = d.alertContext
       ? String(d.alertContext)
           .split("\n")
@@ -2481,6 +2726,8 @@ export default class FactoryHq extends View {
                   () => {
                     d.mode = "existing";
                     this.spawnTitleFocused = false;
+                    this.spawnRepoFilterInput?.blur?.();
+                    this.spawnRepoFilterFocused = false;
                     if (d.existingRepoPath) {
                       d.repo = d.existingRepo;
                       d.repoPath = d.existingRepoPath;
@@ -2558,25 +2805,133 @@ export default class FactoryHq extends View {
                 ),
             )
             .child(
-              repoChoices.length > 0
-                ? chipGroup(t, {
-                    label: "repo",
-                    chips: repoChoices.map((r, idx) =>
-                      this.chip(
-                        t,
-                        `spawn-repo-${idx}`,
-                        r.label,
-                        selectedKey === r.key,
-                        () => {
-                          d.repo = r.repo;
-                          d.repoPath = r.repoPath;
-                          d.machine = r.machine;
-                        },
-                        c.teal,
+              v_flex()
+                .gap(6)
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_size(11).text_color(t.muted).child("Target repo:"))
+                    .child(pill(d.repoPath ? repoLabel : "select repo", d.repoPath ? c.teal : c.warn, { size: 10 }))
+                    .when(Boolean(d.repoAutoMatched && d.repoPath), (el2) => el2.child(pill("auto", c.ok, { size: 10 })))
+                    .when(catalog.length > 0, (el2) =>
+                      el2.child(
+                        this.button(t, "spawn-repo-toggle", pickerOpen ? "Hide repos" : "Change repo", {
+                          tone: pickerOpen ? t.muted : c.info,
+                          disabled: busy,
+                          onClick: (_e, cx2) => {
+                            cx2.stop_propagation();
+                            const nextOpen = !pickerOpen;
+                            this.spawnRepoPickerOpen = nextOpen;
+                            if (!nextOpen) {
+                              this.spawnRepoFilterInput?.blur?.();
+                              this.spawnRepoFilterFocused = false;
+                            }
+                            cx2.notify();
+                          },
+                        }),
                       ),
                     ),
-                  })
-                : div().text_size(11).text_color(t.dim).child("No target repositories discovered yet — wait for bead scan or press r to refresh."),
+                )
+                .when(pickerOpen, (el2) =>
+                  el2.child(
+                    v_flex()
+                      .gap(6)
+                      .px(10)
+                      .py(8)
+                      .rounded(8)
+                      .bg(t.raised)
+                      .border_1()
+                      .border_color(t.border)
+                      .when(catalog.length > 0, (el3) =>
+                        el3.child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .child(
+                              this.spawnRepoFilterInput
+                                ? Input.new(this.spawnRepoFilterInput)
+                                    .flex_1()
+                                    .min_w(0)
+                                    .h(30)
+                                    .px(9)
+                                    .rounded(7)
+                                    .border_1()
+                                    .border_color(this.spawnRepoFilterFocused ? t.accent : t.border)
+                                    .bg(t.background)
+                                    .text_size(11)
+                                    .text_color(t.foreground)
+                                : div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .h(30)
+                                    .px(9)
+                                    .rounded(7)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .bg(t.background)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(11)
+                                    .text_color(t.dim)
+                                    .child(this.spawnRepoQuery || "Filter repos (name, node, or path)…"),
+                            )
+                            .when(hasMultiNodeDupes, (el4) =>
+                              el4.child(
+                                this.chip(
+                                  t,
+                                  "spawn-repo-all-nodes",
+                                  "All nodes",
+                                  this.spawnRepoAllNodes,
+                                  () => {
+                                    this.spawnRepoAllNodes = !this.spawnRepoAllNodes;
+                                  },
+                                  c.info,
+                                ),
+                              ),
+                            ),
+                        ),
+                      )
+                      .child(
+                        repoChoices.length > 0
+                          ? chipGroup(t, {
+                              label: "repo",
+                              chips: repoChoices.map((r, idx) =>
+                                this.chip(
+                                  t,
+                                  `spawn-repo-${idx}`,
+                                  r.label,
+                                  selectedKey === r.key,
+                                  () => {
+                                    d.repo = r.repo;
+                                    d.repoPath = r.repoPath;
+                                    d.machine = r.machine;
+                                    d.repoAutoMatched = false;
+                                    this.spawnRepoPickerOpen = false;
+                                    this.spawnRepoQuery = "";
+                                    this.spawnRepoFilterInput?.blur?.();
+                                    this.spawnRepoFilterFocused = false;
+                                    this.spawnRepoFilterInput?.set_value?.("");
+                                  },
+                                  c.teal,
+                                ),
+                              ),
+                            })
+                          : div()
+                              .text_size(11)
+                              .text_color(t.dim)
+                              .child(
+                                catalog.length > 0
+                                  ? `No repos match "${this.spawnRepoQuery.trim()}"`
+                                  : "No target repositories discovered yet — wait for bead scan or press r to refresh.",
+                              ),
+                      )
+                      .when(hiddenCount > 0, (el3) =>
+                        el3.child(div().text_size(10).text_color(t.dim).child(`+${hiddenCount} more — type to filter`)),
+                      ),
+                  ),
+                ),
             )
             .child(
               chipGroup(t, {

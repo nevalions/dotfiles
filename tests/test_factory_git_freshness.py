@@ -402,6 +402,8 @@ class TestSpawnAndFreshnessAlerts(unittest.TestCase):
             self.assertIn("diverged", wk_alert.title)
             self.assertIn("factory-ctl wiki sync", wk_alert.body or "")
             self.assertIn("dirty_conflict", ap_alert.body or "")
+            self.assertEqual(ap_alert.repo, "app-one")
+            self.assertEqual(ap_alert.repo_path, str(app_repo))
             self.assertEqual((app_repo / "app.py").read_text(encoding="utf-8"), "local conflict edit\n")
 
             # Re-running while stow conflict is STILL unresolved must keep dotfiles alert open
@@ -2286,6 +2288,34 @@ class TestSshThrottlingMuxAndStagger(unittest.TestCase):
                 rep2 = ctl.sync_git_freshness_alerts(fetch=False, repos=[("dotfiles", local_df)])
             self.assertEqual(rep2["pulled_count"], 1)
             self.assertEqual(seen_ensure, [False, True])
+
+    def test_multi_repo_freshness_alert_omits_repo_fields(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-multi-") as td:
+            root = Path(td)
+            origin_a, repo_a = _init_repo_with_origin(root, name="app-a")
+            origin_b, repo_b = _init_repo_with_origin(root, name="app-b")
+            (repo_a / "app.py").write_text("local a\n", encoding="utf-8")
+            (repo_b / "app.py").write_text("local b\n", encoding="utf-8")
+            _advance_origin(root, origin_a, filename="app.py", content="remote a\n", peer_name="pa")
+            _advance_origin(root, origin_b, filename="app.py", content="remote b\n", peer_name="pb")
+
+            ledger = FactoryLedger(root / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                jev=FactoryJevRouter(active_gates={}, jev_client=_StubJevClient(), sink=lambda _r: None),
+                dry_run=True,
+            )
+            res = ctl.sync_git_freshness_alerts(
+                fetch=True,
+                repos=[("app-a", repo_a), ("app-b", repo_b)],
+            )
+            self.assertEqual(res["alerts_opened"], 1)
+            alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].dedupe_key, "hq:git_freshness:repos")
+            self.assertEqual(alerts[0].repo, "")
+            self.assertEqual(alerts[0].repo_path, "")
 
 
 if __name__ == "__main__":

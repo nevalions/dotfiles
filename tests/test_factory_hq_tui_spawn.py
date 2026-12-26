@@ -683,6 +683,206 @@ class HqTuiSpawnModalTests(unittest.TestCase):
         self.assertEqual(state_no_bead.spawn_issue_title, "Need review decision")
         self.assertEqual(state_no_bead.spawn_title, "Need review decision")
 
+    def test_alert_body_bead_refs_auto_resolve_repo(self) -> None:
+        alert_paren = _make_alert(
+            "al-ref-1",
+            title="Proactive follow-up",
+            body="Bead: kube-vgq8o.6 (kube-lvl47)\nNeeds review",
+            source="proactive_notify",
+        )
+        alert_pipe = _make_alert(
+            "al-ref-2",
+            title="Issue escalated",
+            body="Issue: dot-99 | Repo: dotfiles\nBlocked on CI",
+            source="human_notify",
+        )
+        state = HqTuiState(active_tab="dash", open_alerts=[alert_paren])
+        state.autospawn_repos = [
+            {"repo": "agent-ui", "repo_paths": ["/home/linroot/code/agent-ui"]},
+            {"repo": "kube-lvl47", "repo_paths": ["/home/linroot/code/kube-lvl47"]},
+            {"repo": "dotfiles", "repo_paths": ["/home/linroot/dotfiles"]},
+        ]
+        handle_key(state, "s")
+        self.assertTrue(state.spawn_mode)
+        self.assertEqual(state.spawn_kind, "new")
+        self.assertEqual(state.spawn_repo_options[state.spawn_repo_index], ("kube-lvl47", "/home/linroot/code/kube-lvl47", ""))
+
+        state2 = HqTuiState(active_tab="dash", open_alerts=[alert_pipe])
+        state2.autospawn_repos = list(state.autospawn_repos)
+        handle_key(state2, "s")
+        self.assertTrue(state2.spawn_mode)
+        self.assertEqual(state2.spawn_repo_options[state2.spawn_repo_index], ("dotfiles", "/home/linroot/dotfiles", ""))
+
+    def test_multi_repo_freshness_alert_auto_resolves_local_first_match(self) -> None:
+        alert = _make_alert(
+            "alert-9158409efb4c",
+            title="2 local repo(s) auto-pull blocked",
+            body="Automatic fast-forward pull blocked on: agent-ui (dirty_conflict: edit); purpleflow (diverged: ahead 1).",
+            source="git_freshness",
+        )
+        state = HqTuiState(active_tab="dash", open_alerts=[alert])
+        state.autospawn_repos = [
+            {"repo": "agent-ui", "repo_paths": ["archlinux:/home/linroot/code/agent-ui", "/home/linroot/code/agent-ui"]},
+            {"repo": "purpleflow", "repo_paths": ["/home/linroot/code/purpleflow"]},
+            {"repo": "dotfiles", "repo_paths": ["/home/linroot/dotfiles"]},
+        ]
+        handle_key(state, "s")
+        self.assertTrue(state.spawn_mode)
+        self.assertEqual(state.spawn_repo_options[state.spawn_repo_index], ("agent-ui", "/home/linroot/code/agent-ui", ""))
+
+    def test_text_inference_priority_boundaries_and_machine_qualifiers(self) -> None:
+        state_base_repos = [
+            {"repo": "news-writer", "repo_paths": ["/home/linroot/code/news-writer"]},
+            {"repo": "news-writer-backend", "repo_paths": ["/home/linroot/code/news-writer-backend"]},
+            {"repo": "kube-lvl47", "repo_paths": ["/home/linroot/code/kube-lvl47", "archlinux:/home/linroot/code/kube-lvl47"]},
+        ]
+
+        al_boundary = _make_alert(
+            "al-bound",
+            title="Deploy check",
+            body="Failure in news-writer-backend rollout",
+            source="human_notify",
+        )
+        s1 = HqTuiState(active_tab="dash", open_alerts=[al_boundary])
+        s1.autospawn_repos = state_base_repos
+        handle_key(s1, "s")
+        self.assertEqual(
+            s1.spawn_repo_options[s1.spawn_repo_index],
+            ("news-writer-backend", "/home/linroot/code/news-writer-backend", ""),
+        )
+
+        al_title_beats_body = _make_alert(
+            "al-title",
+            title="Regression in kube-lvl47",
+            body="Compare against news-writer logs",
+            source="human_notify",
+        )
+        s2 = HqTuiState(active_tab="dash", open_alerts=[al_title_beats_body])
+        s2.autospawn_repos = state_base_repos
+        handle_key(s2, "s")
+        self.assertEqual(
+            s2.spawn_repo_options[s2.spawn_repo_index],
+            ("kube-lvl47", "/home/linroot/code/kube-lvl47", ""),
+        )
+
+        for sep in ("/", ":"):
+            al_qual = _make_alert(
+                f"al-qual-{sep}",
+                title=f"Check archlinux{sep}kube-lvl47 drift",
+                body="Compare with news-writer",
+                source="human_notify",
+            )
+            sq = HqTuiState(active_tab="dash", open_alerts=[al_qual])
+            sq.autospawn_repos = state_base_repos
+            handle_key(sq, "s")
+            self.assertEqual(
+                sq.spawn_repo_options[sq.spawn_repo_index],
+                ("archlinux:kube-lvl47", "/home/linroot/code/kube-lvl47", "archlinux"),
+            )
+
+        al_unmatched = _make_alert(
+            "al-none",
+            title="Unrelated alert",
+            body="Nothing matches known repos",
+            source="human_notify",
+        )
+        s_none = HqTuiState(active_tab="dash", open_alerts=[al_unmatched])
+        s_none.autospawn_repos = state_base_repos
+        handle_key(s_none, "s")
+        self.assertEqual(s_none.spawn_repo_index, -1)
+        self.assertEqual(s_none.spawn_field, "repo")
+
+    def test_hq_infra_sources_and_ceo_map_to_dotfiles_when_present(self) -> None:
+        from lib.dashboard import AttentionItem
+        from lib.hq_tui import _open_spawn_from_attention
+
+        for src in ("ceo_blocked", "proactive_permission", "honcho_not_configured", "agy_watch"):
+            al = _make_alert(f"al-{src}", title="HQ event", body="Details without repo name", source=src)
+            st = HqTuiState(active_tab="dash", open_alerts=[al])
+            st.autospawn_repos = [
+                {"repo": "agent-ui", "repo_paths": ["/home/linroot/code/agent-ui"]},
+                {"repo": "dotfiles", "repo_paths": ["/home/linroot/dotfiles", "archlinux:/home/linroot/dotfiles"]},
+            ]
+            handle_key(st, "s")
+            self.assertEqual(st.spawn_repo_options[st.spawn_repo_index], ("dotfiles", "/home/linroot/dotfiles", ""))
+
+            st_absent = HqTuiState(active_tab="dash", open_alerts=[al])
+            st_absent.autospawn_repos = [{"repo": "agent-ui", "repo_paths": ["/home/linroot/code/agent-ui"]}]
+            handle_key(st_absent, "s")
+            self.assertEqual(st_absent.spawn_repo_index, -1)
+
+        ceo_item = AttentionItem(
+            severity="warn",
+            kind="ceo",
+            target_id="ceo",
+            tab="dash",
+            label="CEO needs decision",
+            detail="Approve policy change",
+            sort_ts=time.time(),
+        )
+        st_ceo = HqTuiState(active_tab="dash")
+        st_ceo.autospawn_repos = [
+            {"repo": "agent-ui", "repo_paths": ["/home/linroot/code/agent-ui"]},
+            {"repo": "dotfiles", "repo_paths": ["/home/linroot/dotfiles"]},
+        ]
+        _open_spawn_from_attention(st_ceo, ceo_item)
+        self.assertEqual(st_ceo.spawn_repo_options[st_ceo.spawn_repo_index], ("dotfiles", "/home/linroot/dotfiles", ""))
+
+        st_ceo_absent = HqTuiState(active_tab="dash")
+        st_ceo_absent.autospawn_repos = [{"repo": "agent-ui", "repo_paths": ["/home/linroot/code/agent-ui"]}]
+        _open_spawn_from_attention(st_ceo_absent, ceo_item)
+        self.assertEqual(st_ceo_absent.spawn_repo_index, -1)
+
+    def test_repo_options_sorted_and_type_to_filter_cycles_matches(self) -> None:
+        state = HqTuiState(active_tab="dash")
+        state.autospawn_repos = [
+            {"repo": "zeta", "repo_paths": ["archlinux:/home/linroot/code/zeta", "/home/linroot/code/zeta"]},
+            {"repo": "alpha", "repo_paths": ["vas:/home/linroot/code/alpha", "/home/linroot/code/alpha"]},
+            {"repo": "mid-tool", "repo_paths": ["/home/linroot/code/mid-tool"]},
+        ]
+        opts = _collect_spawn_repo_options(state)
+        self.assertEqual(
+            opts,
+            [
+                ("alpha", "/home/linroot/code/alpha", ""),
+                ("mid-tool", "/home/linroot/code/mid-tool", ""),
+                ("zeta", "/home/linroot/code/zeta", ""),
+                ("archlinux:zeta", "/home/linroot/code/zeta", "archlinux"),
+                ("vas:alpha", "/home/linroot/code/alpha", "vas"),
+            ],
+        )
+
+        _open_spawn_modal(state, mode="new", source_label="Test", title="Filter test", allow_default_repo=False)
+        self.assertEqual(state.spawn_repo_index, -1)
+        self.assertEqual(state.spawn_field, "repo")
+        modal_empty = "\n".join(ln.text for ln in render_spawn_modal(state, 100, 20))
+        self.assertIn("Target Repo: (select repository)", modal_empty)
+        self.assertIn("type to filter", modal_empty)
+
+        for ch in "alpha":
+            handle_key(state, ch)
+        self.assertEqual(state.spawn_repo_query, "alpha")
+        self.assertEqual(state.spawn_repo_options[state.spawn_repo_index], ("alpha", "/home/linroot/code/alpha", ""))
+        modal_filtered = "\n".join(ln.text for ln in render_spawn_modal(state, 100, 20))
+        self.assertIn("[alpha_] 2/5", modal_filtered)
+
+        handle_key(state, "KEY_RIGHT")
+        self.assertEqual(state.spawn_repo_options[state.spawn_repo_index], ("vas:alpha", "/home/linroot/code/alpha", "vas"))
+        handle_key(state, "KEY_RIGHT")
+        self.assertEqual(state.spawn_repo_options[state.spawn_repo_index], ("alpha", "/home/linroot/code/alpha", ""))
+
+        handle_key(state, "\x7f")
+        self.assertEqual(state.spawn_repo_query, "alph")
+        handle_key(state, "\x15")
+        self.assertEqual(state.spawn_repo_query, "")
+
+        state.spawn_repo_index = -1
+        handle_key(state, "KEY_RIGHT")
+        self.assertEqual(state.spawn_repo_index, 0)
+        state.spawn_repo_index = -1
+        handle_key(state, "KEY_LEFT")
+        self.assertEqual(state.spawn_repo_index, len(state.spawn_repo_options) - 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4241,11 +4241,17 @@ class FactoryController:
                     f"Local primary checkouts behind/offline vs origin: {listing}. "
                     "Auto-pull is disabled; Factory spawns branch from origin/<default> when reachable."
                 )
+            open_alert_kwargs: dict[str, Any] = {
+                "body": body,
+                "source": "git_freshness",
+                "dedupe_key": "hq:git_freshness:repos",
+            }
+            if len(other_breaking) == 1:
+                open_alert_kwargs["repo"] = other_breaking[0][0].repo_name
+                open_alert_kwargs["repo_path"] = other_breaking[0][0].repo_path
             _, created = self.ledger.open_alert(
                 title,
-                body=body,
-                source="git_freshness",
-                dedupe_key="hq:git_freshness:repos",
+                **open_alert_kwargs,
             )
             if created:
                 alerts_opened += 1
