@@ -622,50 +622,70 @@ export default class FactoryDeployments extends View {
     const badgeColor = counts.failed > 0 ? c.alert : counts.awaiting > 0 ? c.warn : counts.in_flight > 0 ? c.info : c.teal;
     const badgeText = counts.failed > 0 ? String(counts.failed) : counts.awaiting > 0 ? String(counts.awaiting) : "R";
     return h_flex()
+      .id("dep-header")
       .flex_none()
-      .h(52)
-      .px(16)
-      .gap(10)
+      .min_h(48)
+      .py(8)
+      .px(14)
+      .gap(8)
+      .flex_wrap()
       .items_center()
+      .justify_between()
       .bg(t.chrome ?? t.surface)
       .border_b(1)
       .border_color(t.border)
       .child(
-        div()
-          .w(28)
-          .h(28)
-          .rounded(8)
-          .bg(alpha(badgeColor, 0.2))
-          .border_1()
-          .border_color(alpha(badgeColor, 0.5))
-          .flex()
+        h_flex()
+          .min_w(0)
+          .flex_wrap()
+          .gap(8)
           .items_center()
-          .justify_center()
-          .text_color(badgeColor)
-          .font_bold()
-          .child(badgeText),
-      )
-      .child(
-        v_flex()
-          .child(div().text_size(14).font_semibold().child("Factory Deployments"))
           .child(
             div()
-              .text_size(10)
-              .text_color(t.dim)
+              .flex_none()
+              .w(28)
+              .h(28)
+              .rounded(8)
+              .bg(alpha(badgeColor, 0.2))
+              .border_1()
+              .border_color(alpha(badgeColor, 0.5))
+              .flex()
+              .items_center()
+              .justify_center()
+              .text_color(badgeColor)
+              .font_bold()
+              .child(badgeText),
+          )
+          .child(
+            v_flex()
+              .min_w(0)
+              .child(div().text_size(14).font_semibold().whitespace_nowrap().child("Factory Deployments"))
               .child(
-                this.data
-                  ? `${counts.in_flight} in flight · ${counts.failed} failed · ${counts.awaiting} awaiting · ${counts.fixing} fix lane${counts.fixing === 1 ? "" : "s"}${this.data.hq_machine ? ` · HQ ${this.data.hq_machine}` : ""}`
-                  : "factory-ctl hq-snapshot",
+                div()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(
+                    this.data
+                      ? `${counts.in_flight} in flight · ${counts.failed} failed · ${counts.awaiting} awaiting · ${counts.fixing} fix lane${counts.fixing === 1 ? "" : "s"}${this.data.hq_machine ? ` · HQ ${this.data.hq_machine}` : ""}`
+                      : "factory-ctl hq-snapshot",
+                  ),
               ),
           ),
       )
-      .child(div().flex_1())
-      .child(div().text_size(11).text_color(t.dim).child(this.loading ? "syncing…" : this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : ""))
-      .child(this.button(t, "dep-tick", "Tick", { tone: c.info, onClick: (_e, cx2) => this.tick(cx2) }))
-      .child(this.button(t, "dep-cli", "CLI Session", { tone: c.teal, onClick: () => this.openCliSession() }))
-      .child(this.button(t, "dep-dec", "Decisions", { tone: c.warn, onClick: () => run("mod.open", { name: "factory-decisions" }) }))
-      .child(this.button(t, "dep-hq", "Factory HQ", { tone: c.violet, onClick: () => run("mod.open", { name: "factory-hq" }) }))
-      .child(this.button(t, "dep-refresh", "Refresh", { onClick: (_e, cx2) => this.refresh(cx2, { fresh: true }), disabled: this.loading }));
+      .child(
+        h_flex()
+          .min_w(0)
+          .flex_wrap()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(11).text_color(t.dim).whitespace_nowrap().child(this.loading ? "syncing…" : this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : ""))
+          .child(this.button(t, "dep-tick", "Tick", { tone: c.info, onClick: (_e, cx2) => this.tick(cx2) }))
+          .child(this.button(t, "dep-cli", "CLI Session", { tone: c.teal, onClick: () => this.openCliSession() }))
+          .child(this.button(t, "dep-dec", "Decisions", { tone: c.warn, onClick: () => run("mod.open", { name: "factory-decisions" }) }))
+          .child(this.button(t, "dep-hq", "Factory HQ", { tone: c.violet, onClick: () => run("mod.open", { name: "factory-hq" }) }))
+          .child(this.button(t, "dep-refresh", "Refresh", { onClick: (_e, cx2) => this.refresh(cx2, { fresh: true }), disabled: this.loading })),
+      );
   }
 
   banners(t, c) {
@@ -994,6 +1014,8 @@ export default class FactoryDeployments extends View {
           const failedHere = cur && (r.status === "deploy_failed" || r.status === "rollout_failed");
           const stTone = done ? c.ok : failedHere ? c.alert : cur ? c.info : t.dim;
           const also = (st.also_verify ?? []).map((v) => `${v.cluster}/${v.namespace}`).join(", ");
+          const stageName = st.name ?? `stage ${i + 1}`;
+          const stageDetail = `${st.overlay ?? ""} · ${(st.images ?? []).join(", ")}${also ? ` · verify ${also}` : ""}`;
           return h_flex()
             .gap(8)
             .px(8)
@@ -1002,9 +1024,9 @@ export default class FactoryDeployments extends View {
             .bg(t.raised)
             .items_center()
             .child(div().w(14).flex_none().font_bold().text_color(stTone).child(done ? "✓" : failedHere ? "✗" : cur ? "●" : "·"))
-            .child(div().w(150).flex_none().font_medium().truncate().child(st.name ?? `stage ${i + 1}`))
+            .child(div().w(124).flex_none().font_medium().truncate().tooltip(String(stageName)).child(stageName))
             .child(pill(`${st.cluster ?? "?"}/${st.namespace ?? "?"}`, stTone, { size: 10 }))
-            .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(`${st.overlay ?? ""} · ${(st.images ?? []).join(", ")}${also ? ` · verify ${also}` : ""}`))
+            .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().tooltip(stageDetail).child(stageDetail))
             .when(Boolean(st.hold), (e2) => e2.child(pill("HOLD", c.warn, { size: 10 })))
             .when(!st.hold && Boolean(st.auto_deploy), (e2) => e2.child(pill("auto", c.teal, { size: 10 })));
         }),
@@ -1026,6 +1048,7 @@ export default class FactoryDeployments extends View {
       .border_color(running ? alpha(c.teal, 0.5) : failed ? alpha(c.violet, 0.5) : t.border)
       .child(
         h_flex()
+          .flex_wrap()
           .items_center()
           .gap(8)
           .child(div().text_size(12).font_semibold().text_color(c.violet).child("Persistent-Fix Factory"))
@@ -1137,11 +1160,12 @@ export default class FactoryDeployments extends View {
     return h_flex()
       .id("dep-footer")
       .flex_none()
-      .h(26)
-      .px(16)
-      .gap(14)
+      .min_h(26)
+      .px(14)
+      .py(4)
+      .gap(10)
+      .flex_wrap()
       .items_center()
-      .overflow_hidden()
       .bg(t.chrome ?? t.surface)
       .border_t(1)
       .border_color(t.border)

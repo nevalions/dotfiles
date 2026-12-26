@@ -28,7 +28,7 @@ const allowed = process.env.HQ_METHODS ? new Set(readFileSync(process.env.HQ_MET
 const ELEMENT = Symbol("element");
 
 function makeEl(kind, sink) {
-  const node = { kind, children: [], handlers: {}, consumed: false, calls: [] };
+  const node = { kind, id: null, children: [], handlers: {}, consumed: false, calls: [], callArgs: [] };
   const proxy = new Proxy(node, {
     get(target, prop) {
       if (prop === ELEMENT) return target;
@@ -36,6 +36,8 @@ function makeEl(kind, sink) {
       if (allowed && !allowed.has(prop)) throw new Error(`unknown gpui-kit method .${prop}() on ${kind}`);
       return (...args) => {
         target.calls.push(prop);
+        target.callArgs.push([prop, args]);
+        if (prop === "id") target.id = args[0];
         if (prop === "child") {
           addChild(target, args[0]);
           return proxy;
@@ -2804,4 +2806,177 @@ test("config tab numeric inputs support direct entry, apply button, focus guard,
   assert.equal(stepMaxAuto.dirty, false, "clicking + clears pending dirty draft");
   assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 1, "clicking + fires only one config exec");
   assert.deepEqual(sink.execs.find((e) => e.args.includes("config")).args, ["--on", "bay-claw", "config", "proactive", "--max-auto-lanes", "6"]);
+});
+
+function findById(node, id) {
+  if (!node || typeof node === "string") return null;
+  if (node.id === id) return node;
+  for (const ch of node.children) {
+    const hit = findById(ch, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node === "string") return out;
+  if (pred(node)) out.push(node);
+  for (const ch of node.children) findAll(ch, pred, out);
+  return out;
+}
+
+function callArg(node, name) {
+  const hit = node.callArgs.find(([p]) => p === name);
+  return hit ? hit[1][0] : undefined;
+}
+
+test("factory-hq header, tabbar, and footer wrap cleanly without clipping at narrow widths", async () => {
+  const { view, cx } = await boot(SNAPSHOT);
+  view.tab = "dash";
+  const dashTree = view.render(cx)[ELEMENT];
+
+  const tabbar = findById(dashTree, "factory-hq-tabbar");
+  assert.ok(tabbar, "factory-hq-tabbar rendered");
+  assert.ok(tabbar.calls.includes("flex_wrap"), "tabbar uses flex_wrap");
+  assert.ok(!tabbar.calls.includes("overflow_hidden"), "tabbar does not clip with overflow_hidden");
+  assert.ok(!tabbar.calls.includes("h"), "tabbar does not fix height with h()");
+  assert.ok(tabbar.calls.includes("min_h"), "tabbar sets min_h");
+  const expectedTabLabels = ["Dash", "Beads", "Stats", "Lanes", "Graphs", "Releases", "Skills", "Decisions", "Repos", "Config", "Agents"];
+  for (const tabId of TABS) {
+    assert.ok(findById(tabbar, `tab-${tabId}`), `tab-${tabId} present in tabbar`);
+  }
+  const tabbarText = text(tabbar);
+  for (const label of expectedTabLabels) {
+    assert.ok(tabbarText.includes(label), `tabbar displays ${label}`);
+  }
+
+  const header = findById(dashTree, "factory-hq-header");
+  assert.ok(header, "factory-hq-header rendered");
+  assert.ok(header.calls.includes("flex_wrap"), "header uses flex_wrap");
+  assert.ok(!header.calls.includes("h"), "header does not fix height with h()");
+  assert.ok(findById(header, "since-all"), "dash header shows since-all chip");
+  const cliBtn = findById(header, "btn-open-cli-decisions");
+  assert.ok(cliBtn, "open-cli-decisions button rendered");
+  assert.equal(text(cliBtn).trim(), "Decisions CLI");
+
+  const footer = findById(dashTree, "factory-hq-footer");
+  assert.ok(footer, "factory-hq-footer rendered");
+  assert.ok(footer.calls.includes("flex_wrap"), "footer uses flex_wrap");
+  assert.ok(!footer.calls.includes("overflow_hidden"), "footer does not clip with overflow_hidden");
+  assert.ok(!footer.calls.includes("h"), "footer does not fix height with h()");
+
+  for (const tab of ["lanes", "beads", "repos", "config", "agents", "stats"]) {
+    view.tab = tab;
+    const tree = view.render(cx)[ELEMENT];
+    const hdr = findById(tree, "factory-hq-header");
+    assert.equal(findById(hdr, "since-all"), null, `${tab} header omits duplicate since-all chips`);
+    if (tab === "stats") {
+      assert.ok(findById(tree, "stats-since-all"), "stats keeps toolbar stats-since-all chip");
+    }
+  }
+});
+
+test("factory-hq normalizeKey and onKey support backtab navigation and leave escape unconsumed when idle", async () => {
+  const { normalizeKey } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+  assert.equal(normalizeKey({ key: "Tab", shift: true }), "backtab");
+  assert.equal(normalizeKey({ key: "Tab", modifiers: { shift: true } }), "backtab");
+  assert.equal(normalizeKey({ key: "Tab" }), "tab");
+  assert.equal(normalizeKey({ key: "ArrowLeft" }), "left");
+  assert.equal(normalizeKey({ key: "ArrowRight" }), "right");
+  assert.equal(normalizeKey({ key: "Esc" }), "escape");
+  assert.equal(normalizeKey({ key: "Return" }), "enter");
+
+  const { view, cx } = await boot(SNAPSHOT);
+  let stopped = 0;
+  const trackCx = { ...cx, stop_propagation: () => { stopped += 1; } };
+
+  view.tab = "beads";
+  view.onKey({ key: "Tab", shift: true }, trackCx);
+  assert.equal(view.tab, "dash", "Shift+Tab moves to previous tab");
+  assert.equal(stopped, 1);
+
+  view.onKey({ key: "Tab", modifiers: { shift: true } }, trackCx);
+  assert.equal(view.tab, "agents", "modifiers.shift Tab wraps backward to agents");
+  assert.equal(stopped, 2);
+
+  view.onKey({ key: "Escape" }, trackCx);
+  assert.equal(stopped, 2, "Escape is left unconsumed when no input or spawnDraft is active");
+
+  view.onKey({ key: "Esc" }, trackCx);
+  assert.equal(stopped, 2, "Esc alias is left unconsumed when idle");
+});
+
+test("factory-hq table headers and rows align with gap(6) and fit within 736px dialog body width", async () => {
+  const { view, cx } = await boot(SNAPSHOT);
+  const bodyBudget = 736;
+  const cases = [
+    { tab: "beads", firstHeader: "PRI", rowId: "bead-demo-demo-9-f" },
+    { tab: "lanes", firstHeader: "LANE", rowId: "lane-demo-1-f" },
+    { tab: "releases", firstHeader: "RELEASE", rowId: "rel-rel-1-f" },
+  ];
+  for (const tc of cases) {
+    view.tab = tc.tab;
+    view.expanded = new Set();
+    const tree = view.render(cx)[ELEMENT];
+    const row = findById(tree, tc.rowId);
+    assert.ok(row, `${tc.tab}: row ${tc.rowId} rendered`);
+    assert.equal(callArg(row, "gap"), 6, `${tc.tab}: row uses gap(6)`);
+    assert.ok(row.calls.includes("overflow_hidden"), `${tc.tab}: row uses overflow_hidden`);
+
+    const hdrs = findAll(tree, (n) => n.calls.includes("border_b") && text(n).includes(tc.firstHeader) && n.children.length === row.children.length);
+    assert.equal(hdrs.length, 1, `${tc.tab}: matched tableHeader for ${tc.firstHeader}`);
+    const hdr = hdrs[0];
+    assert.equal(callArg(hdr, "gap"), 6, `${tc.tab}: tableHeader uses gap(6)`);
+    assert.ok(hdr.calls.includes("overflow_hidden"), `${tc.tab}: tableHeader uses overflow_hidden`);
+
+    const hdrCells = hdr.children.slice(1);
+    const rowCells = row.children.slice(1);
+    assert.equal(hdrCells.length, rowCells.length, `${tc.tab}: header and row column counts match`);
+    let fixedSum = 0;
+    hdrCells.forEach((hc, idx) => {
+      const hw = callArg(hc, "w");
+      const rw = callArg(rowCells[idx], "w");
+      if (hw !== undefined) {
+        assert.equal(rw, hw, `${tc.tab} col ${idx}: row width ${rw} matches header width ${hw}`);
+        fixedSum += hw;
+      } else {
+        assert.ok(hc.calls.includes("flex_1"), `${tc.tab} col ${idx}: flex header cell uses flex_1`);
+        assert.ok(rowCells[idx].calls.includes("flex_1"), `${tc.tab} col ${idx}: flex row cell uses flex_1`);
+      }
+    });
+    const overhead = hdrCells.length * 6 + 19;
+    const total = fixedSum + overhead;
+    assert.ok(total < bodyBudget, `${tc.tab}: fixed+overhead ${total}px fits strictly inside ${bodyBudget}px (headroom ${bodyBudget - total}px)`);
+  }
+});
+
+test("factory-decisions and factory-deployments headers and footers wrap cleanly without fixed height or footer clipping", async () => {
+  const { default: FactoryDecisions } = await import("../herdr-app/.config/herdr-app/mods/factory-decisions/main.js");
+  const { default: FactoryDeployments } = await import("../herdr-app/.config/herdr-app/mods/factory-deployments/main.js");
+
+  const hDec = harness(SNAPSHOT);
+  const decView = new FactoryDecisions();
+  decView.init({}, hDec.cx);
+  await hDec.settle();
+  const decTree = decView.render(hDec.cx)[ELEMENT];
+  const fdHeader = findById(decTree, "fd-header");
+  const fdFooter = findById(decTree, "fd-footer");
+  assert.ok(fdHeader && fdHeader.calls.includes("flex_wrap"), "fd-header uses flex_wrap");
+  assert.ok(!fdHeader.calls.includes("h"), "fd-header omits fixed h()");
+  assert.ok(fdFooter && fdFooter.calls.includes("flex_wrap"), "fd-footer uses flex_wrap");
+  assert.ok(!fdFooter.calls.includes("overflow_hidden"), "fd-footer omits overflow_hidden");
+  assert.ok(!fdFooter.calls.includes("h"), "fd-footer omits fixed h()");
+
+  const hDep = harness(SNAPSHOT);
+  const depView = new FactoryDeployments();
+  depView.init({}, hDep.cx);
+  await hDep.settle();
+  const depTree = depView.render(hDep.cx)[ELEMENT];
+  const depHeader = findById(depTree, "dep-header");
+  const depFooter = findById(depTree, "dep-footer");
+  assert.ok(depHeader && depHeader.calls.includes("flex_wrap"), "dep-header uses flex_wrap");
+  assert.ok(!depHeader.calls.includes("h"), "dep-header omits fixed h()");
+  assert.ok(depFooter && depFooter.calls.includes("flex_wrap"), "dep-footer uses flex_wrap");
+  assert.ok(!depFooter.calls.includes("overflow_hidden"), "dep-footer omits overflow_hidden");
+  assert.ok(!depFooter.calls.includes("h"), "dep-footer omits fixed h()");
 });

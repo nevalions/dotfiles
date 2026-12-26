@@ -559,62 +559,83 @@ export default class FactoryDecisions extends View {
     const heldCount = lanes.filter(({ lane }) => String(lane.status ?? "").toUpperCase() === "HELD").length;
     const markTone = items.length ? c.alert : c.teal;
     return h_flex()
+      .id("fd-header")
       .flex_none()
-      .h(52)
-      .px(16)
-      .gap(10)
+      .min_h(48)
+      .py(8)
+      .px(14)
+      .gap(8)
+      .flex_wrap()
       .items_center()
+      .justify_between()
       .bg(t.chrome ?? t.surface)
       .border_b(1)
       .border_color(t.border)
       .child(
-        div()
-          .w(28)
-          .h(28)
-          .rounded(8)
-          .bg(alpha(markTone, 0.2))
-          .border_1()
-          .border_color(alpha(markTone, 0.5))
-          .flex()
+        h_flex()
+          .min_w(0)
+          .flex_wrap()
+          .gap(8)
           .items_center()
-          .justify_center()
-          .text_color(markTone)
-          .font_bold()
-          .child(items.length ? String(items.length) : "D"),
-      )
-      .child(
-        v_flex()
-          .child(div().text_size(14).font_semibold().child("Factory Decisions"))
           .child(
             div()
-              .text_size(10)
-              .text_color(t.dim)
-              .child(this.data ? `${items.length} pending · ${lanes.length} active/held lanes${this.data.hq_machine ? ` · HQ ${this.data.hq_machine}` : ""}` : "factory-ctl hq-snapshot"),
-          ),
+              .flex_none()
+              .w(28)
+              .h(28)
+              .rounded(8)
+              .bg(alpha(markTone, 0.2))
+              .border_1()
+              .border_color(alpha(markTone, 0.5))
+              .flex()
+              .items_center()
+              .justify_center()
+              .text_color(markTone)
+              .font_bold()
+              .child(items.length ? String(items.length) : "D"),
+          )
+          .child(
+            v_flex()
+              .min_w(0)
+              .child(div().text_size(14).font_semibold().whitespace_nowrap().child("Factory Decisions"))
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(this.data ? `${items.length} pending · ${lanes.length} active/held lanes${this.data.hq_machine ? ` · HQ ${this.data.hq_machine}` : ""}` : "factory-ctl hq-snapshot"),
+              ),
+          )
+          .child(
+            h_flex()
+              .id("fd-ceo-pill")
+              .flex_none()
+              .gap(6)
+              .items_center()
+              .px(10)
+              .h(26)
+              .rounded(999)
+              .bg(alpha(ceoTone, 0.14))
+              .border_1()
+              .border_color(alpha(ceoTone, 0.45))
+              .when(Boolean(ceo.pane || ceo.address), (el) => el.cursor_pointer().on_click(() => this.focusCeo(ceo)))
+              .tooltip(ceo.blocked ? clip(ceo.detail, 200) : "CEO pane")
+              .child(dot(ceo.blocked ? ceoTone : ceo.status === "working" ? c.working : c.ok))
+              .child(div().text_size(11).font_medium().whitespace_nowrap().text_color(ceoTone).child(ceo.permission ? "CEO permission" : ceo.blocked ? "CEO blocked" : "CEO ok")),
+          )
+          .when(heldCount > 0, (el) => el.child(pill(`⏸ ${heldCount} held`, c.warn))),
       )
       .child(
         h_flex()
-          .id("fd-ceo-pill")
+          .min_w(0)
+          .flex_wrap()
           .gap(6)
           .items_center()
-          .px(10)
-          .h(26)
-          .rounded(999)
-          .bg(alpha(ceoTone, 0.14))
-          .border_1()
-          .border_color(alpha(ceoTone, 0.45))
-          .when(Boolean(ceo.pane || ceo.address), (el) => el.cursor_pointer().on_click(() => this.focusCeo(ceo)))
-          .tooltip(ceo.blocked ? clip(ceo.detail, 200) : "CEO pane")
-          .child(dot(ceo.blocked ? ceoTone : ceo.status === "working" ? c.working : c.ok))
-          .child(div().text_size(11).font_medium().text_color(ceoTone).child(ceo.permission ? "CEO permission" : ceo.blocked ? "CEO blocked" : "CEO ok")),
-      )
-      .when(heldCount > 0, (el) => el.child(pill(`⏸ ${heldCount} held`, c.warn)))
-      .child(div().flex_1())
-      .child(div().text_size(11).text_color(t.dim).child(this.loading ? "syncing…" : this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : ""))
-      .child(this.button(t, "fd-cli", "CLI Session", { tone: c.teal, onClick: () => this.openCliSession() }))
-      .child(this.button(t, "fd-deployments", "Deployments", { tone: c.teal, onClick: () => run("mod.open", { name: "factory-deployments" }) }))
-      .child(this.button(t, "fd-hq", "Factory HQ", { tone: c.violet, onClick: () => run("mod.open", { name: "factory-hq" }) }))
-      .child(this.button(t, "fd-refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading }));
+          .child(div().flex_none().text_size(11).text_color(t.dim).whitespace_nowrap().child(this.loading ? "syncing…" : this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : ""))
+          .child(this.button(t, "fd-cli", "CLI Session", { tone: c.teal, onClick: () => this.openCliSession() }))
+          .child(this.button(t, "fd-deployments", "Deployments", { tone: c.teal, onClick: () => run("mod.open", { name: "factory-deployments" }) }))
+          .child(this.button(t, "fd-hq", "Factory HQ", { tone: c.violet, onClick: () => run("mod.open", { name: "factory-hq" }) }))
+          .child(this.button(t, "fd-refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading })),
+      );
   }
 
   banners(t, c) {
@@ -861,10 +882,10 @@ export default class FactoryDecisions extends View {
                   .items_center()
                   .rounded(8)
                   .bg(t.raised)
-                  .child(div().w(190).flex_none().font_semibold().truncate().child(l.lane_id))
+                  .child(div().w(140).flex_none().font_semibold().truncate().tooltip(String(l.lane_id ?? "")).child(l.lane_id))
                   .child(div().w(44).flex_none().text_size(10).text_color(t.dim).child(STAGE_SHORT[l.stage] ?? l.stage ?? ""))
                   .child(pill(`${st.icon} ${st.label}`, st.color, { size: 10 }))
-                  .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(l.blocker_summary || l.repo_name || ""))
+                  .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().when(Boolean(l.blocker_summary || l.repo_name), (el) => el.tooltip(String(l.blocker_summary || l.repo_name))).child(l.blocker_summary || l.repo_name || ""))
                   .child(div().w(36).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(l.updated_at || l.created_at)))
                   .when(Boolean(sp), (el) => el.child(this.button(t, `fd-sp-${l.lane_id}`, "Open", { onClick: () => run("space.select", { id: sp.id }) })));
               }),
@@ -895,9 +916,9 @@ export default class FactoryDecisions extends View {
                   .bg(t.raised)
                   .child(div().w(40).flex_none().text_size(10).text_color(t.dim).child(fmtAgo(rd.created_at)))
                   .child(pill(delivered ? `✓ ${via}` : `⏳ ${via}`, delivered ? c.ok : c.warn, { size: 10 }))
-                  .child(div().w(180).flex_none().text_size(11).font_medium().truncate().child(rd.lane_id || rd.alert_id || rd.decision_id || "?"))
+                  .child(div().w(140).flex_none().text_size(11).font_medium().truncate().tooltip(String(rd.lane_id || rd.alert_id || rd.decision_id || "?")).child(rd.lane_id || rd.alert_id || rd.decision_id || "?"))
                   .when(Boolean(rd.option), (el) => el.child(pill(`Opt ${rd.option}`, c.violet, { size: 10 })))
-                  .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().child(rd.decision || rd.title || ""));
+                  .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate().when(Boolean(rd.decision || rd.title), (el) => el.tooltip(String(rd.decision || rd.title))).child(rd.decision || rd.title || ""));
               }),
             )
         : emptyRow(t, "No operator decisions recorded yet."),
@@ -909,11 +930,12 @@ export default class FactoryDecisions extends View {
     return h_flex()
       .id("fd-footer")
       .flex_none()
-      .h(26)
-      .px(16)
-      .gap(14)
+      .min_h(26)
+      .px(14)
+      .py(4)
+      .gap(10)
+      .flex_wrap()
       .items_center()
-      .overflow_hidden()
       .bg(t.chrome ?? t.surface)
       .border_t(1)
       .border_color(t.border)

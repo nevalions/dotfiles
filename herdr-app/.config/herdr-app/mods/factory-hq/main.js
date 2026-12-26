@@ -576,19 +576,33 @@ function summaryLine(t, parts) {
         .child(String(label)),
     );
   });
-  return h_flex().min_w(0).gap(6).items_center().overflow_hidden().children(out);
+  return h_flex().min_w(0).gap(6).items_center().flex_wrap().children(out);
 }
 
 function pageHeader(t, { title, summary = [], tone = null, right = [] } = {}) {
   return h_flex()
     .flex_none()
-    .gap(10)
+    .flex_wrap()
+    .gap(8)
     .items_center()
-    .child(div().flex_none().w(3).h(18).rounded(2).bg(tone ?? t.accent))
-    .child(div().flex_none().text_size(15).font_semibold().text_color(t.foreground).child(title))
-    .child(div().flex_1())
-    .child(summaryLine(t, summary))
-    .children(right.filter(Boolean));
+    .justify_between()
+    .child(
+      h_flex()
+        .min_w(0)
+        .gap(10)
+        .items_center()
+        .child(div().flex_none().w(3).h(18).rounded(2).bg(tone ?? t.accent))
+        .child(div().flex_none().text_size(15).font_semibold().text_color(t.foreground).child(title)),
+    )
+    .child(
+      h_flex()
+        .min_w(0)
+        .flex_wrap()
+        .gap(8)
+        .items_center()
+        .child(summaryLine(t, summary))
+        .children(right.filter(Boolean)),
+    );
 }
 
 function chipGroup(t, { label, key = null, chips = [] }) {
@@ -626,23 +640,25 @@ function toolbar(t, groups, right = []) {
 
 function emptyState(t, text, hint = "", { tone = null, error = false } = {}) {
   return h_flex()
+    .flex_wrap()
     .gap(8)
     .items_center()
     .py(10)
     .px(4)
     .child(dot(tone ?? t.dim, 7))
     .child(div().flex_none().text_size(12).text_color(error && tone ? tone : t.muted).child(text))
-    .when(Boolean(hint), (el) => el.child(div().min_w(0).text_size(11).text_color(t.dim).truncate().child(`— ${hint}`)));
+    .when(Boolean(hint), (el) => el.child(div().min_w(0).text_size(11).text_color(t.dim).truncate().tooltip(String(hint)).child(`— ${hint}`)));
 }
 
 function tableHeader(t, cols) {
   return h_flex()
     .flex_none()
-    .gap(10)
+    .gap(6)
     .pl(7)
     .pr(9)
     .pb(5)
     .items_center()
+    .overflow_hidden()
     .border_b(1)
     .border_color(t.border)
     .child(div().flex_none().w(3))
@@ -658,11 +674,12 @@ function rowShell(t, { id, tone = null, open = false, compact = false, tint = fa
   const tinted = tint && Boolean(tone);
   return h_flex()
     .id(id)
-    .gap(10)
+    .gap(6)
     .pl(6)
     .pr(8)
     .py(compact ? 5 : 7)
     .items_center()
+    .overflow_hidden()
     .rounded(8)
     .border_1()
     .border_color(open ? alpha(t.accent, 0.55) : tinted ? alpha(tone, 0.3) : alpha(t.border, 0))
@@ -689,7 +706,7 @@ function factGrid(t, facts, { labelW = 110 } = {}) {
         h_flex()
           .gap(10)
           .child(div().w(labelW).flex_none().text_size(11).text_color(t.dim).child(k))
-          .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(String(v))),
+          .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().tooltip(String(v)).child(String(v))),
       ),
     );
 }
@@ -712,36 +729,50 @@ function cardRight(t, text) {
   return div().text_size(11).text_color(t.dim).whitespace_nowrap().child(text);
 }
 
-const LANE_ACT_W = 124;
+const LANE_ACT_W = 112;
 const LANE_COLS = [
-  { label: "Lane", w: 190 },
-  { label: "Stage", w: 100 },
-  { label: "Status", w: 120 },
-  { label: "Panes", w: 44 },
+  { label: "Lane", w: 144 },
+  { label: "Stage", w: 70 },
+  { label: "Status", w: 106 },
+  { label: "Panes", w: 34 },
   { label: "Detail", flex: true },
-  { label: "Repairs · elapsed · age", w: 130, right: true },
+  { label: "Repairs · time", w: 96, right: true },
   { label: "", w: LANE_ACT_W },
 ];
 const BEAD_COLS = [
-  { label: "Pri", w: 26 },
-  { label: "Status", w: 104 },
-  { label: "ID", w: 140 },
+  { label: "Pri", w: 24 },
+  { label: "Status", w: 94 },
+  { label: "ID", w: 112 },
   { label: "Title", flex: true },
-  { label: "Type", w: 64 },
-  { label: "Repo", w: 130 },
-  { label: "Updated", w: 56, right: true },
-  { label: "", w: 68 },
+  { label: "Type", w: 54 },
+  { label: "Repo", w: 100 },
+  { label: "Updated", w: 48, right: true },
+  { label: "", w: 64 },
 ];
-const RELEASE_ACT_W = 150;
+const RELEASE_ACT_W = 124;
 const RELEASE_COLS = [
-  { label: "Release", w: 180 },
-  { label: "Status", w: 160 },
-  { label: "CI", w: 96 },
-  { label: "Stages", w: 90 },
+  { label: "Release", w: 140 },
+  { label: "Status", w: 134 },
+  { label: "CI", w: 76 },
+  { label: "Stages", w: 60 },
   { label: "Detail", flex: true },
-  { label: "Updated", w: 56, right: true },
+  { label: "Updated", w: 48, right: true },
   { label: "", w: RELEASE_ACT_W },
 ];
+
+export function normalizeKey(e) {
+  const raw = String(e?.key ?? "").trim();
+  if (!raw) return "";
+  const low = raw.toLowerCase();
+  if (low === "tab" && (e?.shift || e?.modifiers?.shift)) return "backtab";
+  if (low === "arrowleft") return "left";
+  if (low === "arrowright") return "right";
+  if (low === "arrowup") return "up";
+  if (low === "arrowdown") return "down";
+  if (low === "esc") return "escape";
+  if (low === "return") return "enter";
+  return low;
+}
 
 const DEFAULT_INTERVAL_MS = 15000;
 const CONFIRM_MS = 5000;
@@ -1492,8 +1523,8 @@ export default class FactoryHq extends View {
   }
 
   onKey(e, cx) {
-    const rawKey = String(e?.key ?? "");
-    const key = rawKey === "Escape" || rawKey === "Esc" ? "escape" : rawKey;
+    const key = normalizeKey(e);
+    if (!key) return;
     if (this.decisionInputFocused) {
       if (key === "escape") {
         this.decisionInput?.blur();
@@ -1535,7 +1566,7 @@ export default class FactoryHq extends View {
       cx.notify();
       return;
     }
-    const tab = TABS.find((x) => x.key === key.toLowerCase());
+    const tab = TABS.find((x) => x.key === key);
     if (tab) this.setTab(tab.id, cx);
     else if (key === "r") this.refresh(cx, { fresh: true });
     else if (this.tab === "lanes" && key === "f") {
@@ -1551,7 +1582,7 @@ export default class FactoryHq extends View {
       const idx = LANE_SORTS.indexOf(this.lanesSort);
       this.lanesSort = LANE_SORTS[(idx + 1) % LANE_SORTS.length];
     } else if (key === "right" || key === "l" || key === "tab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + 1) % TAB_IDS.length], cx);
-    else if (key === "left" || key === "h") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + TAB_IDS.length - 1) % TAB_IDS.length], cx);
+    else if (key === "left" || key === "h" || key === "backtab") this.setTab(TAB_IDS[(TAB_IDS.indexOf(this.tab) + TAB_IDS.length - 1) % TAB_IDS.length], cx);
     else return;
     cx.stop_propagation();
     cx.notify();
@@ -1562,113 +1593,137 @@ export default class FactoryHq extends View {
     const ceo = this.ceoState();
     const attention = d?.attention?.length ?? 0;
     const status = this.loading
-      ? div().text_size(11).text_color(t.muted).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90)
-      : div().text_size(11).text_color(t.dim).child(this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : "no data yet");
+      ? div().flex_none().text_size(11).text_color(t.muted).frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 90)
+      : div().flex_none().text_size(11).text_color(t.dim).whitespace_nowrap().child(this.lastOk ? `updated ${fmtAgo(this.lastOk / 1000)} ago` : "no data yet");
     return h_flex()
+      .id("factory-hq-header")
       .flex_none()
-      .h(52)
-      .px(16)
-      .gap(12)
+      .min_h(48)
+      .py(8)
+      .px(14)
+      .gap(8)
+      .flex_wrap()
       .items_center()
+      .justify_between()
       .bg(t.chrome ?? t.surface)
       .border_b(1)
       .border_color(t.border)
       .child(
         h_flex()
-          .gap(10)
+          .min_w(0)
+          .flex_wrap()
+          .gap(8)
           .items_center()
           .child(
-            div()
-              .w(28)
-              .h(28)
-              .rounded(8)
-              .bg(alpha(c.violet, 0.2))
-              .border_1()
-              .border_color(alpha(c.violet, 0.5))
-              .flex()
+            h_flex()
+              .min_w(0)
+              .gap(10)
               .items_center()
-              .justify_center()
-              .text_color(c.violet)
-              .font_bold()
-              .child("HQ"),
+              .child(
+                div()
+                  .flex_none()
+                  .w(28)
+                  .h(28)
+                  .rounded(8)
+                  .bg(alpha(c.violet, 0.2))
+                  .border_1()
+                  .border_color(alpha(c.violet, 0.5))
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .text_color(c.violet)
+                  .font_bold()
+                  .child("HQ"),
+              )
+              .child(
+                v_flex()
+                  .min_w(0)
+                  .child(div().text_size(14).font_semibold().whitespace_nowrap().child("Factory HQ"))
+                  .child(div().text_size(10).text_color(t.dim).truncate().child(d ? `${num(d.kpis?.active_lanes)}/${num(d.kpis?.max_lanes, 4)} lanes${num(d.kpis?.held_lanes) > 0 ? ` · ${num(d.kpis?.held_lanes)} held` : ""} · ${num(d.kpis?.open_beads)} open beads` : "factory-ctl hq-snapshot")),
+              ),
           )
           .child(
-            v_flex()
-              .child(div().text_size(14).font_semibold().child("Factory HQ"))
-              .child(div().text_size(10).text_color(t.dim).child(d ? `${num(d.kpis?.active_lanes)}/${num(d.kpis?.max_lanes, 4)} lanes${num(d.kpis?.held_lanes) > 0 ? ` · ${num(d.kpis?.held_lanes)} held` : ""} · ${num(d.kpis?.open_beads)} open beads` : "factory-ctl hq-snapshot")),
+            h_flex()
+              .id("ceo-pill")
+              .flex_none()
+              .gap(6)
+              .items_center()
+              .px(10)
+              .h(26)
+              .rounded(999)
+              .bg(alpha(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok, 0.14))
+              .border_1()
+              .border_color(alpha(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok, 0.45))
+              .when(Boolean(ceo.pane || ceo.address), (el) =>
+                el.cursor_pointer().on_click(() => (ceo.pane ? run("pane.focus", { pane: ceo.pane }) : run("agent.focus", { terminal: ceo.address }))),
+              )
+              .tooltip(ceo.blocked ? clip(ceo.detail, 200) : "CEO pane")
+              .child(
+                dot(ceo.permission ? c.perm : ceo.blocked ? c.alert : ceo.status === "working" ? c.working : c.ok).when(ceo.blocked, (el) =>
+                  el.loop("opacity", { from: 0.3, to: 1, period: 900 }),
+                ),
+              )
+              .child(
+                div()
+                  .text_size(11)
+                  .font_medium()
+                  .whitespace_nowrap()
+                  .text_color(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok)
+                  .child(ceo.permission ? "CEO perm" : ceo.blocked ? "CEO blocked" : "CEO ok"),
+              ),
+          )
+          .when(this.permissionBlocks().length > 0, (el) => {
+            const perms = this.permissionBlocks();
+            return el.child(
+              h_flex()
+                .id("header-perm-pill")
+                .flex_none()
+                .gap(6)
+                .items_center()
+                .px(10)
+                .h(26)
+                .rounded(999)
+                .bg(alpha(c.perm, 0.18))
+                .border_1()
+                .border_color(alpha(c.perm, 0.55))
+                .cursor_pointer()
+                .tooltip(clip(perms[0]?.excerpt || perms[0]?.normalized_pattern || "Physical permission approval needed in pane", 200))
+                .on_click((_e, cx) => {
+                  if (perms.length === 1) this.focusPermissionBlock(perms[0]);
+                  else {
+                    this.setTab("dash");
+                    cx.notify();
+                  }
+                })
+                .child(dot(c.perm).loop("opacity", { from: 0.3, to: 1, period: 900 }))
+                .child(div().text_size(11).font_semibold().whitespace_nowrap().text_color(c.perm).child(`${perms.length} perm`)),
+            );
+          })
+          .when(attention > 0, (el) =>
+            el.child(
+              div()
+                .id("header-attention-pill")
+                .flex_none()
+                .cursor_pointer()
+                .on_click((_e, cx) => {
+                  this.setTab(this.pendingDecisions().length ? "decisions" : "dash");
+                  cx.notify();
+                })
+                .child(pill(`${attention} need you`, c.warn)),
+            ),
           ),
       )
       .child(
         h_flex()
-          .id("ceo-pill")
+          .min_w(0)
+          .flex_wrap()
           .gap(6)
           .items_center()
-          .px(10)
-          .h(26)
-          .rounded(999)
-          .bg(alpha(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok, 0.14))
-          .border_1()
-          .border_color(alpha(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok, 0.45))
-          .when(Boolean(ceo.pane || ceo.address), (el) =>
-            el.cursor_pointer().on_click(() => (ceo.pane ? run("pane.focus", { pane: ceo.pane }) : run("agent.focus", { terminal: ceo.address }))),
-          )
-          .tooltip(ceo.blocked ? clip(ceo.detail, 200) : "CEO pane")
-          .child(
-            dot(ceo.permission ? c.perm : ceo.blocked ? c.alert : ceo.status === "working" ? c.working : c.ok).when(ceo.blocked, (el) =>
-              el.loop("opacity", { from: 0.3, to: 1, period: 900 }),
-            ),
-          )
-          .child(
-            div()
-              .text_size(11)
-              .font_medium()
-              .text_color(ceo.permission ? c.perm : ceo.blocked ? c.alert : c.ok)
-              .child(ceo.permission ? "CEO perm" : ceo.blocked ? "CEO blocked" : "CEO ok"),
-          ),
-      )
-      .when(this.permissionBlocks().length > 0, (el) => {
-        const perms = this.permissionBlocks();
-        return el.child(
-          h_flex()
-            .id("header-perm-pill")
-            .gap(6)
-            .items_center()
-            .px(10)
-            .h(26)
-            .rounded(999)
-            .bg(alpha(c.perm, 0.18))
-            .border_1()
-            .border_color(alpha(c.perm, 0.55))
-            .cursor_pointer()
-            .tooltip(clip(perms[0]?.excerpt || perms[0]?.normalized_pattern || "Physical permission approval needed in pane", 200))
-            .on_click((_e, cx) => {
-              if (perms.length === 1) this.focusPermissionBlock(perms[0]);
-              else {
-                this.setTab("dash");
-                cx.notify();
-              }
-            })
-            .child(dot(c.perm).loop("opacity", { from: 0.3, to: 1, period: 900 }))
-            .child(div().text_size(11).font_semibold().text_color(c.perm).child(`${perms.length} perm`)),
-        );
-      })
-      .when(attention > 0, (el) =>
-        el.child(
-          div()
-            .id("header-attention-pill")
-            .cursor_pointer()
-            .on_click((_e, cx) => {
-              this.setTab(this.pendingDecisions().length ? "decisions" : "dash");
-              cx.notify();
-            })
-            .child(pill(`${attention} need you`, c.warn)),
-        ),
-      )
-      .child(div().flex_1())
-      .child(h_flex().gap(4).children(this.sinceChips(t, "since")))
-      .child(status)
-      .child(this.button(t, "open-cli-decisions", "CLI", { tone: c.teal, onClick: () => this.openDecisionsCli() }))
-      .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading }));
+          .when(this.tab === "dash", (el) => el.child(h_flex().gap(4).flex_wrap().children(this.sinceChips(t, "since"))))
+          .child(status)
+          .child(this.button(t, "open-cli-decisions", "Decisions CLI", { tone: c.teal, onClick: () => this.openDecisionsCli() }).tooltip("Open Factory Decisions CLI session"))
+          .child(this.button(t, "refresh", "Refresh", { onClick: (_e, cx) => this.refresh(cx, { fresh: true }), disabled: this.loading })),
+      );
   }
 
   tabBar(t, c) {
@@ -1697,12 +1752,14 @@ export default class FactoryHq extends View {
       return t.muted;
     };
     return h_flex()
+      .id("factory-hq-tabbar")
       .flex_none()
-      .h(46)
+      .min_h(40)
       .px(12)
+      .py(6)
       .gap(4)
+      .flex_wrap()
       .items_center()
-      .overflow_hidden()
       .bg(t.chrome ?? t.surface)
       .border_b(1)
       .border_color(t.border)
@@ -1714,9 +1771,9 @@ export default class FactoryHq extends View {
           return h_flex()
             .id(`tab-${tb.id}`)
             .flex_none()
-            .h(30)
-            .px(8)
-            .gap(5)
+            .h(28)
+            .px(7)
+            .gap(4)
             .items_center()
             .rounded(8)
             .whitespace_nowrap()
@@ -1755,18 +1812,20 @@ export default class FactoryHq extends View {
   }
 
   footer(t) {
-    const hints = [["0-9, a", "tabs"], ["←/→", "prev/next"], ["r", "refresh"]];
+    const hints = [["0-9, a", "tabs"], ["←/→, Tab/S-Tab", "prev/next"], ["r", "refresh"]];
     if (this.tab === "lanes") hints.push(["f", `filter: ${this.lanesFilter}`], ["s", `sort: ${this.lanesSort}`]);
     if (this.tab === "repos") hints.push(["f", `filter: ${this.repoFilter}`]);
     if (this.tab === "agents") hints.push(["f", `filter: ${this.agentsFilter}`]);
     const active = TABS.find((tb) => tb.id === this.tab);
     return h_flex()
+      .id("factory-hq-footer")
       .flex_none()
-      .h(26)
-      .px(16)
-      .gap(14)
+      .min_h(26)
+      .px(14)
+      .py(4)
+      .gap(10)
+      .flex_wrap()
       .items_center()
-      .overflow_hidden()
       .bg(t.chrome ?? t.surface)
       .border_t(1)
       .border_color(t.border)
@@ -3591,14 +3650,14 @@ export default class FactoryHq extends View {
         cx.notify();
       },
     })
-      .child(div().w(26).flex_none().text_size(10).font_bold().text_color(pt).child(`P${num(i.priority, 2)}`))
-      .when(!compact, (el) => el.child(div().w(104).flex_none().child(statusPill(t, c, i.status, { tone: beadTone(i.status, c), size: 10 }))))
-      .child(div().w(compact ? 110 : 140).flex_none().text_size(11).text_color(t.muted).truncate().child(i.id))
-      .child(div().flex_1().min_w(0).truncate().child(i.title))
-      .when(!compact, (el) => el.child(div().w(64).flex_none().text_size(10).text_color(t.dim).truncate().child(i.issue_type || "—")))
-      .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).truncate().child(i.repo))
-      .child(ageCell(t, fmtIsoAgo(i.updated_at || i.created_at)))
-      .when(!compact, (el) => el.child(h_flex().w(68).flex_none().justify_end().when(canStart, (el2) => el2.child(startBtn()))))
+      .child(div().w(24).flex_none().text_size(10).font_bold().text_color(pt).child(`P${num(i.priority, 2)}`))
+      .when(!compact, (el) => el.child(div().w(94).flex_none().child(statusPill(t, c, i.status, { tone: beadTone(i.status, c), size: 10 }))))
+      .child(div().w(compact ? 96 : 112).flex_none().text_size(11).text_color(t.muted).truncate().tooltip(String(i.id ?? "")).child(i.id))
+      .child(div().flex_1().min_w(0).truncate().tooltip(String(i.title ?? "")).child(i.title))
+      .when(!compact, (el) => el.child(div().w(54).flex_none().text_size(10).text_color(t.dim).truncate().child(i.issue_type || "—")))
+      .child(div().w(compact ? 84 : 100).flex_none().text_size(10).text_color(t.dim).truncate().tooltip(String(i.repo ?? "")).child(i.repo))
+      .child(ageCell(t, fmtIsoAgo(i.updated_at || i.created_at), 48))
+      .when(!compact, (el) => el.child(h_flex().w(64).flex_none().justify_end().when(canStart, (el2) => el2.child(startBtn()))))
       .when(compact && canStart, (el) => el.child(startBtn()));
     if (!open) return row;
     const canAct = (i.status === "open" || i.status === "ready") && Boolean(split.repoPath);
@@ -4132,7 +4191,9 @@ export default class FactoryHq extends View {
     const lp = this.lanePanes(l);
     const elapsed = fmtDur((l.completed_at ?? nowSec) - num(l.created_at));
     const createdAgo = fmtAgo(l.created_at);
-    const createdSuffix = createdAgo ? ` · ${createdAgo} ago` : "";
+    const createdSuffix = createdAgo ? ` · ${createdAgo}` : "";
+    const decisionText = l.decision ? `${l.decision.label}${fmtAgo(l.decision.decided_at) ? ` ${fmtAgo(l.decision.decided_at)} ago` : ""}${l.decision.decision ? ` · ${l.decision.decision}` : ""}` : "";
+    const progText = prog ? `${prog.count_label || ""} ${prog.current_target || prog.phase || ""}`.trim() : "";
     const isPerm = meta.code === "permission";
     const canDecide = !compact && !isPerm && (meta.code === "needs_user" || meta.code === "needs_intake" || meta.code === "blocked");
     const row = rowShell(t, {
@@ -4151,17 +4212,17 @@ export default class FactoryHq extends View {
     })
       .child(
         v_flex()
-          .w(compact ? 150 : 190)
+          .w(compact ? 132 : 144)
           .flex_none()
           .min_w(0)
-          .child(div().font_semibold().truncate().child(l.lane_id))
+          .child(div().font_semibold().truncate().tooltip(String(l.lane_id ?? "")).child(l.lane_id))
           .child(div().text_size(10).text_color(t.dim).truncate().child(compact ? l.repo_name : `${l.repo_name} · ${l.branch}`)),
       )
-      .child(v_flex().w(100).flex_none().gap(3).child(stageTrack(t, c, l.stage)).child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[l.stage] ?? l.stage)))
-      .child(div().w(120).flex_none().child(pill(`${meta.icon} ${meta.label}`, tone)))
+      .child(v_flex().w(70).flex_none().gap(3).child(stageTrack(t, c, l.stage)).child(div().text_size(10).text_color(t.muted).child(STAGE_SHORT[l.stage] ?? l.stage)))
+      .child(div().w(106).flex_none().child(pill(`${meta.icon} ${meta.label}`, tone)))
       .child(
         h_flex()
-          .w(44)
+          .w(34)
           .flex_none()
           .gap(3)
           .children(
@@ -4183,18 +4244,19 @@ export default class FactoryHq extends View {
                 .text_size(11)
                 .text_color(l.decision.state === "queued" ? c.warn : l.decision.state === "in_work" ? c.info : c.ok)
                 .truncate()
-                .child(`${l.decision.label}${fmtAgo(l.decision.decided_at) ? ` ${fmtAgo(l.decision.decided_at)} ago` : ""}${l.decision.decision ? ` · ${l.decision.decision}` : ""}`),
+                .tooltip(decisionText)
+                .child(decisionText),
             ),
           )
           .when(Boolean(prog), (el) =>
             el
-              .child(div().text_size(11).text_color(t.muted).truncate().child(`${prog.count_label || ""} ${prog.current_target || prog.phase || ""}`.trim()))
+              .child(div().text_size(11).text_color(t.muted).truncate().tooltip(progText).child(progText))
               .when(prog.total !== null && prog.total !== undefined && num(prog.total) > 0, (el2) => el2.child(meter(t, num(prog.completed), num(prog.total), prog.is_failed ? c.alert : c.info, { height: 4 }))),
           )
-          .when(!prog && Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(attention ? c.alert : c.warn).truncate().child(l.blocker_summary)))
+          .when(!prog && Boolean(l.blocker_summary), (el) => el.child(div().text_size(11).text_color(attention ? c.alert : c.warn).truncate().tooltip(String(l.blocker_summary)).child(l.blocker_summary)))
           .when(!prog && !l.blocker_summary && !compact && [l.delivery_mode, l.delivery_style, l.builder_model].some(Boolean), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child([l.delivery_mode, l.delivery_style, l.builder_model].filter(Boolean).join(" · ")))),
       )
-      .child(div().w(compact ? 90 : 130).flex_none().text_size(10).text_color(t.dim).text_right().whitespace_nowrap().child(compact ? `R${num(l.repair_rounds)} · ${elapsed}` : `R${num(l.repair_rounds)} · ${elapsed}${createdSuffix}`))
+      .child(div().w(compact ? 80 : 96).flex_none().text_size(10).text_color(t.dim).text_right().whitespace_nowrap().child(compact ? `R${num(l.repair_rounds)} · ${elapsed}` : `R${num(l.repair_rounds)} · ${elapsed}${createdSuffix}`))
       .when(!compact, (el) =>
         el.child(
           h_flex()
@@ -4486,25 +4548,34 @@ export default class FactoryHq extends View {
     })
       .child(
         v_flex()
-          .w(compact ? 130 : 180)
+          .w(compact ? 120 : 140)
           .flex_none()
           .min_w(0)
-          .child(div().font_semibold().truncate().child(r.repo_name))
+          .child(div().font_semibold().truncate().tooltip(String(r.repo_name ?? "")).child(r.repo_name))
           .child(div().text_size(10).text_color(t.dim).truncate().child(`${label}${r.issue_id ? ` · ${r.issue_id}` : ""}`)),
       )
-      .child(div().w(160).flex_none().child(statusPill(t, c, r.status, { tone, size: 10 })))
-      .when(!compact, (el) => el.child(div().w(96).flex_none().child(pill(`ci ${r.ci_state ?? "?"}`, ciTone, { size: 10 }))))
+      .child(div().w(134).flex_none().tooltip(words(r.status)).child(statusPill(t, c, r.status, { tone, size: 10 })))
+      .when(!compact, (el) => el.child(div().w(76).flex_none().child(pill(`ci ${r.ci_state ?? "?"}`, ciTone, { size: 10 }))))
       .when(!compact, (el) =>
         el.child(
           h_flex()
-            .w(90)
+            .w(60)
             .flex_none()
             .gap(3)
-            .children((r.stages ?? []).map((_st, i) => div().w(14).h(6).rounded(3).bg(i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.info : t.hover))),
+            .children((r.stages ?? []).map((_st, i) => div().w(10).h(6).rounded(3).bg(i < num(r.current_stage_idx) ? c.ok : i === num(r.current_stage_idx) && !settled ? c.info : t.hover))),
         ),
       )
-      .child(div().flex_1().min_w(0).text_size(11).text_color(failed ? c.alert : t.muted).truncate().child(r.error_summary || r.rollout_detail || ""))
-      .child(ageCell(t, fmtAgo(r.updated_at || r.created_at)))
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .text_size(11)
+          .text_color(failed ? c.alert : t.muted)
+          .truncate()
+          .when(Boolean(r.error_summary || r.rollout_detail), (el) => el.tooltip(String(r.error_summary || r.rollout_detail)))
+          .child(r.error_summary || r.rollout_detail || ""),
+      )
+      .child(ageCell(t, fmtAgo(r.updated_at || r.created_at), 48))
       .when(!compact, (el) =>
         el.child(
           h_flex()
