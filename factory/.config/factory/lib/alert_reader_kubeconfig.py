@@ -20,6 +20,10 @@ DEFAULT_ALERT_READER_NAMESPACE = "monitoring"
 DEFAULT_ALERT_READER_SA = "factory-alert-reader"
 DEFAULT_TOKEN_DURATION = "24h"
 DEFAULT_ALERTMANAGER_SERVICE = "http:kube-prometheus-stack-alertmanager:9093"
+DEFAULT_CI_READER_CLUSTER = "bay"
+DEFAULT_CI_READER_NAMESPACE = "forgejo"
+DEFAULT_CI_READER_SA = "factory-ci-reader"
+DEFAULT_CI_BRIDGE_SERVICE = "http:ci-event-bridge:8080"
 MAX_TOKEN_DURATION_S = 86400
 MIN_TOKEN_DURATION_S = 60
 
@@ -54,6 +58,21 @@ def default_alert_reader_kubeconfig_path(
     clean = _validate_kube_ident(cluster, "cluster")
     base = Path(output_dir).expanduser() if output_dir is not None else default_kubeconfigs_dir()
     return base / f"{clean}-alert-reader.kubeconfig"
+
+
+def default_ci_reader_context(cluster: str = DEFAULT_CI_READER_CLUSTER) -> str:
+    clean = _validate_kube_ident(cluster, "cluster")
+    return f"{clean}-ci-reader"
+
+
+def default_ci_reader_kubeconfig_path(
+    cluster: str = DEFAULT_CI_READER_CLUSTER,
+    *,
+    output_dir: Path | str | None = None,
+) -> Path:
+    clean = _validate_kube_ident(cluster, "cluster")
+    base = Path(output_dir).expanduser() if output_dir is not None else default_kubeconfigs_dir()
+    return base / f"{clean}-ci-reader.kubeconfig"
 
 
 def parse_token_duration_seconds(duration: str) -> int:
@@ -631,6 +650,353 @@ def verify_alert_reader_kubeconfig(
     }
 
 
+def _resolve_embedded_ca_data(cluster_obj: Mapping[str, Any], *, cluster: str) -> str:
+    if bool(cluster_obj.get("insecure-skip-tls-verify", False)):
+        raise RuntimeError(
+            f"Refusing to provision ci-reader kubeconfig for {cluster}: insecure-skip-tls-verify is forbidden"
+        )
+    ca_data = str(cluster_obj.get("certificate-authority-data") or "").strip()
+    if ca_data:
+        return ca_data
+    ca_file = str(cluster_obj.get("certificate-authority") or "").strip()
+    if ca_file:
+        ca_path = Path(ca_file).expanduser()
+        try:
+            raw_ca = ca_path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError(
+                f"Failed to read certificate-authority file {ca_file!r} for {cluster}: {exc}"
+            ) from exc
+        if not raw_ca.strip():
+            raise RuntimeError(f"certificate-authority file {ca_file!r} for {cluster} is empty")
+        return base64.b64encode(raw_ca).decode("ascii")
+    raise RuntimeError(
+        f"Refusing to provision ci-reader kubeconfig for {cluster}: embedded certificate-authority-data is required"
+    )
+
+
+def verify_ci_reader_kubeconfig(
+    kubeconfig_path: Path | str,
+    *,
+    context_name: str,
+    namespace: str = DEFAULT_CI_READER_NAMESPACE,
+    ci_bridge_service: str = DEFAULT_CI_BRIDGE_SERVICE,
+    cmd_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Run read-only ci-event-bridge healthz proxy check and negative RBAC checks."""
+    kc_path = Path(kubeconfig_path).expanduser()
+    clean_ctx = _validate_kube_ident(context_name, "context_name")
+    clean_ns = _validate_kube_ident(namespace, "namespace")
+    clean_svc = str(ci_bridge_service or "").strip()
+    if not clean_svc or not _SAFE_SERVICE_RE.match(clean_svc):
+        raise ValueError(f"Invalid ci_bridge_service: {ci_bridge_service!r}")
+
+    isolated_env = {**os.environ, "KUBECONFIG": str(kc_path)}
+    raw_path = f"/api/v1/namespaces/{clean_ns}/services/{clean_svc}/proxy/healthz"
+    hz_args = [
+        "--kubeconfig",
+        str(kc_path),
+        "--context",
+        clean_ctx,
+        "--request-timeout=10s",
+        "get",
+        "--raw",
+        raw_path,
+    ]
+    hz_proc = _run_kubectl(cmd_runner, hz_args, env=isolated_env)
+    if hz_proc.returncode != 0:
+        raise RuntimeError(f"ci-event-bridge healthz verification failed: {_kubectl_error_summary(hz_proc)}")
+    try:
+        hz_payload = json.loads(hz_proc.stdout or "")
+    except ValueError as exc:
+        raise RuntimeError(f"ci-event-bridge healthz returned invalid JSON: {exc}") from exc
+    if not isinstance(hz_payload, dict):
+        raise RuntimeError("ci-event-bridge healthz returned non-object payload")
+    if hz_payload.get("status") != "ok":
+        raise RuntimeError(
+            f"ci-event-bridge healthz reported unexpected status: {hz_payload.get('status')!r}"
+        )
+    if hz_payload.get("actions_log_readable") is not True:
+        raise RuntimeError(
+            f"ci-event-bridge healthz reported actions_log_readable={hz_payload.get('actions_log_readable')!r}"
+        )
+
+    secrets_args = [
+        "--kubeconfig",
+        str(kc_path),
+        "--context",
+        clean_ctx,
+        "--request-timeout=10s",
+        "auth",
+        "can-i",
+        "get",
+        "secrets",
+        "-n",
+        clean_ns,
+    ]
+    secrets_proc = _run_kubectl(cmd_runner, secrets_args, env=isolated_env)
+    secrets_out = (secrets_proc.stdout or "").strip().lower()
+    if secrets_out != "no":
+        raise RuntimeError(
+            f"Negative RBAC check failed: expected 'auth can-i get secrets -n {clean_ns}' == 'no', got {secrets_out or 'empty'!r}"
+        )
+
+    proxy_create_args = [
+        "--kubeconfig",
+        str(kc_path),
+        "--context",
+        clean_ctx,
+        "--request-timeout=10s",
+        "auth",
+        "can-i",
+        "create",
+        f"services/{clean_svc}",
+        "--subresource=proxy",
+        "-n",
+        clean_ns,
+    ]
+    proxy_proc = _run_kubectl(cmd_runner, proxy_create_args, env=isolated_env)
+    proxy_out = (proxy_proc.stdout or "").strip().lower()
+    if proxy_out != "no":
+        raise RuntimeError(
+            "Negative RBAC check failed: expected "
+            f"'auth can-i create services/{clean_svc} --subresource=proxy -n {clean_ns}' == 'no', "
+            f"got {proxy_out or 'empty'!r}"
+        )
+
+    return {
+        "ci_bridge_ok": True,
+        "healthz": hz_payload,
+        "secrets_denied": True,
+        "proxy_create_denied": True,
+    }
+
+
+def provision_ci_reader_kubeconfig(
+    cluster: str = DEFAULT_CI_READER_CLUSTER,
+    *,
+    source_context: str = "",
+    source_kubeconfig: Path | str | None = None,
+    output_path: Path | str | None = None,
+    output_dir: Path | str | None = None,
+    context_name: str = "",
+    namespace: str = DEFAULT_CI_READER_NAMESPACE,
+    service_account: str = DEFAULT_CI_READER_SA,
+    duration: str = DEFAULT_TOKEN_DURATION,
+    ci_bridge_service: str = DEFAULT_CI_BRIDGE_SERVICE,
+    if_expiring_within: int | float | str | None = None,
+    force: bool = False,
+    verify: bool = False,
+    dry_run: bool = False,
+    cmd_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    now_fn: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Mint or renew a least-privilege TokenRequest kubeconfig for `factory-ci-reader`."""
+    clean_cluster = _validate_kube_ident(cluster, "cluster")
+    clean_src_ctx = _validate_kube_ident(source_context or clean_cluster, "source_context")
+    clean_ctx_name = _validate_kube_ident(
+        context_name or default_ci_reader_context(clean_cluster),
+        "context_name",
+    )
+    clean_ns = _validate_kube_ident(namespace, "namespace")
+    clean_sa = _validate_kube_ident(service_account, "service_account")
+    clean_svc = str(ci_bridge_service or "").strip()
+    if not clean_svc or not _SAFE_SERVICE_RE.match(clean_svc):
+        raise ValueError(f"Invalid ci_bridge_service: {ci_bridge_service!r}")
+    duration_s = parse_token_duration_seconds(duration)
+    clean_duration = str(duration).strip()
+    threshold_s = parse_threshold_seconds(if_expiring_within)
+
+    dest_path = (
+        Path(output_path).expanduser()
+        if output_path is not None
+        else default_ci_reader_kubeconfig_path(clean_cluster, output_dir=output_dir)
+    )
+    src_kc_path = Path(source_kubeconfig).expanduser() if source_kubeconfig is not None else None
+    now_val = float((now_fn or time.time)())
+
+    if threshold_s is not None and not force:
+        current = inspect_kubeconfig_token_expiry(dest_path, context=clean_ctx_name, now=now_val)
+        rem = current.get("seconds_remaining")
+        if (
+            current.get("exists")
+            and current.get("permissions_ok") is True
+            and current.get("expired") is False
+            and isinstance(rem, (int, float))
+            and rem > threshold_s
+        ):
+            verify_res: dict[str, Any] | None = None
+            if verify and not dry_run:
+                verify_res = verify_ci_reader_kubeconfig(
+                    dest_path,
+                    context_name=clean_ctx_name,
+                    namespace=clean_ns,
+                    ci_bridge_service=clean_svc,
+                    cmd_runner=cmd_runner,
+                )
+            return {
+                "ok": True,
+                "cluster": clean_cluster,
+                "source_context": clean_src_ctx,
+                "context_name": clean_ctx_name,
+                "output_path": str(dest_path),
+                "duration": clean_duration,
+                "duration_seconds": duration_s,
+                "action": "skipped",
+                "reason": "token_still_valid",
+                "inspection": current,
+                "verification": verify_res,
+            }
+
+    src_prefix = ["--kubeconfig", str(src_kc_path)] if src_kc_path is not None else []
+    view_args = [
+        *src_prefix,
+        "--context",
+        clean_src_ctx,
+        "config",
+        "view",
+        "--minify",
+        "--raw",
+        "-o",
+        "json",
+    ]
+    token_args = [
+        *src_prefix,
+        "--context",
+        clean_src_ctx,
+        "-n",
+        clean_ns,
+        "create",
+        "token",
+        clean_sa,
+        f"--duration={clean_duration}",
+    ]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "cluster": clean_cluster,
+            "source_context": clean_src_ctx,
+            "context_name": clean_ctx_name,
+            "output_path": str(dest_path),
+            "duration": clean_duration,
+            "duration_seconds": duration_s,
+            "action": "dry_run",
+            "planned_commands": [
+                ["kubectl", *view_args],
+                ["kubectl", *token_args],
+            ],
+        }
+
+    view_proc = _run_kubectl(cmd_runner, view_args)
+    if view_proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to inspect cluster config for {clean_cluster} (context={clean_src_ctx}): "
+            f"{_kubectl_error_summary(view_proc)}"
+        )
+    try:
+        view_data = json.loads(view_proc.stdout or "{}")
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid JSON from kubectl config view for {clean_cluster}: {exc}") from exc
+    clusters_list = view_data.get("clusters") if isinstance(view_data, Mapping) else None
+    if not isinstance(clusters_list, list) or not clusters_list or not isinstance(clusters_list[0], Mapping):
+        raise RuntimeError(f"No cluster entry returned by kubectl config view for {clean_src_ctx}")
+    cluster_obj = clusters_list[0].get("cluster")
+    if not isinstance(cluster_obj, Mapping):
+        raise RuntimeError(f"Malformed cluster entry returned by kubectl config view for {clean_src_ctx}")
+    server = str(cluster_obj.get("server") or "").strip()
+    if not server:
+        raise RuntimeError(f"Missing cluster server URL for {clean_src_ctx}")
+
+    ca_data = _resolve_embedded_ca_data(cluster_obj, cluster=clean_cluster)
+    tls_server_name = str(cluster_obj.get("tls-server-name") or "").strip()
+
+    token_proc = _run_kubectl(cmd_runner, token_args)
+    if token_proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to mint TokenRequest for {clean_cluster} ({clean_ns}/{clean_sa}): "
+            f"{_kubectl_error_summary(token_proc)}"
+        )
+    raw_token = (token_proc.stdout or "").strip()
+    if not raw_token or "\n" in raw_token or "\r" in raw_token or any(ch.isspace() for ch in raw_token):
+        raise RuntimeError(f"Minted token for {clean_cluster} is empty or malformed")
+
+    user_name = f"{clean_cluster}-{clean_sa}"
+    rendered = render_alert_reader_kubeconfig(
+        cluster_name=clean_cluster,
+        context_name=clean_ctx_name,
+        user_name=user_name,
+        namespace=clean_ns,
+        server=server,
+        token=raw_token,
+        ca_data=ca_data,
+        ca_file="",
+        tls_server_name=tls_server_name,
+        insecure_skip_tls_verify=False,
+    )
+    written_path = write_kubeconfig_atomic(dest_path, rendered)
+    inspection = inspect_kubeconfig_token_expiry(written_path, context=clean_ctx_name, now=now_val)
+
+    verify_res = None
+    if verify:
+        verify_res = verify_ci_reader_kubeconfig(
+            written_path,
+            context_name=clean_ctx_name,
+            namespace=clean_ns,
+            ci_bridge_service=clean_svc,
+            cmd_runner=cmd_runner,
+        )
+
+    return {
+        "ok": True,
+        "cluster": clean_cluster,
+        "source_context": clean_src_ctx,
+        "context_name": clean_ctx_name,
+        "output_path": str(written_path),
+        "duration": clean_duration,
+        "duration_seconds": duration_s,
+        "tls_server_name": tls_server_name or None,
+        "action": "renewed",
+        "inspection": inspection,
+        "verification": verify_res,
+    }
+
+
+def status_ci_reader(
+    cluster: str = DEFAULT_CI_READER_CLUSTER,
+    *,
+    output_path: Path | str | None = None,
+    output_dir: Path | str | None = None,
+    context_name: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Inspect existing factory-ci-reader kubeconfig permissions and expiry."""
+    clean_cluster = _validate_kube_ident(cluster, "cluster")
+    ctx_name = _validate_kube_ident(
+        context_name or default_ci_reader_context(clean_cluster),
+        "context_name",
+    )
+    kc_path = (
+        Path(output_path).expanduser()
+        if output_path is not None
+        else default_ci_reader_kubeconfig_path(clean_cluster, output_dir=output_dir)
+    )
+    info = inspect_kubeconfig_token_expiry(kc_path, context=ctx_name, now=now)
+    healthy = (
+        info.get("exists") is True
+        and info.get("permissions_ok") is True
+        and info.get("has_token") is True
+        and info.get("expired") is not True
+        and info.get("error") is None
+    )
+    return {
+        "cluster": clean_cluster,
+        "context": ctx_name,
+        "healthy": healthy,
+        **info,
+    }
+
+
 def provision_alert_reader_kubeconfig(
     cluster: str,
     *,
@@ -1055,12 +1421,39 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_renew.add_argument("--config", default=None, help="Override path to kube-watch.json")
     p_renew.add_argument("--dry-run", action="store_true", help="Print planned actions without running kubectl or writing")
+    p_renew.add_argument(
+        "--with-ci-reader",
+        action="store_true",
+        help="Also mint or renew bay-ci-reader.kubeconfig in the same run",
+    )
 
     p_status = sub.add_parser("status", help="Inspect existing factory-alert-reader kubeconfig permissions and expiry")
     p_status.add_argument("--cluster", action="append", default=None, help="Target logical cluster (repeatable)")
     p_status.add_argument("--from-config", action="store_true", help="Read clusters from kube-watch.json")
     p_status.add_argument("--output-dir", default=None, help="Directory for <cluster>-alert-reader.kubeconfig")
     p_status.add_argument("--config", default=None, help="Override path to kube-watch.json")
+
+    p_renew_ci = sub.add_parser("renew-ci", help="Mint or renew bay-ci-reader TokenRequest kubeconfig")
+    p_renew_ci.add_argument("--cluster", default=DEFAULT_CI_READER_CLUSTER, help="Target logical cluster (default: bay)")
+    p_renew_ci.add_argument("--source-context", default="", help="Admin source kubeconfig context")
+    p_renew_ci.add_argument("--source-kubeconfig", default=None, help="Path to source admin kubeconfig")
+    p_renew_ci.add_argument("--output-path", default=None, help="Explicit destination kubeconfig path")
+    p_renew_ci.add_argument("--output-dir", default=None, help="Directory for <cluster>-ci-reader.kubeconfig")
+    p_renew_ci.add_argument("--context-name", default="", help="Override rendered context name")
+    p_renew_ci.add_argument("--duration", default=DEFAULT_TOKEN_DURATION, help="TokenRequest duration (default: 24h)")
+    p_renew_ci.add_argument("--namespace", default=DEFAULT_CI_READER_NAMESPACE, help="ServiceAccount namespace")
+    p_renew_ci.add_argument("--service-account", default=DEFAULT_CI_READER_SA, help="ServiceAccount name")
+    p_renew_ci.add_argument("--ci-bridge-service", default=DEFAULT_CI_BRIDGE_SERVICE, help="ci-event-bridge service proxy resource name")
+    p_renew_ci.add_argument("--if-expiring-within", default=None, help="Skip renewal when existing 0600 token has more than this duration remaining")
+    p_renew_ci.add_argument("--force", action="store_true", help="Force renewal even if token is still valid")
+    p_renew_ci.add_argument("--verify", action="store_true", help="Verify ci-event-bridge healthz proxy and negative RBAC")
+    p_renew_ci.add_argument("--dry-run", action="store_true", help="Print planned actions without running kubectl or writing")
+
+    p_status_ci = sub.add_parser("status-ci", help="Inspect existing factory-ci-reader kubeconfig permissions and expiry")
+    p_status_ci.add_argument("--cluster", default=DEFAULT_CI_READER_CLUSTER, help="Target logical cluster (default: bay)")
+    p_status_ci.add_argument("--output-path", default=None, help="Explicit kubeconfig path")
+    p_status_ci.add_argument("--output-dir", default=None, help="Directory for <cluster>-ci-reader.kubeconfig")
+    p_status_ci.add_argument("--context-name", default="", help="Override context name to inspect")
 
     return parser
 
@@ -1071,6 +1464,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
 
     try:
+        if args.command == "renew-ci":
+            report = provision_ci_reader_kubeconfig(
+                args.cluster,
+                source_context=args.source_context,
+                source_kubeconfig=args.source_kubeconfig,
+                output_path=args.output_path,
+                output_dir=args.output_dir,
+                context_name=args.context_name,
+                namespace=args.namespace,
+                service_account=args.service_account,
+                duration=args.duration,
+                ci_bridge_service=args.ci_bridge_service,
+                if_expiring_within=args.if_expiring_within,
+                force=bool(args.force),
+                verify=bool(args.verify),
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(report, indent=2))
+            return 0 if report.get("ok") else 1
+
+        if args.command == "status-ci":
+            report = status_ci_reader(
+                args.cluster,
+                output_path=args.output_path,
+                output_dir=args.output_dir,
+                context_name=args.context_name,
+            )
+            print(json.dumps(report, indent=2))
+            return 0 if report.get("healthy") else 1
+
         clusters = _resolve_target_clusters(
             clusters=getattr(args, "cluster", None),
             from_config=bool(getattr(args, "from_config", False)),
@@ -1095,6 +1518,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_path=cfg_path,
                 dry_run=bool(args.dry_run),
             )
+            if bool(getattr(args, "with_ci_reader", False)):
+                ci_ok = False
+                try:
+                    ci_res = provision_ci_reader_kubeconfig(
+                        DEFAULT_CI_READER_CLUSTER,
+                        source_context=src_map.get(DEFAULT_CI_READER_CLUSTER, DEFAULT_CI_READER_CLUSTER),
+                        source_kubeconfig=args.source_kubeconfig,
+                        output_dir=args.output_dir,
+                        duration=args.duration,
+                        if_expiring_within=args.if_expiring_within,
+                        force=bool(args.force),
+                        verify=bool(args.verify),
+                        dry_run=bool(args.dry_run),
+                    )
+                    ci_ok = bool(ci_res.get("ok"))
+                except Exception as exc:
+                    ci_res = {"ok": False, "cluster": DEFAULT_CI_READER_CLUSTER, "error": str(exc)}
+                report["ci_reader"] = ci_res
+                report["ok"] = bool(report.get("ok")) and ci_ok
             print(json.dumps(report, indent=2))
             return 0 if report.get("ok") else 1
 

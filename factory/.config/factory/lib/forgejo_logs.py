@@ -7,10 +7,10 @@ read-only capability boundary that:
 1. Resolves Forgejo Actions tasks via ``GET /api/v1/repos/{owner}/{repo}/actions/tasks``
    with explicit ``page >= 1`` (required on Forgejo 15 to avoid an unpaginated
    full-history DB scan).
-2. Reads ONLY validated ``/data/actions_log/{owner}/{repo}/{task_id%256:02x}/{task_id}.log(.zst)``
-   files from the Forgejo deployment via argv-only ``kubectl exec -- cat <path>``
-   (zero shell interpolation, zero path traversal, never reading config/secrets)
-   and decompresses ``.zst`` locally.
+2. Fetches redacted task summaries and bounded logs from the in-cluster
+   ``ci-event-bridge`` service via ``kube-apiserver`` ``services/proxy`` using
+   the least-privilege ``0600`` ``bay-ci-reader.kubeconfig`` (zero
+   ``kubectl exec deploy/forgejo``, zero fallback to ``~/.kube/config``).
 3. Falls back to (or optionally attaches) filtered ``forgejo-runners`` pod logs
    when a job fails before log upload (runner OOM, crash, fetch timeout).
 4. Redacts common secret patterns as defense-in-depth and extracts compact,
@@ -28,14 +28,18 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .artifacts import FACTORY_DIR_NAME, _git, read_json, write_json
+from .ci_bridge import (
+    CIBridgeClient,
+    CIBridgeError,
+    DEFAULT_LOG_MAX_BYTES,
+    SECRET_REDACT_PATTERNS as _SECRET_REDACT_PATTERNS,
+    redact_secrets,
+)
 from .forgejo_pr import ForgejoClient, load_forgejo_token, parse_forgejo_remote
 
 SCHEMA_VERSION = 1
 
 DEFAULT_KUBE_CONTEXT = "bay"
-DEFAULT_FORGEJO_NAMESPACE = "forgejo"
-DEFAULT_FORGEJO_DEPLOYMENT = "deploy/forgejo"
-DEFAULT_FORGEJO_CONTAINER = "forgejo"
 DEFAULT_RUNNERS_NAMESPACE = "forgejo-runners"
 DEFAULT_RUNNER_DEPLOYMENTS = ("deploy/forgejo-runner", "deploy/forgejo-runner-large")
 DEFAULT_ACTIONS_LOG_ROOT = "/data/actions_log"
@@ -73,23 +77,6 @@ _HIGHLIGHT_PATTERNS = (
     re.compile(r"(?:OOMKilled|Cannot\s+connect\s+to\s+the\s+Docker|manifest\s+unknown|unauthorized|denied|connection\s+refused|no\s+space\s+left\s+on\s+device)", re.IGNORECASE),
     re.compile(r"exitcode\s+'[^0]'", re.IGNORECASE),
     re.compile(r"❌\s*Failure\s*-"),
-)
-
-_SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"(?i)(Authorization\s*:\s*(?:Bearer|Basic|token)\s+)([^\s\"']+)"),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(
-            r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)\s*[=:]\s*)([^\s\"'`,;]+)"
-        ),
-        r"\1[REDACTED]",
-    ),
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-        "[REDACTED PRIVATE KEY]",
-    ),
 )
 
 _FAILED_TASK_STATUSES = frozenset({"failure", "error", "cancelled", "timed_out", "timeout"})
@@ -178,92 +165,142 @@ def extract_job_name_from_context(context: str) -> str:
     return text
 
 
-def redact_secrets(text: str) -> str:
-    """Defense-in-depth masking of accidental credential strings in log excerpts."""
-    out = text
-    for pattern, repl in _SECRET_REDACT_PATTERNS:
-        out = pattern.sub(repl, out)
-    return out
-
-
-def _decompress_zstd(
-    raw: bytes,
+def _bytes_runner_to_kubectl_runner(
+    cmd_runner: CommandRunner,
     *,
-    cmd_runner: CommandRunner = _default_cmd_runner,
     timeout: float = DEFAULT_CMD_TIMEOUT,
-) -> str:
-    try:
-        import zstandard  # type: ignore[import-not-found]
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def _adapted(
+        args: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        timeout: float = timeout,
+    ) -> subprocess.CompletedProcess[str]:
+        argv = ["kubectl", *args]
+        rc, out_b, err_b = cmd_runner(argv, None, timeout)
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=rc,
+            stdout=out_b.decode("utf-8", errors="replace"),
+            stderr=err_b.decode("utf-8", errors="replace"),
+        )
 
-        dctx = zstandard.ZstdDecompressor()
-        with dctx.stream_reader(raw) as reader:
-            data = reader.read()
-        return data.decode("utf-8", errors="replace")
-    except Exception:
-        pass
-    rc, stdout, stderr = cmd_runner(["zstd", "-d", "--stdout"], raw, timeout)
-    if rc != 0:
-        err = stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"zstd decompression failed (exit {rc}): {err or 'unknown error'}")
-    return stdout.decode("utf-8", errors="replace")
+    return _adapted
 
 
-def fetch_task_log_from_forgejo_pod(
+def _resolve_bridge_client(
+    *,
+    bridge_client: CIBridgeClient | None = None,
+    kubeconfig_path: Path | str | None = None,
+    kube_context: str | None = None,
+    cmd_runner: CommandRunner | None = None,
+    timeout: float = DEFAULT_CMD_TIMEOUT,
+) -> CIBridgeClient:
+    if bridge_client is not None:
+        return bridge_client
+    adapted = (
+        _bytes_runner_to_kubectl_runner(cmd_runner, timeout=timeout)
+        if cmd_runner is not None and cmd_runner is not _default_cmd_runner
+        else None
+    )
+    return CIBridgeClient(
+        kubeconfig_path=kubeconfig_path,
+        context_name=kube_context,
+        cmd_runner=adapted,
+    )
+
+
+def fetch_task_summary_from_ci_bridge(
     repo_slug: str,
     task_id: int,
     *,
+    tail_lines: int = DEFAULT_TAIL_LINES,
+    bridge_client: CIBridgeClient | None = None,
+    kubeconfig_path: Path | str | None = None,
     kube_context: str | None = None,
-    namespace: str | None = None,
-    deployment: str | None = None,
-    container: str | None = None,
-    cmd_runner: CommandRunner = _default_cmd_runner,
+    cmd_runner: CommandRunner | None = None,
+    timeout: float = DEFAULT_CMD_TIMEOUT,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Fetch a redacted structured task summary from `ci-event-bridge`.
+
+    Returns ``(summary_dict, source_ref, error_detail)``.
+    """
+    owner, repo = validate_repo_slug(repo_slug)
+    if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
+        raise ValueError(f"Invalid Forgejo actions task_id: {task_id!r}.")
+    client = _resolve_bridge_client(
+        bridge_client=bridge_client,
+        kubeconfig_path=kubeconfig_path,
+        kube_context=kube_context,
+        cmd_runner=cmd_runner,
+        timeout=timeout,
+    )
+    source_ref = f"ci-event-bridge:/v1/repos/{owner}/{repo}/tasks/{task_id}/summary"
+    try:
+        payload = client.get_task_summary(f"{owner}/{repo}", task_id, tail=tail_lines)
+    except CIBridgeError as exc:
+        return None, source_ref, redact_secrets(str(exc))
+    except Exception as exc:
+        return None, source_ref, f"ci-event-bridge summary error: {redact_secrets(str(exc))}"
+
+    failed_step_raw = payload.get("failed_step")
+    highlights = [redact_secrets(str(h)) for h in (payload.get("highlights") or []) if str(h).strip()]
+    tail_text = redact_secrets(str(payload.get("tail") or ""))
+    summary_text = redact_secrets(str(payload.get("summary_text") or ""))
+    raw_exit = payload.get("exit_code")
+    exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else 1
+    raw_total = payload.get("total_lines")
+    total_lines = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else len(tail_text.splitlines())
+
+    diag: dict[str, Any] = {
+        "total_lines": total_lines,
+        "exit_code": exit_code,
+        "failed_step": redact_secrets(str(failed_step_raw)) if failed_step_raw else None,
+        "highlights": highlights,
+        "tail": tail_text,
+        "summary_text": summary_text,
+        "truncated": bool(payload.get("truncated", False)),
+    }
+    return diag, source_ref, None
+
+
+def fetch_task_log_from_ci_bridge(
+    repo_slug: str,
+    task_id: int,
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    bridge_client: CIBridgeClient | None = None,
+    kubeconfig_path: Path | str | None = None,
+    kube_context: str | None = None,
+    cmd_runner: CommandRunner | None = None,
     timeout: float = DEFAULT_CMD_TIMEOUT,
 ) -> tuple[str | None, str | None, str | None]:
-    """Fetch and decompress a single Forgejo task log from the Forgejo PVC.
+    """Fetch bounded redacted raw task log text from `ci-event-bridge`.
 
-    Returns ``(log_text, remote_path_used, error_detail)``.
+    Returns ``(log_text, source_ref, error_detail)``.
     """
-    zst_path, raw_path = build_actions_log_paths(repo_slug, task_id)
-    ctx = kube_context or _env_str("FACTORY_FORGEJO_KUBE_CONTEXT", DEFAULT_KUBE_CONTEXT)
-    ns = namespace or _env_str("FACTORY_FORGEJO_NAMESPACE", DEFAULT_FORGEJO_NAMESPACE)
-    dep = deployment or _env_str("FACTORY_FORGEJO_DEPLOYMENT", DEFAULT_FORGEJO_DEPLOYMENT)
-    ctr = container or _env_str("FACTORY_FORGEJO_CONTAINER", DEFAULT_FORGEJO_CONTAINER)
+    owner, repo = validate_repo_slug(repo_slug)
+    if not isinstance(task_id, int) or isinstance(task_id, bool) or task_id <= 0:
+        raise ValueError(f"Invalid Forgejo actions task_id: {task_id!r}.")
+    client = _resolve_bridge_client(
+        bridge_client=bridge_client,
+        kubeconfig_path=kubeconfig_path,
+        kube_context=kube_context,
+        cmd_runner=cmd_runner,
+        timeout=timeout,
+    )
+    source_ref = f"ci-event-bridge:/v1/repos/{owner}/{repo}/tasks/{task_id}/log"
+    try:
+        payload = client.get_task_log(f"{owner}/{repo}", task_id, max_bytes=max_bytes)
+    except CIBridgeError as exc:
+        return None, source_ref, redact_secrets(str(exc))
+    except Exception as exc:
+        return None, source_ref, f"ci-event-bridge log error: {redact_secrets(str(exc))}"
 
-    last_err = ""
-    for candidate_path, is_zst in ((zst_path, True), (raw_path, False)):
-        argv = [
-            "kubectl",
-            "--context",
-            ctx,
-            "-n",
-            ns,
-            "exec",
-            dep,
-            "-c",
-            ctr,
-            "--",
-            "cat",
-            candidate_path,
-        ]
-        try:
-            rc, stdout, stderr = cmd_runner(argv, None, timeout)
-        except Exception as exc:
-            return None, None, f"kubectl exec error: {exc}"
-        if rc == 0 and stdout:
-            if is_zst:
-                try:
-                    text = _decompress_zstd(stdout, cmd_runner=cmd_runner, timeout=timeout)
-                except Exception as exc:
-                    return None, candidate_path, str(exc)
-            else:
-                text = stdout.decode("utf-8", errors="replace")
-            return redact_secrets(text), candidate_path, None
-        err_txt = stderr.decode("utf-8", errors="replace").strip()
-        if err_txt:
-            last_err = f"{candidate_path}: {err_txt[:220]}"
-        elif rc != 0:
-            last_err = f"{candidate_path}: kubectl exit {rc}"
-    return None, None, last_err or f"Log file not found for task {task_id}"
+    log_text = payload.get("log")
+    if log_text is None:
+        return None, source_ref, "ci-event-bridge response missing 'log' field"
+    return redact_secrets(str(log_text)), source_ref, None
 
 
 def fetch_runner_pod_logs(
@@ -519,14 +556,19 @@ def collect_ci_failure_report(
     pr_url: str | None = None,
     include_all_statuses: bool = False,
     include_runner_logs: bool = False,
+    include_full_log: bool = False,
+    allow_runner_fallback: bool = True,
     output_dir: Path | None = None,
     report_filename: str = "ci_failure.json",
     logs_subdir: str = "ci_logs",
     tail_lines: int = DEFAULT_TAIL_LINES,
     cmd_runner: CommandRunner = _default_cmd_runner,
     kube_context: str | None = None,
+    bridge_client: CIBridgeClient | None = None,
+    ci_reader_kubeconfig: Path | str | None = None,
+    ci_reader_context: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve failed Forgejo Actions tasks, fetch logs, extract diagnostics, and optionally persist."""
+    """Resolve failed Forgejo Actions tasks, fetch logs via ci-event-bridge, and optionally persist."""
     validate_repo_slug(repo_slug)
 
     inferred_run = run_number
@@ -611,6 +653,7 @@ def collect_ci_failure_report(
     task_reports: list[dict[str, Any]] = []
     fetch_errors: list[str] = []
     any_log_fetched = False
+    need_full_log = bool(logs_dir is not None or include_full_log)
 
     for row in tasks:
         tid = int(row["id"])
@@ -620,24 +663,49 @@ def collect_ci_failure_report(
         url = str(row.get("url") or "")
         head_sha = str(row.get("head_sha") or commit_sha or "")
 
-        raw_log, remote_path, err = fetch_task_log_from_forgejo_pod(
+        diag, summary_ref, sum_err = fetch_task_summary_from_ci_bridge(
             repo_slug,
             tid,
-            kube_context=kube_context,
+            tail_lines=tail_lines,
+            bridge_client=bridge_client,
+            kubeconfig_path=ci_reader_kubeconfig,
+            kube_context=ci_reader_context,
             cmd_runner=cmd_runner,
         )
+        raw_log: str | None = None
+        log_ref: str | None = None
+        log_err: str | None = None
+        if need_full_log:
+            raw_log, log_ref, log_err = fetch_task_log_from_ci_bridge(
+                repo_slug,
+                tid,
+                bridge_client=bridge_client,
+                kubeconfig_path=ci_reader_kubeconfig,
+                kube_context=ci_reader_context,
+                cmd_runner=cmd_runner,
+            )
+
+        err = sum_err if diag is None else None
+        remote_path = summary_ref if diag is not None else (log_ref if raw_log is not None else summary_ref)
         saved_log_path: str | None = None
-        if raw_log is not None:
+        task_available = diag is not None or raw_log is not None
+
+        if task_available:
             any_log_fetched = True
-            diag = extract_ci_failure_summary(raw_log, tail_lines=tail_lines)
+            if diag is None and raw_log is not None:
+                diag = extract_ci_failure_summary(raw_log, tail_lines=tail_lines)
+            assert diag is not None
             if logs_dir is not None:
                 fname = f"run-{rnum or 'x'}-task-{tid}-{_safe_filename_token(jname)}.log"
                 lpath = logs_dir / fname
-                lpath.write_text(raw_log, encoding="utf-8")
+                log_body = raw_log if raw_log is not None else str(diag.get("tail") or diag.get("summary_text") or "")
+                lpath.write_text(redact_secrets(log_body), encoding="utf-8")
                 saved_log_path = str(lpath)
         else:
-            if err:
-                fetch_errors.append(f"task {tid} ({jname}): {err}")
+            combined_err = sum_err or log_err
+            if combined_err:
+                fetch_errors.append(f"task {tid} ({jname}): {combined_err}")
+                err = combined_err
             diag = {
                 "total_lines": 0,
                 "exit_code": 1,
@@ -647,29 +715,30 @@ def collect_ci_failure_report(
                 "summary_text": "",
             }
 
-        task_reports.append(
-            {
-                "task_id": tid,
-                "run_number": rnum,
-                "job_name": jname,
-                "status": status,
-                "head_sha": head_sha,
-                "url": url,
-                "remote_log_path": remote_path,
-                "log_path": saved_log_path,
-                "log_available": raw_log is not None,
-                "log_error": err,
-                "exit_code": diag["exit_code"],
-                "failed_step": diag["failed_step"],
-                "total_lines": diag["total_lines"],
-                "highlights": diag["highlights"],
-                "tail": diag["tail"],
-                "summary_text": diag["summary_text"],
-            }
-        )
+        task_entry: dict[str, Any] = {
+            "task_id": tid,
+            "run_number": rnum,
+            "job_name": jname,
+            "status": status,
+            "head_sha": head_sha,
+            "url": url,
+            "remote_log_path": remote_path,
+            "log_path": saved_log_path,
+            "log_available": task_available,
+            "log_error": err,
+            "exit_code": diag["exit_code"],
+            "failed_step": diag["failed_step"],
+            "total_lines": diag["total_lines"],
+            "highlights": diag["highlights"],
+            "tail": diag["tail"],
+            "summary_text": diag["summary_text"],
+        }
+        if include_full_log and raw_log is not None:
+            task_entry["full_log"] = raw_log
+        task_reports.append(task_entry)
 
     runner_lines: list[str] = []
-    if include_runner_logs or not any_log_fetched:
+    if include_runner_logs or (allow_runner_fallback and not any_log_fetched):
         runner_lines = fetch_runner_pod_logs(
             repo_slug=repo_slug,
             task_ids=[t["task_id"] for t in task_reports],
@@ -690,7 +759,7 @@ def collect_ci_failure_report(
     if len(combined_summary) > 4000:
         combined_summary = combined_summary[:3997].rstrip() + "..."
 
-    source = "forgejo_pvc" if any_log_fetched else ("runner_logs" if runner_lines else "unavailable")
+    source = "ci_event_bridge" if any_log_fetched else ("runner_logs" if runner_lines else "unavailable")
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "fetched_at": time.time(),
@@ -720,8 +789,12 @@ def collect_worktree_ci_failure(
     remote: str = "origin",
     client: ForgejoClient | None = None,
     include_runner_logs: bool = False,
+    include_full_log: bool = False,
     tail_lines: int = DEFAULT_TAIL_LINES,
     cmd_runner: CommandRunner = _default_cmd_runner,
+    bridge_client: CIBridgeClient | None = None,
+    ci_reader_kubeconfig: Path | str | None = None,
+    ci_reader_context: str | None = None,
 ) -> dict[str, Any]:
     """Collect CI failure logs for a factory worktree using .factory/delivery.json and git remote."""
     wt = Path(worktree).resolve()
@@ -749,9 +822,13 @@ def collect_worktree_ci_failure(
         pr_number=pr_number,
         pr_url=pr_url,
         include_runner_logs=include_runner_logs,
+        include_full_log=include_full_log,
         output_dir=fdir,
         tail_lines=tail_lines,
         cmd_runner=cmd_runner,
+        bridge_client=bridge_client,
+        ci_reader_kubeconfig=ci_reader_kubeconfig,
+        ci_reader_context=ci_reader_context,
     )
 
 
@@ -775,7 +852,9 @@ def format_ci_failure_report(report: Mapping[str, Any], *, full: bool = False) -
             lines.append(f"URL: {item['url']}")
         if item.get("log_path"):
             lines.append(f"Saved log: {item['log_path']}")
-        if full and item.get("log_path") and Path(str(item["log_path"])).is_file():
+        if full and item.get("full_log"):
+            lines.append(str(item["full_log"]))
+        elif full and item.get("log_path") and Path(str(item["log_path"])).is_file():
             lines.append(Path(str(item["log_path"])).read_text(encoding="utf-8", errors="replace"))
         elif full and item.get("tail"):
             lines.append(str(item["tail"]))

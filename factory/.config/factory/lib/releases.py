@@ -1639,6 +1639,8 @@ class ReleaseWatcher:
         kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
         deploy_launcher: Callable[[ReleaseRecord, dict[str, Any], Path, Path], int] | None = None,
         ci_log_collector: Callable[..., dict[str, Any]] | None = None,
+        ci_bridge_client: Any = None,
+        post_merge_ci_fallback_poll: float = 120.0,
         poll_interval: float = DEFAULT_RELEASE_POLL_INTERVAL,
         post_merge_ci_supersede_grace: float = DEFAULT_POST_MERGE_CI_SUPERSEDE_GRACE,
         post_merge_ci_no_status_timeout: float = DEFAULT_POST_MERGE_CI_NO_STATUS_TIMEOUT,
@@ -1664,6 +1666,11 @@ class ReleaseWatcher:
         self._kubectl_runner = kubectl_runner
         self._deploy_launcher = deploy_launcher
         self._ci_log_collector = ci_log_collector
+        self._ci_bridge_client = ci_bridge_client
+        self._ci_bridge_auto_checked = False
+        self._ci_bridge_auto_client: Any = None
+        self.post_merge_ci_fallback_poll = max(1.0, float(post_merge_ci_fallback_poll))
+        self._ci_bridge_state: dict[str, dict[str, Any]] = {}
         self.poll_interval = poll_interval
         self.post_merge_ci_supersede_grace = post_merge_ci_supersede_grace
         self.post_merge_ci_no_status_timeout = post_merge_ci_no_status_timeout
@@ -2358,13 +2365,93 @@ class ReleaseWatcher:
         )
         return updated
 
+    def _get_ci_bridge_client(self, client: Any) -> Any:
+        if self._ci_bridge_client is not None:
+            return self._ci_bridge_client
+        if self.dry_run or not isinstance(client, ForgejoClient):
+            return None
+        if not self._ci_bridge_auto_checked:
+            self._ci_bridge_auto_checked = True
+            try:
+                from .ci_bridge import CIBridgeClient, resolve_ci_reader_auth
+
+                resolve_ci_reader_auth()
+                self._ci_bridge_auto_client = CIBridgeClient()
+            except Exception:
+                self._ci_bridge_auto_client = None
+        return self._ci_bridge_auto_client
+
+    def wait_for_post_merge_ci_event(self, rel: ReleaseRecord, *, wait_seconds: float = 45.0) -> bool:
+        """Long-poll `ci-event-bridge` for a post-merge CI webhook on `rel`."""
+        if not rel.commit_sha:
+            return False
+        try:
+            api_base, slug = self._resolve_repo_api(Path(rel.repo_root), rel.repo_slug)
+            client = self._get_client(api_base)
+        except Exception:
+            return False
+        bridge = self._get_ci_bridge_client(client)
+        if bridge is None:
+            return False
+        st = self._ci_bridge_state.get(rel.release_id) or {}
+        prev_seq = int(st.get("seq") or 0)
+        chunk_s = max(1, min(45, int(wait_seconds)))
+        try:
+            snap = bridge.wait_chunk(
+                slug,
+                rel.commit_sha,
+                since=prev_seq,
+                wait_seconds=chunk_s,
+            )
+        except Exception:
+            return False
+        if not isinstance(snap, Mapping):
+            return False
+        new_seq = int(snap.get("seq") or 0) if isinstance(snap.get("seq"), int) else prev_seq
+        updated_st = dict(st)
+        updated_st["seq"] = max(prev_seq, new_seq)
+        self._ci_bridge_state[rel.release_id] = updated_st
+        return (not bool(snap.get("timed_out", True))) or (new_seq > prev_seq)
+
     def _tick_post_merge_ci(self, rel: ReleaseRecord) -> ReleaseRecord:
         repo_root = Path(rel.repo_root)
         elapsed = self._stage_elapsed_seconds(rel, ("release_recheck",))
         try:
             api_base, slug = self._resolve_repo_api(repo_root, rel.repo_slug)
             client = self._get_client(api_base)
+            bridge = self._get_ci_bridge_client(client)
+            now_mono = time.monotonic()
+            bridge_seq_seen: int | None = None
+            if bridge is not None and rel.commit_sha:
+                try:
+                    snap = bridge.get_status(slug, rel.commit_sha)
+                    if isinstance(snap, Mapping):
+                        st = self._ci_bridge_state.get(rel.release_id)
+                        prev_seq = int(st.get("seq") or 0) if st else 0
+                        last_polled_seq = int(st.get("last_polled_seq") or 0) if st else 0
+                        last_poll = float(st.get("last_forgejo_poll_mono") or 0.0) if st else 0.0
+                        new_seq = int(snap.get("seq") or 0) if isinstance(snap.get("seq"), int) else prev_seq
+                        bridge_seq_seen = max(prev_seq, new_seq)
+                        bridge_state = str(snap.get("state") or "").strip().lower()
+                        if st is not None:
+                            st["seq"] = bridge_seq_seen
+                            if (
+                                bridge_state == "pending"
+                                and bridge_seq_seen == last_polled_seq
+                                and (now_mono - last_poll) < self.post_merge_ci_fallback_poll
+                                and elapsed < self.post_merge_ci_timeout
+                                and (rel.ci_checks or elapsed < self.post_merge_ci_no_status_timeout)
+                            ):
+                                return rel
+                except Exception:
+                    pass
             combined = client.get_commit_status(slug, rel.commit_sha)
+            cur_st = dict(self._ci_bridge_state.get(rel.release_id) or {"seq": 0, "last_polled_seq": 0})
+            if bridge_seq_seen is not None:
+                cur_st["seq"] = max(int(cur_st.get("seq") or 0), bridge_seq_seen)
+                cur_st["last_polled_seq"] = max(int(cur_st.get("last_polled_seq") or 0), bridge_seq_seen)
+            cur_st["last_forgejo_poll_mono"] = now_mono
+            self._ci_bridge_state[rel.release_id] = cur_st
         except Exception as exc:
             if (
                 elapsed >= self.post_merge_ci_supersede_grace

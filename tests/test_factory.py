@@ -8736,13 +8736,78 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="factory-cilogs-") as td:
             out_dir = Path(td)
+            kc_path = out_dir / "bay-ci-reader.kubeconfig"
+            import base64 as _b64
 
-            def fake_runner_ok(argv: list[str], stdin: bytes | None, timeout: float) -> tuple[int, bytes, bytes]:
-                if argv[-1].endswith(".log.zst"):
-                    return 0, b"COMPRESSED_FAKE", b""
-                if argv[:2] == ["zstd", "-d"]:
-                    self.assertEqual(stdin, b"COMPRESSED_FAKE")
-                    return 0, sample_log.encode("utf-8"), b""
+            _payload = _b64.urlsafe_b64encode(
+                json.dumps({"sub": "system:serviceaccount:forgejo:factory-ci-reader", "exp": 4_102_444_800}).encode()
+            ).decode().rstrip("=")
+            _jwt = f"hdr.{_payload}.sig"
+            kc_path.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Config",
+                        "current-context": "bay-ci-reader",
+                        "clusters": [{"name": "bay", "cluster": {"server": "https://127.0.0.1:16443"}}],
+                        "contexts": [
+                            {
+                                "name": "bay-ci-reader",
+                                "context": {"cluster": "bay", "user": "bay-factory-ci-reader", "namespace": "forgejo"},
+                            }
+                        ],
+                        "users": [{"name": "bay-factory-ci-reader", "user": {"token": _jwt}}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(kc_path, 0o600)
+
+            seen_argvs: list[list[str]] = []
+
+            def fake_bridge_ok(argv: list[str], stdin: bytes | None, timeout: float) -> tuple[int, bytes, bytes]:
+                seen_argvs.append(list(argv))
+                self.assertNotIn("exec", argv)
+                self.assertIn("--kubeconfig", argv)
+                self.assertIn(str(kc_path), argv)
+                self.assertIn("--context", argv)
+                self.assertIn("bay-ci-reader", argv)
+                raw_url = argv[-1]
+                if "/tasks/75906/summary" in raw_url:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "repo": "nevalions/ansible",
+                                "task_id": 75906,
+                                "failed_step": "Run pytest",
+                                "exit_code": 1,
+                                "highlights": [
+                                    "FAILED tests/test_guard.py::test_boot - AssertionError: watchdog must be enabled"
+                                ],
+                                "tail": "Authorization: Bearer supersecret_tok999\nexitcode '1'",
+                                "summary_text": "Failed step: Run pytest\nwatchdog must be enabled\nAPI_KEY=leak12345",
+                                "total_lines": 8,
+                                "truncated": False,
+                            }
+                        ).encode("utf-8"),
+                        b"",
+                    )
+                if "/tasks/75906/log" in raw_url:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "repo": "nevalions/ansible",
+                                "task_id": 75906,
+                                "truncated": False,
+                                "max_bytes": 262144,
+                                "total_bytes": len(sample_log),
+                                "log": sample_log + "\nTOKEN=should_redact_me\n",
+                            }
+                        ).encode("utf-8"),
+                        b"",
+                    )
                 return 1, b"", b"unexpected"
 
             report = collect_ci_failure_report(
@@ -8751,21 +8816,27 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
                 commit_sha="69b5ae6311111111111111111111111111111111",
                 failed_checks=["ci / python-tests-harbor (pull_request)"],
                 output_dir=out_dir,
-                cmd_runner=fake_runner_ok,
+                cmd_runner=fake_bridge_ok,
+                ci_reader_kubeconfig=kc_path,
             )
             self.assertEqual(seen_pages, [1])
             self.assertTrue(report["available"])
-            self.assertEqual(report["source"], "forgejo_pvc")
+            self.assertEqual(report["source"], "ci_event_bridge")
             self.assertTrue((out_dir / "ci_failure.json").is_file())
             self.assertEqual(len(report["failed_tasks"]), 1)
             saved_log = Path(report["failed_tasks"][0]["log_path"])
             self.assertTrue(saved_log.is_file())
+            self.assertNotIn("should_redact_me", saved_log.read_text(encoding="utf-8"))
             self.assertIn("watchdog must be enabled", report["combined_summary"])
+            self.assertNotIn("leak12345", report["combined_summary"])
+            self.assertNotIn("supersecret_tok999", report["failed_tasks"][0]["tail"])
+            self.assertTrue(all("exec" not in argv for argv in seen_argvs))
 
-            # Fallback to forgejo-runners pod logs when PVC log file is missing.
+            # Fallback to forgejo-runners pod logs when ci-event-bridge returns 404 (never kubectl exec).
             def fake_runner_fallback(argv: list[str], stdin: bytes | None, timeout: float) -> tuple[int, bytes, bytes]:
-                if "exec" in argv:
-                    return 1, b"", b"cat: can't open: No such file or directory"
+                self.assertNotIn("exec", argv)
+                if "--raw" in argv:
+                    return 1, b'{"error":"log_not_found"}', b"Error from server (NotFound): log_not_found"
                 if "logs" in argv:
                     return (
                         0,
@@ -8779,6 +8850,7 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
                 client=StubTaskClient(),  # type: ignore[arg-type]
                 commit_sha="69b5ae6311111111111111111111111111111111",
                 cmd_runner=fake_runner_fallback,
+                ci_reader_kubeconfig=kc_path,
             )
             self.assertTrue(fb_report["available"])
             self.assertEqual(fb_report["source"], "runner_logs")
@@ -9051,7 +9123,475 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
     def test_ceo_permissions_allow_ci_logs(self) -> None:
         perms = json.loads((PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8"))
         self.assertIn("command(factory-ctl ci-logs)", perms["ceo"]["allow"])
+        self.assertIn("command(factory-ctl ci-wait)", perms["ceo"]["allow"])
         self.assertIn("command(factory-ctl progress)", perms["ceo"]["allow"])
+
+    def test_ci_bridge_client_auth_fail_closed_and_wait_seconds_contract(self) -> None:
+        import base64 as _b64
+        from lib.ci_bridge import CIBridgeAuthError, CIBridgeClient, CIBridgeNotFoundError, redact_secrets
+
+        now = 1_700_000_000.0
+
+        def _make_kc(path: Path, exp: int, mode: int = 0o600) -> Path:
+            payload = _b64.urlsafe_b64encode(
+                json.dumps({"sub": "system:serviceaccount:forgejo:factory-ci-reader", "exp": exp}).encode()
+            ).decode().rstrip("=")
+            path.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Config",
+                        "current-context": "bay-ci-reader",
+                        "clusters": [{"name": "bay", "cluster": {"server": "https://127.0.0.1:16443"}}],
+                        "contexts": [{"name": "bay-ci-reader", "context": {"cluster": "bay", "user": "u"}}],
+                        "users": [{"name": "u", "user": {"token": f"h.{payload}.s"}}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(path, mode)
+            return path
+
+        with tempfile.TemporaryDirectory(prefix="factory-cibridge-") as td:
+            td_p = Path(td)
+            calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def runner(args, env=None, timeout=None):
+                calls.append((list(args), dict(env) if env else None))
+                raw = args[-1]
+                if "/v1/wait?" in raw:
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout=json.dumps({"repo": "o/r", "sha": "abcdef1", "state": "pending", "seq": 2, "runs": [], "timed_out": False}), stderr=""
+                    )
+                if "/v1/status?" in raw:
+                    return subprocess.CompletedProcess(
+                        args, 0, stdout=json.dumps({"repo": "o/r", "sha": "abcdef1", "state": "pending", "seq": 1, "runs": []}), stderr=""
+                    )
+                if "/summary?" in raw:
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"repo": "o/r", "task_id": 42, "exit_code": 1}), stderr="")
+                if "/log?" in raw:
+                    return subprocess.CompletedProcess(args, 1, stdout='{"error":"log_not_found"}', stderr="HTTP 404")
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": "ok"}), stderr="")
+
+            # Missing file fails closed (no fallback to ~/.kube/config).
+            missing_client = CIBridgeClient(kubeconfig_path=td_p / "missing.kubeconfig", cmd_runner=runner, now_fn=lambda: now)
+            with self.assertRaises(CIBridgeAuthError):
+                missing_client.get_status("o/r", "abcdef1234")
+            self.assertEqual(calls, [])
+
+            # Non-0600 file fails closed.
+            bad_mode = _make_kc(td_p / "badmode.kubeconfig", exp=int(now + 3600), mode=0o644)
+            with self.assertRaises(CIBridgeAuthError):
+                CIBridgeClient(kubeconfig_path=bad_mode, cmd_runner=runner, now_fn=lambda: now).get_status("o/r", "abcdef1234")
+
+            # Expired JWT fails closed.
+            expired = _make_kc(td_p / "expired.kubeconfig", exp=int(now - 60), mode=0o600)
+            with self.assertRaises(CIBridgeAuthError):
+                CIBridgeClient(kubeconfig_path=expired, cmd_runner=runner, now_fn=lambda: now).get_status("o/r", "abcdef1234")
+            self.assertEqual(calls, [])
+
+            # Valid kubeconfig enforces wait_seconds<=45 (never timeout=), --request-timeout=55s/10s, isolated KUBECONFIG.
+            good = _make_kc(td_p / "bay-ci-reader.kubeconfig", exp=int(now + 3600), mode=0o600)
+            cli = CIBridgeClient(kubeconfig_path=good, cmd_runner=runner, now_fn=lambda: now)
+            cli.get_status("o/r", "abcdef1234")
+            cli.wait_chunk("o/r", "abcdef1234", since=1, wait_seconds=999)
+            cli.get_task_summary("o/r", 42, tail=900)
+            with self.assertRaises(CIBridgeNotFoundError):
+                cli.get_task_log("o/r", 42)
+
+            self.assertIn("--request-timeout=10s", calls[0][0])
+            self.assertEqual(calls[0][1]["KUBECONFIG"], str(good))
+            self.assertIn("--request-timeout=55s", calls[1][0])
+            self.assertIn("wait_seconds=45", calls[1][0][-1])
+            self.assertNotIn("timeout=", calls[1][0][-1])
+            self.assertIn("--request-timeout=10s", calls[2][0])
+            self.assertIn("tail=500", calls[2][0][-1])
+
+            # 9-pattern redaction defense-in-depth.
+            sample = (
+                "https://user:s3cr3t@git.butakov.su/a.git "
+                "ghp_1234567890abcdefghij "
+                "AKIA1234567890ABCDEF "
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123 "
+                "AGE-SECRET-KEY-1ABCDEFGHIJKLMNOPQRSTUVWXYZ "
+                "sk-proj-1234567890abcdefghij "
+                "WEBHOOK_SECRET=whsec999"
+            )
+            red = redact_secrets(sample)
+            for needle in ("s3cr3t", "ghp_1234567890", "AKIA1234567890", "eyJhbGciOiJIUzI1NiJ9", "AGE-SECRET-KEY-1", "sk-proj-123456", "whsec999"):
+                self.assertNotIn(needle, red)
+
+    def test_ci_wait_chunked_anti_premature_green_fail_fast_timeout_and_auth_error(self) -> None:
+        from lib.ci_bridge import CIBridgeAuthError, format_ci_wait_result, wait_for_ci
+
+        sha = "abcdef1234567890"
+        t_box = [0.0]
+
+        def clock() -> float:
+            return t_box[0]
+
+        # 1. Anti-premature-green: bridge reports workflow 1 success while Forgejo still shows workflow 2 pending.
+        class StubMultiBridge:
+            def __init__(self) -> None:
+                self.wait_calls: list[tuple[int, int]] = []
+
+            def get_status(self, repo: str, s: str) -> dict[str, Any]:
+                return {"repo": repo, "sha": s, "state": "success", "seq": 1, "runs": [{"workflow_id": "wf1", "conclusion": "success"}]}
+
+            def wait_chunk(self, repo: str, s: str, *, since: int = 0, wait_seconds: int = 45) -> dict[str, Any]:
+                self.wait_calls.append((since, wait_seconds))
+                if since == 1:
+                    t_box[0] += 10.0
+                    return {"repo": repo, "sha": s, "state": "success", "seq": 2, "runs": [{"workflow_id": "wf2", "conclusion": "success"}], "timed_out": False}
+                t_box[0] += float(wait_seconds)
+                return {"repo": repo, "sha": s, "state": "success", "seq": since, "runs": [], "timed_out": True}
+
+        fj_seq = [
+            {"state": "pending", "statuses": [{"context": "ci / wf1 (pull_request)", "status": "success"}, {"context": "ci / wf2 (pull_request)", "status": "pending"}]},
+            {"state": "success", "statuses": [{"context": "ci / wf1 (pull_request)", "status": "success"}, {"context": "ci / wf2 (pull_request)", "status": "success"}]},
+            {"state": "success", "statuses": [{"context": "ci / wf1 (pull_request)", "status": "success"}, {"context": "ci / wf2 (pull_request)", "status": "success"}]},
+        ]
+        fj_idx = [0]
+
+        class StubFj:
+            def get_commit_status(self, repo: str, s: str) -> dict[str, Any]:
+                idx = min(fj_idx[0], len(fj_seq) - 1)
+                fj_idx[0] += 1
+                return fj_seq[idx]
+
+        mb = StubMultiBridge()
+        res_green = wait_for_ci(
+            "nevalions/kube-lvl47",
+            sha,
+            timeout=120.0,
+            settle_seconds=15.0,
+            bridge_client=mb,  # type: ignore[arg-type]
+            forgejo_client=StubFj(),
+            clock=clock,
+            sleep_fn=lambda d: t_box.__setitem__(0, t_box[0] + d),
+        )
+        self.assertTrue(res_green["green"])
+        self.assertEqual(res_green["exit_code"], 0)
+        self.assertEqual(res_green["state"], "green")
+        self.assertEqual(mb.wait_calls[0], (1, 45))
+        self.assertEqual(mb.wait_calls[1], (2, 15))
+        self.assertIn("GREEN:", format_ci_wait_result(res_green))
+
+        # 2. Expected checks returns immediately without waiting settle window.
+        t_box[0] = 0.0
+        fj_idx[0] = 1
+        res_exp = wait_for_ci(
+            "nevalions/kube-lvl47",
+            sha,
+            timeout=60.0,
+            settle_seconds=15.0,
+            expected_checks=["ci / wf1 (pull_request)", "ci / wf2 (pull_request)"],
+            bridge_client=mb,  # type: ignore[arg-type]
+            forgejo_client=StubFj(),
+            clock=clock,
+        )
+        self.assertEqual(res_exp["exit_code"], 0)
+
+        # 3. Fail-fast returns exit_code=1 with redacted bridge failure summary.
+        t_box[0] = 0.0
+
+        class FailBridge:
+            def get_status(self, repo: str, s: str) -> dict[str, Any]:
+                return {
+                    "repo": repo,
+                    "sha": s,
+                    "state": "failure",
+                    "seq": 3,
+                    "runs": [
+                        {
+                            "workflow_id": "ci",
+                            "title": "CI",
+                            "conclusion": "failure",
+                            "task_ids": [99],
+                            "failure_summaries": [
+                                {
+                                    "task_id": 99,
+                                    "failed_step": "pytest",
+                                    "exit_code": 1,
+                                    "highlights": ["FAILED test_a.py TOKEN=secret_val_42"],
+                                    "summary_text": "FAILED test_a.py TOKEN=secret_val_42",
+                                    "truncated": False,
+                                }
+                            ],
+                        }
+                    ],
+                }
+
+        class PendingFj:
+            def get_commit_status(self, repo: str, s: str) -> dict[str, Any]:
+                return {"state": "pending", "statuses": []}
+
+        res_fail = wait_for_ci(
+            "nevalions/kube-lvl47",
+            sha,
+            timeout=60.0,
+            bridge_client=FailBridge(),  # type: ignore[arg-type]
+            forgejo_client=PendingFj(),
+            clock=clock,
+        )
+        self.assertEqual(res_fail["exit_code"], 1)
+        self.assertEqual(res_fail["state"], "failed")
+        self.assertNotIn("secret_val_42", res_fail["summary_text"])
+        self.assertIn("[REDACTED]", res_fail["summary_text"])
+
+        # 4. Timeout returns exit_code=3.
+        t_box[0] = 0.0
+
+        class SlowBridge:
+            def get_status(self, repo: str, s: str) -> dict[str, Any]:
+                return {"repo": repo, "sha": s, "state": "pending", "seq": 0, "runs": []}
+
+            def wait_chunk(self, repo: str, s: str, *, since: int = 0, wait_seconds: int = 45) -> dict[str, Any]:
+                t_box[0] += float(wait_seconds)
+                return {"repo": repo, "sha": s, "state": "pending", "seq": 0, "runs": [], "timed_out": True}
+
+        res_to = wait_for_ci(
+            "nevalions/kube-lvl47",
+            sha,
+            timeout=50.0,
+            bridge_client=SlowBridge(),  # type: ignore[arg-type]
+            forgejo_client=PendingFj(),
+            clock=clock,
+        )
+        self.assertEqual(res_to["exit_code"], 3)
+        self.assertEqual(res_to["state"], "timeout")
+
+        # 5. Auth error fails closed with exit_code=2.
+        class AuthFailBridge:
+            def get_status(self, repo: str, s: str) -> dict[str, Any]:
+                raise CIBridgeAuthError("kubeconfig expired")
+
+        res_auth = wait_for_ci(
+            "nevalions/kube-lvl47",
+            sha,
+            timeout=60.0,
+            bridge_client=AuthFailBridge(),  # type: ignore[arg-type]
+            forgejo_client=PendingFj(),
+            clock=clock,
+        )
+        self.assertEqual(res_auth["exit_code"], 2)
+        self.assertEqual(res_auth["state"], "auth_error")
+
+    def test_deliver_pr_with_ci_bridge_wakeup_and_fallback(self) -> None:
+        from lib.forgejo_pr import deliver_pr
+
+        with tempfile.TemporaryDirectory(prefix="factory-dpr-bridge-") as td:
+            base = Path(td)
+            origin = base / "origin.git"
+            repo = base / "demo"
+            wt_dir = base / "worktrees"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+            self._init_repo(repo)
+            wf = repo / ".forgejo" / "workflows"
+            wf.mkdir(parents=True, exist_ok=True)
+            (wf / "ci.yml").write_text("name: CI\non:\n  pull_request:\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "add ci"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(origin)], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(repo), check=True, capture_output=True)
+
+            jev, sink = _make_stub_jev({})
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=FakeHerdr(),
+                jev=FactoryJevRouter(jev_client=jev, sink=sink),
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "bridge-1", title="Bridge wakeup", worktree_base_dir=wt_dir)
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: update app"], cwd=str(wt), check=True, capture_output=True)
+            frozen = freeze_candidate(wt, lane.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir / "review.md").write_text(
+                f"candidate_sha256: {frozen['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+
+            client = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            client.branch_protection = {
+                "status_check_contexts": ["ci / test (pull_request)", "ci / lint (pull_request)"]
+            }
+            client.status_queue = [
+                {
+                    "state": "pending",
+                    "statuses": [
+                        {"context": "ci / test (pull_request)", "status": "success"},
+                        {"context": "ci / lint (pull_request)", "status": "pending"},
+                    ],
+                },
+                {
+                    "state": "success",
+                    "statuses": [
+                        {"context": "ci / test (pull_request)", "status": "success"},
+                        {"context": "ci / lint (pull_request)", "status": "success"},
+                    ],
+                },
+            ]
+            t_box = [0.0]
+            sleeps: list[float] = []
+
+            class StubBridge:
+                def __init__(self) -> None:
+                    self.waits: list[tuple[int, int]] = []
+
+                def get_status(self, repo: str, s: str) -> dict[str, Any]:
+                    return {"seq": 1, "state": "pending", "runs": []}
+
+                def wait_chunk(self, repo: str, s: str, *, since: int = 0, wait_seconds: int = 45) -> dict[str, Any]:
+                    self.waits.append((since, wait_seconds))
+                    t_box[0] += 5.0
+                    return {"seq": since + 1, "state": "success", "runs": [], "timed_out": False}
+
+            sb = StubBridge()
+            res = deliver_pr(
+                wt,
+                client=client,  # type: ignore[arg-type]
+                repo_slug="nevalions/demo",
+                clock=lambda: t_box[0],
+                sleep_fn=lambda s: sleeps.append(s),
+                log_fn=lambda _m: None,
+                bridge_client=sb,
+            )
+            self.assertEqual(res["status"], "delivered")
+            self.assertEqual(sb.waits, [(1, 45)])
+            self.assertEqual(sleeps, [])
+
+            # Also verify graceful fallback to sleep_fn on transient bridge error.
+            lane2 = ctl.spawn(repo, "bridge-2", title="Bridge fallback", worktree_base_dir=wt_dir)
+            wt2 = Path(lane2.worktree_path)
+            fdir2 = factory_dir(wt2)
+            (wt2 / "app.py").write_text("x = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(wt2), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: fallback"], cwd=str(wt2), check=True, capture_output=True)
+            frozen2 = freeze_candidate(wt2, lane2.base_sha, checks=[{"command": "true", "exit_code": 0}])
+            (fdir2 / "review.md").write_text(
+                f"candidate_sha256: {frozen2['candidate_sha256']}\nVERDICT: PASS\n",
+                encoding="utf-8",
+            )
+            client2 = FakeForgejoClient(origin_git_dir=origin, base_repo=repo)
+            client2.branch_protection = {"status_check_contexts": ["ci / test (pull_request)"]}
+            client2.status_queue = [
+                {"state": "pending", "statuses": [{"context": "ci / test (pull_request)", "status": "pending"}]},
+                {"state": "success", "statuses": [{"context": "ci / test (pull_request)", "status": "success"}]},
+            ]
+            sleeps2: list[float] = []
+
+            class ErrorBridge:
+                def get_status(self, repo: str, s: str) -> dict[str, Any]:
+                    raise RuntimeError("bridge down")
+
+                def wait_chunk(self, repo: str, s: str, *, since: int = 0, wait_seconds: int = 45) -> dict[str, Any]:
+                    raise RuntimeError("bridge down")
+
+            res2 = deliver_pr(
+                wt2,
+                client=client2,  # type: ignore[arg-type]
+                repo_slug="nevalions/demo",
+                poll_interval=7.0,
+                clock=lambda: 0.0,
+                sleep_fn=lambda s: sleeps2.append(s),
+                log_fn=lambda _m: None,
+                bridge_client=ErrorBridge(),
+            )
+            self.assertEqual(res2["status"], "delivered")
+            self.assertEqual(sleeps2, [7.0])
+
+    def test_release_watcher_ci_bridge_skip_poll_and_wait_event(self) -> None:
+        from lib.releases import ReleaseWatcher
+
+        with tempfile.TemporaryDirectory(prefix="factory-rel-bridge-") as td:
+            root = Path(td)
+            repo = root / "app"
+            self._init_repo(repo)
+            subprocess.run(["git", "remote", "add", "origin", "https://git.butakov.su/nevalions/app.git"], cwd=str(repo), check=True, capture_output=True)
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+            ledger = FactoryLedger(db_path=root / "state.db")
+
+            fj_calls = [0]
+
+            class StubFj:
+                def get_commit_status(self, slug: str, s: str):
+                    fj_calls[0] += 1
+                    return {"state": "pending", "statuses": [{"context": "ci / build (push)", "status": "pending"}]}
+
+            bridge_state = {"seq": 1, "state": "pending", "timed_out": True}
+
+            class StubBridge:
+                def get_status(self, slug: str, s: str):
+                    return {"seq": bridge_state["seq"], "state": bridge_state["state"], "runs": []}
+
+                def wait_chunk(self, slug: str, s: str, *, since: int = 0, wait_seconds: int = 45):
+                    return {"seq": bridge_state["seq"], "state": bridge_state["state"], "runs": [], "timed_out": bridge_state["timed_out"]}
+
+            watcher = ReleaseWatcher(
+                ledger,
+                herdr=FakeHerdr(),
+                config_path=root / "deploy-targets.json",
+                client_factory=lambda _api: StubFj(),  # type: ignore[arg-type,return-value]
+                ci_bridge_client=StubBridge(),
+                post_merge_ci_fallback_poll=120.0,
+                dry_run=True,
+            )
+            rel = watcher.track_release(repo, sha, force=True)
+            assert rel is not None
+
+            # Initial tick polls Forgejo once.
+            rel = watcher.tick_release(rel)
+            self.assertEqual(fj_calls[0], 1)
+
+            # Second tick with unchanged pending bridge skips Forgejo within fallback window.
+            rel = watcher.tick_release(rel)
+            self.assertEqual(fj_calls[0], 1)
+
+            # Webhook seq advance wakes immediately and cross-checks Forgejo.
+            bridge_state["seq"] = 2
+            bridge_state["timed_out"] = False
+            self.assertTrue(watcher.wait_for_post_merge_ci_event(rel, wait_seconds=30))
+            rel = watcher.tick_release(rel)
+            self.assertEqual(fj_calls[0], 2)
+
+            # Expiring fallback window also triggers Forgejo poll even if seq unchanged.
+            watcher._ci_bridge_state[rel.release_id]["last_forgejo_poll_mono"] -= 130.0
+            rel = watcher.tick_release(rel)
+            self.assertEqual(fj_calls[0], 3)
+
+    def test_ci_wait_permissions_controller_and_prompts(self) -> None:
+        import re as _re
+
+        raw_perms = (PROMPTS_DIR.parent / "permissions.json").read_text(encoding="utf-8")
+        perms = json.loads(raw_perms)
+        self.assertIn("command(factory-ctl ci-wait)", perms["ceo"]["allow"])
+        self.assertIn("command(factory-ctl ci-logs)", perms["ceo"]["allow"])
+        self.assertNotIn("factory-alert-reader-kubeconfig", raw_perms)
+        self.assertNotIn("create token", raw_perms)
+        flag_regex = [r for r in perms["ceo"]["allow"] if r.startswith("command(regex:^factory-ctl(")][0]
+        self.assertIn("|ci-wait|", flag_regex)
+        self.assertIn("|ci-logs|", flag_regex)
+        pattern = flag_regex[len("command(regex:") : -1]
+        self.assertTrue(_re.match(pattern, "factory-ctl --on archlinux ci-wait nevalions/kube-lvl47 abcdef1 --json"))
+
+        ctrl_src = (PROMPTS_DIR.parent / "lib" / "controller.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(ctrl_src.count('"command(factory-ctl ci-wait)"'), 2)
+
+        for name in ("builder.md", "orchestrator.md", "ceo.md", "proactive.md"):
+            text = (PROMPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("factory-ctl ci-wait", text, f"missing ci-wait in {name}")
+            self.assertIn("factory-ctl ci-logs", text, f"missing ci-logs in {name}")
+
+        # Verify zero kubectl exec remains in forgejo_logs.py or ci_bridge.py.
+        for mod_name in ("forgejo_logs.py", "ci_bridge.py"):
+            src = (PROMPTS_DIR.parent / "lib" / mod_name).read_text(encoding="utf-8")
+            self.assertNotIn('"exec"', src, f"unexpected kubectl exec in {mod_name}")
+            self.assertNotIn("'exec'", src, f"unexpected kubectl exec in {mod_name}")
 
     def test_ansible_rolling_log_parser_tracks_waves_reboots_redaction_and_recap(self) -> None:
         from lib.progress import parse_ansible_rolling_log, render_progress_report

@@ -1044,6 +1044,10 @@ def deliver_pr(
     log_fn: Callable[[str], None] | None = None,
     fetch_logs: bool = True,
     log_collector: Callable[..., dict[str, Any]] | None = None,
+    bridge_client: Any = None,
+    use_ci_bridge: bool = True,
+    bridge_wait_chunk: int = 45,
+    fallback_poll_interval: float | None = None,
 ) -> dict[str, Any]:
     """Push reviewed branch, open/reuse Forgejo PR, wait for PR CI, and squash-merge on green."""
     log = log_fn or (lambda msg: print(f"[deliver-pr] {msg}", file=sys.stderr, flush=True))
@@ -1305,6 +1309,27 @@ def deliver_pr(
     final_ci_state = "success"
     path_filter_skip: dict[str, Any] | None = None
 
+    active_bridge: Any = bridge_client
+    bridge_warned = False
+    bridge_seq = 0
+    if active_bridge is None and use_ci_bridge and isinstance(client, ForgejoClient):
+        try:
+            from .ci_bridge import CIBridgeClient, resolve_ci_reader_auth
+
+            resolve_ci_reader_auth()
+            active_bridge = CIBridgeClient()
+        except Exception as exc:
+            log(f"PR #{pr_number}: ci-event-bridge unavailable, using Forgejo polling ({exc})")
+            active_bridge = None
+    if active_bridge is not None:
+        try:
+            init_snap = active_bridge.get_status(repo_slug, head_sha)
+            if isinstance(init_snap, Mapping) and isinstance(init_snap.get("seq"), int):
+                bridge_seq = max(bridge_seq, int(init_snap["seq"]))
+        except Exception as exc:
+            log(f"PR #{pr_number}: warning: ci-event-bridge initial status failed: {exc}")
+            bridge_warned = True
+
     while True:
         cur_pr = client.get_pull(repo_slug, pr_number)
         if cur_pr.get("merged"):
@@ -1493,6 +1518,39 @@ def deliver_pr(
             remaining_settle = settle_seconds - (now - green_since)
             if remaining_settle > 0:
                 wait_s = min(wait_s, remaining_settle)
+        if active_bridge is not None:
+            eff_fallback = (
+                max(1.0, float(fallback_poll_interval))
+                if fallback_poll_interval is not None
+                else max(float(poll_interval), 45.0)
+            )
+            rem_cap = min(
+                float(max(1, min(45, int(bridge_wait_chunk)))),
+                eff_fallback,
+                max(0.0, checks_deadline - now),
+            )
+            if verdict_ci == "empty" and now < appear_deadline:
+                rem_cap = min(rem_cap, max(0.0, appear_deadline - now))
+            if green_since is not None and settle_seconds > 0:
+                rem_cap = min(rem_cap, max(0.0, settle_seconds - (now - green_since)))
+            chunk_s = max(1, min(45, int(rem_cap)))
+            try:
+                wait_snap = active_bridge.wait_chunk(
+                    repo_slug,
+                    head_sha,
+                    since=bridge_seq,
+                    wait_seconds=chunk_s,
+                )
+                if isinstance(wait_snap, Mapping):
+                    new_seq = wait_snap.get("seq")
+                    if isinstance(new_seq, int) and new_seq > bridge_seq:
+                        bridge_seq = new_seq
+                bridge_warned = False
+                continue
+            except Exception as exc:
+                if not bridge_warned:
+                    log(f"PR #{pr_number}: warning: ci-event-bridge wait failed, falling back to polling: {exc}")
+                    bridge_warned = True
         if wait_s > 0:
             sleep_fn(wait_s)
 

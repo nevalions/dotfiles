@@ -13,7 +13,7 @@ Deployed via Flux `monitoring-extras` on both `bay` and `vas` (namespace `monito
 
 - `factory-alert-reader-kubeconfig` (`factory/.local/bin/factory-alert-reader-kubeconfig`) is a standalone operator/timer helper and is **not** allowlisted in `factory/.config/factory/permissions.json`. Factory lanes and CEO cannot invoke `kubectl create token` or mint tokens.
 - `kube-watch` uses `alertmanager_clusters` **only** for Alertmanager `kubectl get --raw` reads (`fetch_alertmanager_alerts` in `kube-watch tick` and `kube-watch verify`).
-- `inspect_kube_workload()` in `kube-watch verify`, `cve-triage.py`, `releases.py`, and `forgejo_logs.py` remain on their existing logical cluster contexts (`--context <cluster>`).
+- `inspect_kube_workload()` in `kube-watch verify`, `cve-triage.py`, and `releases.py` remain on their existing logical cluster contexts (`--context <cluster>`). `forgejo_logs.py` and `factory-ctl ci-wait` cut over to `ci-event-bridge` via `bay-ci-reader.kubeconfig` (zero `kubectl exec deploy/forgejo`).
 
 ## `alertmanager_clusters` Schema in `~/.config/factory/kube-watch.json`
 
@@ -86,3 +86,40 @@ When a cluster has an entry in `alertmanager_clusters`:
    systemctl --user enable --now factory-alert-reader-renew.timer
    systemctl --user list-timers factory-alert-reader-renew.timer
    ```
+
+## `factory-ci-reader` (`bay-ci-reader.kubeconfig`) & `ci-event-bridge`
+
+Upstream RBAC (`kube-lvl47` `kube-vgq8o`, `bay` only, namespace `forgejo`):
+
+- **ServiceAccount:** `forgejo/factory-ci-reader` (`automountServiceAccountToken: false`).
+- **Role / RoleBinding:** `forgejo/factory-ci-reader` granting `get` only on `services/proxy` with `resourceNames: ["http:ci-event-bridge:8080"]`.
+
+### Provisioning & Fail-Closed Guarantees
+
+- `factory-alert-reader-kubeconfig renew-ci --cluster bay --duration 24h [--verify]` mints a `<=24h` `TokenRequest` kubeconfig at `~/.config/factory/kubeconfigs/bay-ci-reader.kubeconfig` (`0600` in `0700` dir, atomic write).
+- Embedded `certificate-authority-data` is mandatory (`insecure-skip-tls-verify` is rejected for `ci-reader`), and `cluster.tls-server-name` (e.g., `bay-plane1` for SSH tunnel `127.0.0.1:16443`) is preserved verbatim from the source `bay` kubeconfig.
+- `ci_bridge.py` (`factory-ctl ci-logs`, `factory-ctl ci-wait`, `deliver-pr`, `releases.py`) **never** falls back to `~/.kube/config` or `kubectl exec deploy/forgejo`; expired, unreadable, or non-`0600` kubeconfigs fail closed before invoking `kubectl`.
+- `--verify` checks `GET .../services/http:ci-event-bridge:8080/proxy/healthz` (`status == "ok"` and `actions_log_readable == true`) plus negative `auth can-i get secrets -n forgejo` (`no`) and `auth can-i create services/http:ci-event-bridge:8080 --subresource=proxy -n forgejo` (`no`).
+- `/v1/wait` strictly passes `wait_seconds=1..45` (never `?timeout=`, which `kube-apiserver` intercepts) with `--request-timeout=55s`.
+
+### Post-Merge Operator Cutover (Not Run In-Lane)
+
+1. Restow `factory` on Master HQ and worker nodes (`stow -R --no-folding factory`).
+2. On `bay-claw`, `factory-alert-reader-renew.service` runs `renew --from-config --duration 24h --with-ci-reader` to refresh both alert-reader clusters and `bay-ci-reader.kubeconfig`:
+
+   ```bash
+   factory-alert-reader-kubeconfig renew-ci --cluster bay --duration 24h --verify
+   factory-alert-reader-kubeconfig status-ci --cluster bay
+   systemctl --user daemon-reload
+   systemctl --user restart factory-alert-reader-renew.service
+   ```
+
+3. On `bay`-only worker nodes (`archlinux`, `asus-nix`), enable the standalone timer:
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now factory-ci-reader-renew.timer
+   systemctl --user list-timers factory-ci-reader-renew.timer
+   ```
+
+4. Verify live `factory-ctl ci-wait <owner/repo> <sha> --json` and `factory-ctl ci-logs --repo <owner/repo> --sha <sha> --json` against `bay`.

@@ -59,6 +59,11 @@ from lib.portfolio_sync_runner import (  # noqa: E402
     DEFAULT_WIKI_DIR,
     run_portfolio_sync,
 )
+from lib.ci_bridge import (  # noqa: E402
+    DEFAULT_BRIDGE_WAIT_SECONDS,
+    format_ci_wait_result,
+    wait_for_ci,
+)
 from lib.forgejo_logs import (  # noqa: E402
     DEFAULT_TAIL_LINES,
     collect_ci_failure_report,
@@ -1989,6 +1994,8 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
         if run_number is None:
             run_number = parsed["run_number"]
 
+    ci_kc = getattr(args, "kubeconfig", None) or None
+    ci_ctx = getattr(args, "context", None) or None
     report: dict[str, object]
     if repo_slug or url or task_id is not None or run_number is not None or commit_sha:
         if not repo_slug:
@@ -2002,8 +2009,11 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
             failed_checks=job_names,
             include_all_statuses=bool(args.all),
             include_runner_logs=bool(args.runner_logs),
+            include_full_log=bool(args.full),
             output_dir=write_dir,
             tail_lines=tail_lines,
+            ci_reader_kubeconfig=ci_kc,
+            ci_reader_context=ci_ctx,
         )
     else:
         worktree_path: Path | None = None
@@ -2029,8 +2039,11 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
                         repo_slug=target,
                         include_all_statuses=bool(args.all),
                         include_runner_logs=bool(args.runner_logs),
+                        include_full_log=bool(args.full),
                         output_dir=write_dir,
                         tail_lines=tail_lines,
+                        ci_reader_kubeconfig=ci_kc,
+                        ci_reader_context=ci_ctx,
                     )
                     if args.json:
                         print(json.dumps(report, indent=2))
@@ -2045,7 +2058,10 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
         report = collect_worktree_ci_failure(
             worktree_path,
             include_runner_logs=bool(args.runner_logs),
+            include_full_log=bool(args.full),
             tail_lines=tail_lines,
+            ci_reader_kubeconfig=ci_kc,
+            ci_reader_context=ci_ctx,
         )
 
     if args.json:
@@ -2053,6 +2069,87 @@ def cmd_ci_logs(args: argparse.Namespace) -> int:
     else:
         print(format_ci_failure_report(report, full=bool(args.full)), end="")
     return 0 if report.get("available") else 1
+
+
+def cmd_ci_wait(args: argparse.Namespace) -> int:
+    from lib.ci_bridge import CIBridgeClient
+
+    pos_target = str(getattr(args, "target", "") or "").strip()
+    pos_sha = str(getattr(args, "sha_pos", "") or "").strip()
+    repo_slug = str(getattr(args, "repo", "") or "").strip()
+    commit_sha = str(getattr(args, "sha", "") or "").strip() or pos_sha
+    api_base: str | None = None
+
+    if not repo_slug:
+        if pos_target and "/" in pos_target and not Path(pos_target).exists():
+            repo_slug = pos_target.strip("/")
+        else:
+            repo_dir = Path(pos_target).expanduser().resolve() if pos_target else Path(".").resolve()
+            if not repo_dir.is_dir():
+                raise RuntimeError(f"Cannot resolve repo slug or git directory from {pos_target!r}.")
+            rem_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if rem_proc.returncode != 0 or not rem_proc.stdout.strip():
+                raise RuntimeError(f"Cannot resolve git origin remote in {repo_dir}.")
+            from lib.forgejo_pr import parse_forgejo_remote
+
+            api_base, repo_slug = parse_forgejo_remote(rem_proc.stdout.strip())
+            if not commit_sha:
+                head_proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if head_proc.returncode == 0 and head_proc.stdout.strip():
+                    commit_sha = head_proc.stdout.strip()
+    elif not commit_sha and Path(".").is_dir():
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head_proc.returncode == 0 and head_proc.stdout.strip():
+            commit_sha = head_proc.stdout.strip()
+
+    if not repo_slug or not commit_sha:
+        raise RuntimeError("Usage: factory-ctl ci-wait <owner/repo|path> <sha>")
+
+    expected: list[str] = []
+    for raw in getattr(args, "expected_checks", None) or []:
+        for part in str(raw).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in expected:
+                expected.append(cleaned)
+
+    bridge = CIBridgeClient(
+        kubeconfig_path=getattr(args, "kubeconfig", None) or None,
+        context_name=getattr(args, "context", None) or None,
+    )
+    result = wait_for_ci(
+        repo_slug,
+        commit_sha,
+        timeout=float(args.timeout),
+        settle_seconds=float(args.settle),
+        expected_checks=expected or None,
+        wait_all=bool(args.wait_all),
+        chunk_seconds=int(args.chunk_seconds),
+        fallback_poll_interval=float(args.fallback_poll),
+        appear_timeout=float(args.appear_timeout),
+        event_scope=str(args.event_scope),
+        bridge_client=bridge,
+        api_base=api_base,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_ci_wait_result(result), end="")
+    return int(result.get("exit_code", 1))
 
 
 def _list_releases_readonly(db_path: Path | None, *, active_only: bool) -> list[ReleaseRecord]:
@@ -2240,7 +2337,15 @@ def cmd_release(args: argparse.Namespace) -> int:
             if remaining <= 0:
                 exit_code = 4
                 break
-            time.sleep(min(interval, remaining))
+            if rel.status == "post_merge_ci" and do_tick and not bool(getattr(args, "local", False)):
+                wait_start = time.monotonic()
+                woke = watcher.wait_for_post_merge_ci_event(rel, wait_seconds=min(45, remaining))
+                if not woke and (time.monotonic() - wait_start) < 1.0:
+                    rem_after = deadline - time.monotonic()
+                    if rem_after > 0:
+                        time.sleep(min(interval, rem_after))
+            else:
+                time.sleep(min(interval, remaining))
 
         st = rel.current_stage
         stage_hold = bool((st or {}).get("hold"))
@@ -6459,8 +6564,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_clogs.add_argument("--full", action="store_true", help="Print full decompressed log instead of compact summary")
     p_clogs.add_argument("--runner-logs", action="store_true", help="Also include filtered forgejo-runners pod logs")
     p_clogs.add_argument("--write-dir", help="Persist ci_failure.json and ci_logs/*.log into this directory")
+    p_clogs.add_argument("--kubeconfig", default=None, help="Override path to bay-ci-reader.kubeconfig")
+    p_clogs.add_argument("--context", default=None, help="Override kubeconfig context for ci-event-bridge")
     p_clogs.add_argument("--json", action="store_true", help="Output structured JSON report")
     p_clogs.set_defaults(func=cmd_ci_logs)
+
+    p_cwait = sub.add_parser(
+        "ci-wait",
+        help="Wait reactively for CI via ci-event-bridge long-poll + Forgejo commit-status cross-check",
+    )
+    p_cwait.add_argument("target", nargs="?", default="", help="Forgejo owner/repo slug or local git repo path (default: .)")
+    p_cwait.add_argument("sha_pos", nargs="?", default="", help="Commit SHA (7..64 hex; defaults to HEAD for local repo path)")
+    p_cwait.add_argument("--repo", default=None, help="Forgejo repository slug (owner/repo)")
+    p_cwait.add_argument("--sha", default=None, help="Commit SHA (7..64 hex)")
+    p_cwait.add_argument("--timeout", type=float, default=1200.0, help="Max total wait seconds (default: 1200)")
+    p_cwait.add_argument("--settle", type=float, default=15.0, help="Stability window after seen checks turn green (default: 15)")
+    p_cwait.add_argument("--expected-checks", action="append", default=None, help="Exact required Forgejo status context(s) (repeatable or comma-separated)")
+    p_cwait.add_argument("--wait-all", action="store_true", help="Wait for all known checks to finish even after a failure")
+    p_cwait.add_argument("--chunk-seconds", type=int, default=DEFAULT_BRIDGE_WAIT_SECONDS, help="Per-chunk wait_seconds cap (1..45; default: 45)")
+    p_cwait.add_argument("--fallback-poll", type=float, default=60.0, help="Forgejo fallback poll interval seconds (default: 60)")
+    p_cwait.add_argument("--appear-timeout", type=float, default=120.0, help="Seconds to wait for initial CI status (default: 120)")
+    p_cwait.add_argument("--event-scope", choices=("auto", "pr", "push", "all"), default="auto", help="Filter Forgejo commit status event scope")
+    p_cwait.add_argument("--kubeconfig", default=None, help="Override path to bay-ci-reader.kubeconfig")
+    p_cwait.add_argument("--context", default=None, help="Override kubeconfig context for ci-event-bridge")
+    p_cwait.add_argument("--json", action="store_true", help="Output structured JSON result")
+    p_cwait.set_defaults(func=cmd_ci_wait)
 
     p_rel = sub.add_parser("release", help="Track post-merge CI, approve kube-lvl47 deploys, and verify rollouts")
     rel_sub = p_rel.add_subparsers(dest="release_cmd", required=True)
