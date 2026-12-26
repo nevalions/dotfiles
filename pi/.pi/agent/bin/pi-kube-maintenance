@@ -311,10 +311,18 @@ def main():
                           'namespace': args.namespace, 'deployment': args.deployment, 'container': args.container}}
     candidate = None
     candidate_path = args.candidate_file or DEFAULT_CANDIDATE
-    if not args.observe_only and (args.candidate_file is not None or candidate_path.exists() or candidate_path.is_symlink()):
+    candidate_probe_error = False
+    if not args.observe_only and args.candidate_file is not None:
         receipt['mode'] = 'candidate-verification'
     try:
+        if not args.observe_only and args.candidate_file is None:
+            try:
+                if candidate_path.exists() or candidate_path.is_symlink():
+                    receipt['mode'] = 'candidate-verification'
+            except OSError:
+                candidate_probe_error = True
         candidate = None if args.observe_only else load_candidate(candidate_path, args, explicit=args.candidate_file is not None)
+        candidate_probe_error = False
         if candidate is not None:
             receipt.update(mode='candidate-verification', candidate_id=candidate_id(candidate), candidate=candidate)
         first = snapshot(args)
@@ -331,6 +339,8 @@ def main():
         receipt['verified_release'] = candidate is not None
         code = 0
     except (ObservationError, OSError, KeyError, TypeError, AttributeError) as exc:
+        if candidate_probe_error:
+            receipt['mode'] = 'candidate-verification'
         receipt.update(status='failed', verified_release=False, error=str(exc) or type(exc).__name__)
         if candidate is not None:
             receipt['error'] += candidate_failure_summary(candidate, receipt.get('observed', {}))

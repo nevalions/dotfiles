@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -1007,26 +1008,17 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertTrue(a_fl.no_labeled)
         self.assertTrue(a_fl.sync)
 
-        # Parallel collect_hq_snapshot runs beads + fleet concurrently.
-        started: list[float] = []
-        done: list[float] = []
+        barrier = threading.Barrier(2, timeout=5.0)
 
         def slow_beads():
-            started.append(time.monotonic())
-            time.sleep(0.05)
-            done.append(time.monotonic())
+            barrier.wait()
             return {"repos_scanned": 1, "repos_with_beads": 0, "issues": [], "status_counts": {}, "errors": {}}
 
         def slow_fleet():
-            started.append(time.monotonic())
-            time.sleep(0.05)
-            done.append(time.monotonic())
+            barrier.wait()
             return []
 
-        t0 = time.monotonic()
         collect_hq_snapshot(beads_fn=slow_beads, fleet_snapshots_fn=slow_fleet, ledger=ledger)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.095)
 
     def test_proactive_busy_inbox_coalescing_and_human_decision_routing(self) -> None:
         from lib.controller import decision_target_agent

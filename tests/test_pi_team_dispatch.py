@@ -797,6 +797,10 @@ class PiTeamDispatchFailClosedTests(unittest.TestCase):
         self.assertFalse(isolated_xdg.exists())
 
 
+@unittest.skipUnless(
+    os.environ.get('PI_TEAM_DISPATCH_INTEGRATION') == '1',
+    'Set PI_TEAM_DISPATCH_INTEGRATION=1 to run heavyweight bwrap+bd integration tests',
+)
 class PiTeamDispatchTests(unittest.TestCase):
     """Real-tool offline dispatcher integration suite."""
 

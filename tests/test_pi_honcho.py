@@ -71,7 +71,7 @@ def fixture():
             self.wfile.write(f"event: message\ndata: {response}\n\n".encode())
 
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         token = Path(tmp, "token")
         grant = Path(tmp, "grant.json")
@@ -264,7 +264,7 @@ def session_fixture(
                     raise
 
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         token = Path(tmp, "token")
         grant = Path(tmp, "grant.json")

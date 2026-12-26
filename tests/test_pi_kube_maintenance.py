@@ -55,6 +55,8 @@ print(json.dumps(json.loads((p/'fixtures.json').read_text())[n]))
                 candidate_path.write_text(json.dumps(candidate))
                 candidate_path.chmod(candidate_mode)
                 command += ['--candidate-file', str(candidate_path)]
+            else:
+                command += ['--observe-only']
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
             self.assertTrue((root/'state/latest.json').exists(), result.stderr)
             receipt = json.loads(result.stdout)
@@ -234,7 +236,7 @@ print(json.dumps(json.loads((p/'fixtures.json').read_text())[n]))
         script = runpy.run_path(str(BIN))
         state = {'flux': self.candidate_resources()[0], 'deployment': self.candidate_resources()[1], 'replica_sets': self.candidate_resources()[2]['items'], 'pods': self.candidate_resources()[3]['items']}
         for changed in (None, dict(self.candidate(), desired_image='registry/canary:other')):
-            with tempfile.TemporaryDirectory() as tmp, patch.dict(script['main'].__globals__, load_candidate=unittest.mock.Mock(side_effect=[self.candidate(), changed]), snapshot=unittest.mock.Mock(return_value=state)):
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(script['main'].__globals__, DEFAULT_CANDIDATE=Path(tmp) / 'missing-candidate.json', load_candidate=unittest.mock.Mock(side_effect=[self.candidate(), changed]), snapshot=unittest.mock.Mock(return_value=state)):
                 with patch.object(sys, 'argv', ['pi-kube-maintenance', '--once', '--context', 'bay', '--state-dir', tmp]), patch('builtins.print'):
                     self.assertEqual(script['main'](), 1)
                 receipt = json.loads((Path(tmp)/'latest.json').read_text())
@@ -248,7 +250,7 @@ print(json.dumps(json.loads((p/'fixtures.json').read_text())[n]))
         with tempfile.TemporaryDirectory() as tmp:
             candidate = self.candidate()
             def run(value, error=False):
-                with patch.dict(script['main'].__globals__, load_candidate=unittest.mock.Mock(return_value=value), snapshot=unittest.mock.Mock(side_effect=script['ObservationError']('temporary read error')) if error else unittest.mock.Mock(return_value=state)):
+                with patch.dict(script['main'].__globals__, DEFAULT_CANDIDATE=Path(tmp) / 'missing-candidate.json', load_candidate=unittest.mock.Mock(return_value=value), snapshot=unittest.mock.Mock(side_effect=script['ObservationError']('temporary read error')) if error else unittest.mock.Mock(return_value=state)):
                     with patch.object(sys, 'argv', ['pi-kube-maintenance', '--once', '--context', 'bay', '--state-dir', tmp]), patch('builtins.print'):
                         code = script['main']()
                 return code, json.loads((Path(tmp)/'latest.json').read_text())
@@ -320,12 +322,35 @@ print(json.dumps(json.loads((p/'fixtures.json').read_text())[n]))
     def test_candidate_filesystem_race_persists_failed_receipt(self):
         script = runpy.run_path(str(BIN))
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(script['main'].__globals__, load_candidate=unittest.mock.Mock(side_effect=OSError('candidate directory disappeared'))):
+            with patch.dict(script['main'].__globals__, DEFAULT_CANDIDATE=Path(tmp) / 'missing-candidate.json', load_candidate=unittest.mock.Mock(side_effect=OSError('candidate directory disappeared'))):
                 with patch.object(sys, 'argv', ['pi-kube-maintenance', '--once', '--context', 'bay', '--state-dir', tmp]), patch('builtins.print'):
                     self.assertEqual(script['main'](), 1)
             receipt = json.loads((Path(tmp)/'latest.json').read_text())
             self.assertFalse(receipt['verified_release'])
             self.assertIn('directory disappeared', receipt['error'])
+
+    def test_unreadable_default_candidate_dir_fails_closed_with_receipt(self):
+        script = runpy.run_path(str(BIN))
+        class UnreadablePath:
+            def exists(self):
+                raise PermissionError(13, 'Permission denied')
+            def is_symlink(self):
+                raise PermissionError(13, 'Permission denied')
+        sentinel = UnreadablePath()
+        real_open = os.open
+        def fake_open(path, *args, **kwargs):
+            if path is sentinel:
+                raise PermissionError(13, 'Permission denied')
+            return real_open(path, *args, **kwargs)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(script['main'].__globals__, DEFAULT_CANDIDATE=sentinel), patch('os.open', side_effect=fake_open):
+                with patch.object(sys, 'argv', ['pi-kube-maintenance', '--once', '--context', 'bay', '--state-dir', tmp]), patch('builtins.print'):
+                    self.assertEqual(script['main'](), 1)
+            receipt = json.loads((Path(tmp) / 'latest.json').read_text())
+            self.assertEqual(receipt['mode'], 'candidate-verification')
+            self.assertEqual(receipt['status'], 'failed')
+            self.assertFalse(receipt['verified_release'])
+            self.assertIn('Permission denied', receipt['error'])
 
     def test_subprocess_timeout_is_bounded_and_reported(self):
         script = runpy.run_path(str(BIN))

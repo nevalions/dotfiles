@@ -211,7 +211,7 @@ class BrokerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http_srv, \
                 socket.socket(socket.AF_UNIX) as server:
-            http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+            http_thread = threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             http_thread.start()
             try:
                 url = f"http://127.0.0.1:{http_srv.server_port}/mcp"
@@ -318,7 +318,7 @@ class BrokerTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp, \
                         ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http_srv, \
                         socket.socket(socket.AF_UNIX) as server:
-                    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+                    http_thread = threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                     http_thread.start()
                     try:
                         url = f'http://127.0.0.1:{http_srv.server_port}/mcp'
@@ -936,7 +936,7 @@ class LauncherTests(unittest.TestCase):
         )
 
         with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http_srv, socket.socket(socket.AF_UNIX) as listener:
-            http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+            http_thread = threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             http_thread.start()
             try:
                 url = f'http://127.0.0.1:{http_srv.server_port}/mcp'

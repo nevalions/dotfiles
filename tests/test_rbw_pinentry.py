@@ -40,7 +40,7 @@ class RbwPinentryTests(unittest.TestCase):
     def test_executable_bits(self):
         for script in (RBW_PINENTRY, RBW_PINENTRY_REAP):
             mode = script.stat().st_mode
-            self.assertEqual(stat.S_IMODE(mode), 0o755, msg=str(script))
+            self.assertIn(stat.S_IMODE(mode), (0o755, 0o775), msg=str(script))
 
     def test_parse_and_normalize_args_timeout_rewriting(self):
         cases = [

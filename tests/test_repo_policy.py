@@ -383,7 +383,7 @@ class TestCopyWorktreeIncludesRecursive(unittest.TestCase):
     def test_dotfiles_validation_manifest_includes_validate_pytest_and_node(self) -> None:
         pol = resolve_repo_policy(DOTFILES_ROOT)
         self.assertIn("python3 validate.py", pol.validation_commands)
-        self.assertTrue(any("pytest" in cmd for cmd in pol.validation_commands))
+        self.assertTrue(any("tests/run_python_tests.py" in cmd for cmd in pol.validation_commands))
         self.assertTrue(any("node --test" in cmd for cmd in pol.validation_commands))
 
 

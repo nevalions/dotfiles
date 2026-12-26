@@ -386,6 +386,7 @@
       "command(which)",
       "command(chmod +x)",
       "command(python3 validate.py)",
+      "command(python3 tests/run_python_tests.py)",
       "command(python3 -m unittest)",
       "command(python3 -m compileall)",
       "command(python3 -m pytest)",

@@ -1734,6 +1734,14 @@ def _is_sqlite_readonly_open_error(exc: sqlite3.OperationalError) -> bool:
     )
 
 
+_SQLITE_SYNCHRONOUS_MODES = frozenset({"OFF", "NORMAL", "FULL", "EXTRA"})
+
+
+def _sqlite_synchronous_mode() -> str:
+    raw = os.environ.get("FACTORY_SQLITE_SYNCHRONOUS", "").strip().upper()
+    return raw if raw in _SQLITE_SYNCHRONOUS_MODES else "FULL"
+
+
 class FactoryLedger:
     def __init__(self, db_path: Path | None = None, *, read_only: bool = False) -> None:
         self.db_path = db_path or DEFAULT_DB_PATH
@@ -1779,8 +1787,7 @@ class FactoryLedger:
         conn = sqlite3.connect(str(self.db_path), timeout=20.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=20000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute(f"PRAGMA synchronous={_sqlite_synchronous_mode()}")
         try:
             with conn:
                 yield conn
@@ -1789,6 +1796,7 @@ class FactoryLedger:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA_SQL)
             self._migrate_db(conn)
         try:
