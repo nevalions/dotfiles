@@ -16,11 +16,16 @@ from .beads import (
     select_semantic_dedupe_candidates,
 )
 from .controller import (
+    _short_sha_if_hex40,
     decision_target_agent,
     extract_recommended_option,
+    format_blocker_decision_card,
+    merge_blocker_card_fields,
     normalize_decision_text,
+    parse_blocker_card_fields,
     parse_decision_options,
     read_lane_blocker_context,
+    read_lane_blocker_fields,
 )
 from .dashboard import (
     PIPELINE_STAGES,
@@ -370,6 +375,93 @@ def _format_auto_deploy_pause_reason(reason: str) -> str:
     return reason
 
 
+def _flatten_evidence_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return normalize_decision_text(value)
+    if isinstance(value, list):
+        return "\n".join(f"- {normalize_decision_text(str(x))}" for x in value if normalize_decision_text(str(x)))
+    if isinstance(value, Mapping):
+        return "\n".join(
+            f"{str(k).strip()}: {normalize_decision_text(str(v))}"
+            for k, v in value.items()
+            if str(k).strip() and normalize_decision_text(str(v))
+        )
+    return normalize_decision_text(str(value))
+
+
+def _decision_card_meta(fields: Mapping[str, Any] | None) -> dict[str, str]:
+    data = fields if isinstance(fields, Mapping) else {}
+    return {
+        "pr_url": str(data.get("pr_url") or "").strip(),
+        "branch": str(data.get("branch") or "").strip(),
+        "sha": _short_sha_if_hex40(data.get("sha")),
+        "goal": str(data.get("goal") or "").strip(),
+        "risk": str(data.get("risk") or "").strip(),
+        "suggested_action": str(data.get("suggested_action") or "").strip(),
+        "evidence": _flatten_evidence_text(data.get("evidence")),
+    }
+
+
+def _enrich_blocker_alert_body(
+    body_text: str,
+    *,
+    disk_fields: Mapping[str, Any],
+    parsed_body: Mapping[str, Any],
+    parsed_opts: list[tuple[str, str]],
+    recommended: str,
+    lane: LaneRecord,
+) -> str:
+    missing = any(
+        disk_fields.get(k) and not parsed_body.get(k)
+        for k in ("goal", "pr_url", "branch", "sha", "evidence", "files_changed", "tests_run", "suggested_action", "risk")
+    )
+    if not missing and not (not parsed_opts and disk_fields.get("options")):
+        if not (not recommended and disk_fields.get("recommended")):
+            return body_text
+    merged_for_card = merge_blocker_card_fields(
+        parsed_body,
+        disk_fields,
+        {"branch": lane.branch, "sha": _short_sha_if_hex40(lane.base_sha)},
+    )
+    rebuilt = format_blocker_decision_card(merged_for_card, fallback_summary=lane.blocker_summary)
+    if not rebuilt:
+        return body_text
+    lead_lines: list[str] = []
+    rebuilt_low = rebuilt.lower()
+    for raw_line in body_text.splitlines():
+        s = raw_line.strip()
+        if not s:
+            if lead_lines:
+                break
+            continue
+        s_low = s.lower()
+        if s_low in ("blocked", "needs_user", "needs_ceo", "await_intake"):
+            continue
+        if s_low in rebuilt_low:
+            continue
+        if s_low == "options:" or parse_decision_options(s):
+            break
+        if s_low.startswith("recommended:"):
+            continue
+        if ":" in s and s.split(":", 1)[0].strip().lower() in (
+            "goal",
+            "stage",
+            "pr",
+            "branch",
+            "sha",
+            "risk",
+            "suggested action",
+            "evidence",
+        ):
+            continue
+        lead_lines.append(s)
+    if lead_lines:
+        return "\n".join(lead_lines) + "\n\n" + rebuilt
+    return rebuilt
+
+
 def build_pending_decisions(
     *,
     alerts: Sequence[AlertRecord],
@@ -421,15 +513,49 @@ def build_pending_decisions(
         if al.lane_id:
             covered_lanes.add(al.lane_id)
         body_text = normalize_decision_text(al.body or "")
+        disk_fields: dict[str, Any] = {}
+        if lane is not None and not lane.machine:
+            disk_fields = read_lane_blocker_fields(
+                lane.worktree_path,
+                fallback_summary=lane.blocker_summary,
+                branch=lane.branch,
+                base_sha=lane.base_sha,
+            )
+        parsed_opts = parse_decision_options(body_text)
+        recommended = extract_recommended_option(body_text)
+        parsed_body = parse_blocker_card_fields(body_text)
         if body_text.lower() in ("", "blocked", "needs_user", "needs_ceo", "await_intake") and lane is not None:
             enriched = read_lane_blocker_context(
                 None if lane.machine else lane.worktree_path,
                 fallback_summary=lane.blocker_summary,
+                branch=lane.branch,
+                base_sha=lane.base_sha,
             )
             if enriched:
                 body_text = enriched
-        parsed_opts = parse_decision_options(body_text)
-        recommended = extract_recommended_option(body_text)
+                parsed_opts = parse_decision_options(body_text)
+                recommended = extract_recommended_option(body_text)
+                parsed_body = parse_blocker_card_fields(body_text)
+        elif al.source == "blocker" and lane is not None and not lane.machine and disk_fields:
+            rebuilt = _enrich_blocker_alert_body(
+                body_text,
+                disk_fields=disk_fields,
+                parsed_body=parsed_body,
+                parsed_opts=parsed_opts,
+                recommended=recommended,
+                lane=lane,
+            )
+            if rebuilt != body_text:
+                body_text = rebuilt
+                parsed_opts = parse_decision_options(body_text)
+                recommended = extract_recommended_option(body_text)
+                parsed_body = parse_blocker_card_fields(body_text)
+        card_fields = merge_blocker_card_fields(
+            parsed_body,
+            disk_fields,
+            {"branch": lane.branch, "sha": _short_sha_if_hex40(lane.base_sha)} if lane is not None else None,
+        )
+        card_meta = _decision_card_meta(card_fields)
         parsed_ids, parsed_repo = extract_alert_bead_refs(al.body or "", title=al.title or "")
         eff_issue_id = (al.issue_id or (lane.issue_id if lane else "") or (parsed_ids[0] if parsed_ids else "")).strip()
         eff_repo = (al.repo or (lane.repo_name if lane else "") or parsed_repo or "").strip()
@@ -455,6 +581,7 @@ def build_pending_decisions(
                     "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
                     "recommended": recommended,
                     "recommended_key": _recommended_option_key(recommended, parsed_opts),
+                    **card_meta,
                     "created_at": al.created_at,
                 }
             )
@@ -550,6 +677,7 @@ def build_pending_decisions(
             "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
             "recommended": recommended,
             "recommended_key": _recommended_option_key(recommended, parsed_opts),
+            **_decision_card_meta(parse_blocker_card_fields(body_text)),
             "created_at": al.created_at,
         }
         non_lane_items.append(item)
@@ -567,12 +695,29 @@ def build_pending_decisions(
             continue
         if ln.status == "NEEDS_USER" and str(ln.failure_category or "").strip().lower() == "permission_blocked":
             continue
+        ln_disk_fields = (
+            {}
+            if ln.machine
+            else read_lane_blocker_fields(
+                ln.worktree_path,
+                fallback_summary=ln.blocker_summary,
+                branch=ln.branch,
+                base_sha=ln.base_sha,
+            )
+        )
         body_text = read_lane_blocker_context(
             None if ln.machine else ln.worktree_path,
             fallback_summary=ln.blocker_summary,
+            branch=ln.branch,
+            base_sha=ln.base_sha,
         ) or normalize_decision_text(ln.blocker_summary or "")
         parsed_opts = parse_decision_options(body_text)
         recommended = extract_recommended_option(body_text)
+        ln_card_fields = merge_blocker_card_fields(
+            ln_disk_fields,
+            parse_blocker_card_fields(body_text),
+            {"branch": ln.branch, "sha": _short_sha_if_hex40(ln.base_sha)},
+        )
         items.append(
             {
                 "target": ln.lane_id,
@@ -591,6 +736,7 @@ def build_pending_decisions(
                 "options": [{"key": k, "label": lbl} for k, lbl in parsed_opts],
                 "recommended": recommended,
                 "recommended_key": _recommended_option_key(recommended, parsed_opts),
+                **_decision_card_meta(ln_card_fields),
                 "created_at": ln.updated_at or ln.created_at,
             }
         )

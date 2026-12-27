@@ -180,6 +180,24 @@ class DecisionsTuiTests(unittest.TestCase):
         quit_flag, _ = handle_decisions_key(empty, "Q")
         self.assertTrue(quit_flag)
 
+    def test_risk_line_uses_warn_style_and_renders_structured_fields(self) -> None:
+        from lib.decisions_tui import _body_line_style
+
+        self.assertEqual(_body_line_style("Risk: Low - scoped change"), "warn")
+        self.assertEqual(_body_line_style("  risk: Medium"), "warn")
+        self.assertEqual(_body_line_style("Recommended: Option 1"), "accent")
+        item = _item(
+            1,
+            body="Goal: Unblock PR\nPR: https://git.butakov.su/org/repo/pulls/42\nBranch: factory/sc-6vp\nRisk: Low\nOptions:\n1) Yes\n2) No\nRecommended: Option 1",
+        )
+        state = DecisionsTuiState(remote_decisions=[item], remote_recent_decisions=[])
+        lines = render_decisions_tui_frame(state, 110, 30)
+        risk_lines = [ln for ln in lines if "Risk: Low" in ln.text]
+        self.assertTrue(risk_lines)
+        self.assertTrue(all(ln.style == "warn" for ln in risk_lines))
+        txt = "\n".join(ln.text for ln in lines)
+        self.assertIn("PR: https://git.butakov.su/org/repo/pulls/42", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

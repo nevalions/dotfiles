@@ -1581,6 +1581,7 @@ test("standalone factory-decisions mod: keyboard select/option/submit, release b
   assert.equal(decisionTargetId(alertItem), "al-9");
   assert.deepEqual(decisionBodyLines(alertItem.body), ["Options:", "1) Apply now", "2) Hold", "Recommended: Option 1"]);
   assert.equal(bodyLineTone("Hold: prod stage gated"), "warn");
+  assert.equal(bodyLineTone("Risk: Low"), "warn");
   assert.equal(bodyLineTone("recommended: Option 2"), "ok");
 
   const h = harness(snap, { spaces: [{ id: "bay-claw/ws-demo1", name: "demo-1", tabs: [] }] });

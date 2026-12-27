@@ -3654,6 +3654,418 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         self.assertEqual(packet["blocker"]["recommended"], "Option A")
         self.assertTrue((res.blocker_summary or "").startswith("done_blocker:"))
 
+    def test_blocker_card_compaction_formatting_and_truncation_safety(self) -> None:
+        from lib.controller import (
+            extract_blocker_card_fields,
+            format_blocker_decision_card,
+            parse_blocker_card_fields,
+            read_lane_blocker_context,
+        )
+
+        self.assertEqual(FactoryController._compact_blocker_inline(None), {})
+        full_sha = "a1b2c3d4e5f6" + "0" * 28
+        raw_blk = {
+            "stage": "deliver",
+            "goal": "Ship PR cleanly",
+            "decision": "Approve force-with-lease?",
+            "summary": "PR CI blocked on missing secret",
+            "reason": "PR CI blocked on missing secret",
+            "failure": "Job check failed",
+            "error": "401 Unauthorized",
+            "detail": "Token expired\\nline 2",
+            "context": "Nightly rollout paused",
+            "pr_url": "https://git.butakov.su/org/repo/pulls/42",
+            "branch": "factory/sc-6vp",
+            "sha": full_sha,
+            "head_sha": full_sha,
+            "commit_sha": full_sha,
+            "source_sha": full_sha,
+            "base_sha": "b" * 40,
+            "suggested_action": "Rotate token and retry CI",
+            "evidence": ["job 1 failed", "job 2 skipped", "log line 3", "log line 4", "log line 5", "log line 6", "log line 7"],
+            "files_changed": [f"src/f{i}.py" for i in range(10)],
+            "tests_run": [f"pytest test_{i}" for i in range(8)],
+            "options": [f"Choice {i}" for i in range(1, 11)],
+            "recommended": "Option 1",
+            "risk": "Low - scoped to CI token",
+            "needs_human": True,
+        }
+        compact = FactoryController._compact_blocker_inline(raw_blk)
+        for key in (
+            "stage",
+            "goal",
+            "decision",
+            "summary",
+            "reason",
+            "failure",
+            "error",
+            "detail",
+            "context",
+            "pr_url",
+            "branch",
+            "sha",
+            "head_sha",
+            "commit_sha",
+            "base_sha",
+            "suggested_action",
+            "evidence",
+            "tests_run",
+            "files_changed",
+            "options",
+            "recommended",
+            "risk",
+            "needs_human",
+        ):
+            self.assertIn(key, compact)
+        self.assertEqual(compact["files_changed_count"], 10)
+        self.assertEqual(len(compact["files_changed"]), 8)
+        self.assertEqual(compact["tests_run_count"], 8)
+        self.assertEqual(len(compact["tests_run"]), 6)
+        self.assertEqual(len(compact["options"]), 9)
+        self.assertEqual(len(compact["evidence"]), 6)
+        self.assertNotIn("\\n", compact["detail"])
+        self.assertTrue(compact["needs_human"])
+
+        wt = self.tmp_path / "wt-card"
+        fdir = wt / ".factory"
+        fdir.mkdir(parents=True, exist_ok=True)
+        write_json(
+            fdir / "blocker.json",
+            {
+                "goal": "Unblock release PR",
+                "summary": "Missing secret on worker",
+                "reason": "Missing secret on worker",
+                "evidence": "X" * 2500,
+                "suggested_action": "Grant token",
+                "options": ["Approve rotation", "Hold PR"],
+                "recommended": "Option 1",
+                "risk": "Low",
+            },
+        )
+        write_json(
+            fdir / "delivery.json",
+            {
+                "status": "pr_open",
+                "pr_url": "https://git.butakov.su/org/repo/pulls/99",
+                "branch": "factory/sc-6vp",
+                "source_sha": full_sha,
+            },
+        )
+        (fdir / "blocker.md").write_text("EXTRA " * 500, encoding="utf-8")
+
+        card = read_lane_blocker_context(wt, fallback_summary="blocked", branch="factory/fallback", base_sha="c" * 40)
+        self.assertNotIn("\\n", card)
+        self.assertEqual(card.count("Missing secret on worker"), 1)
+        self.assertIn("PR: https://git.butakov.su/org/repo/pulls/99", card)
+        self.assertIn("Branch: factory/sc-6vp", card)
+        self.assertIn(f"SHA: {full_sha[:12]}", card)
+        self.assertIn("Suggested action: Grant token", card)
+        self.assertIn("Options:\n1) Approve rotation\n2) Hold PR", card)
+        self.assertIn("Recommended: Option 1", card)
+        self.assertIn("Risk: Low", card)
+
+        parsed = parse_blocker_card_fields(card)
+        self.assertEqual(parsed["goal"], "Unblock release PR")
+        self.assertEqual(parsed["pr_url"], "https://git.butakov.su/org/repo/pulls/99")
+        self.assertEqual(parsed["branch"], "factory/sc-6vp")
+        self.assertEqual(parsed["sha"], full_sha[:12])
+        self.assertEqual(parsed["suggested_action"], "Grant token")
+        self.assertEqual(parsed["risk"], "Low")
+
+        list_card = format_blocker_decision_card(
+            extract_blocker_card_fields(
+                {
+                    "summary": "Check failed",
+                    "evidence": ["ci job timeout", "stderr line 2"],
+                    "options": ["Retry", "Close"],
+                }
+            )
+        )
+        self.assertIn("Evidence:\n  - ci job timeout\n  - stderr line 2", list_card)
+        self.assertEqual(parse_decision_options(list_card), [("1", "Retry"), ("2", "Close")])
+        self.assertEqual(parse_blocker_card_fields(list_card)["evidence"], ["ci job timeout", "stderr line 2"])
+
+        dict_card = format_blocker_decision_card(
+            extract_blocker_card_fields({"evidence": {"job": "build", "exit_code": "137"}})
+        )
+        self.assertIn("Evidence:\n  job: build\n  exit_code: 137", dict_card)
+        self.assertEqual(parse_blocker_card_fields(dict_card)["evidence"], {"job": "build", "exit_code": "137"})
+
+    def test_wake_ceo_and_stale_needs_ceo_emit_structured_blocker_cards(self) -> None:
+        repo = self.tmp_path / "demo-blk-card"
+        wt_dir = self.tmp_path / "wt-blk-card"
+        _init_git_repo(repo)
+        ledger = FactoryLedger(db_path=self.tmp_path / "blk-card.db")
+        herdr = HerdrClient(dry_run=False)
+        ctl = FactoryController(
+            ledger=ledger,
+            herdr=herdr,
+            prompts_dir=PROMPTS_DIR,
+            fleet_config=FleetConfig(role="master"),
+            dry_run=False,
+        )
+
+        with mock.patch.object(herdr, "is_inside_herdr", return_value=False):
+            local_lane = ctl.spawn(repo, "sc-1", title="Local blocker", worktree_base_dir=wt_dir, use_herdr_worktree=False)
+        local_fdir = Path(local_lane.worktree_path) / ".factory"
+        local_fdir.mkdir(parents=True, exist_ok=True)
+        write_json(
+            local_fdir / "delivery.json",
+            {
+                "status": "pr_open",
+                "pr_url": "https://git.butakov.su/org/repo/pulls/7",
+                "source_sha": "d" * 40,
+            },
+        )
+        write_json(
+            local_fdir / "blocker.json",
+            {
+                "goal": "Merge PR #7",
+                "failure": "Needs human approval",
+                "suggested_action": "Approve PR #7",
+                "evidence": ["Check passed", "Needs sign-off"],
+                "options": ["Approve", "Hold"],
+                "recommended": "Option 1",
+                "risk": "Low",
+                "needs_human": True,
+            },
+        )
+        pkt_local = {
+            "event": "BLOCKED",
+            "lane_id": local_lane.lane_id,
+            "stage": "deliver",
+            "failure": "Needs human approval",
+            "blocker": FactoryController._compact_blocker_inline(json.loads((local_fdir / "blocker.json").read_text())),
+            "needs_human": True,
+        }
+        with mock.patch.object(herdr, "agent_prompt"), mock.patch.object(herdr, "notification_show"):
+            ctl._wake_ceo(local_lane, "block:deliver:sc-1", pkt_local, notify_user=True)
+        local_alerts = ledger.list_alerts(open_only=True, lane_id=local_lane.lane_id)
+        self.assertEqual(len(local_alerts), 1)
+        al_local = local_alerts[0]
+        self.assertEqual(al_local.issue_id, "sc-1")
+        self.assertEqual(al_local.repo, local_lane.repo_name)
+        self.assertEqual(al_local.repo_path, local_lane.repo_root)
+        self.assertIn("PR: https://git.butakov.su/org/repo/pulls/7", al_local.body)
+        self.assertIn("Goal: Merge PR #7", al_local.body)
+        self.assertIn("Recommended: Option 1", al_local.body)
+        self.assertIn("Risk: Low", al_local.body)
+
+        # Existing ceo_notify alert must not be overwritten.
+        ledger.open_alert("Rich CEO", body="Existing rich alert", lane_id=local_lane.lane_id, source="ceo_notify")
+        with mock.patch.object(herdr, "agent_prompt"), mock.patch.object(herdr, "notification_show"):
+            ctl._wake_ceo(local_lane, "block:deliver:sc-1-b", pkt_local, notify_user=True)
+        self.assertEqual(len(ledger.list_alerts(open_only=True, lane_id=local_lane.lane_id)), 1)
+
+        from dataclasses import replace as dc_replace
+
+        # Remote worker lane: relies solely on packet["blocker"] + top-level packet fields.
+        remote_lane_db = ledger.create_lane(
+            lane_id="stream-controller-sc-6vp",
+            issue_id="sc-6vp",
+            repo_root="/remote/stream-controller",
+            repo_name="stream-controller",
+            worktree_path="/remote/wt/sc-6vp",
+            branch="factory/sc-6vp",
+            base_branch="main",
+            base_sha="e" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        remote_lane = dc_replace(remote_lane_db, machine="archlinux")
+        remote_pkt = {
+            "event": "BLOCKED",
+            "lane_id": remote_lane.lane_id,
+            "stage": "deliver",
+            "branch": "factory/sc-6vp",
+            "sha": "f" * 40,
+            "pr_url": "https://git.butakov.su/org/sc/pulls/12",
+            "blocker": {
+                "goal": "Rollout v2",
+                "summary": "Canary stalled",
+                "suggested_action": "Rollback or override",
+                "evidence": {"pod": "CrashLoopBackOff"},
+                "options": ["Rollback", "Wait"],
+                "recommended": "Option 1",
+                "risk": "Medium",
+            },
+            "needs_human": True,
+        }
+        with mock.patch.object(herdr, "agent_prompt"), mock.patch.object(herdr, "notification_show"):
+            ctl._wake_ceo(remote_lane, "block:deliver:sc-6vp", remote_pkt, notify_user=True)
+        rem_alerts = ledger.list_alerts(open_only=True, lane_id=remote_lane.lane_id)
+        self.assertEqual(len(rem_alerts), 1)
+        al_rem = rem_alerts[0]
+        self.assertEqual(al_rem.machine, "archlinux")
+        self.assertEqual(al_rem.issue_id, "sc-6vp")
+        self.assertEqual(al_rem.repo, "stream-controller")
+        self.assertIn("PR: https://git.butakov.su/org/sc/pulls/12", al_rem.body)
+        self.assertIn("Goal: Rollout v2", al_rem.body)
+        self.assertIn("Suggested action: Rollback or override", al_rem.body)
+        self.assertIn("pod: CrashLoopBackOff", al_rem.body)
+        self.assertIn("Recommended: Option 1", al_rem.body)
+        self.assertIn("Risk: Medium", al_rem.body)
+
+        # _maybe_retry_stale_needs_ceo enriches remote lane from latest ceo_wake event packet.
+        ledger.resolve_alerts(alert_id=al_rem.alert_id)
+        remote_lane = dc_replace(
+            ledger.update_lane(
+                remote_lane.lane_id,
+                status="NEEDS_CEO",
+                last_ceo_wake_key="block:deliver:sc-6vp",
+                last_ceo_wake_at=time.time() - 600.0,
+                ceo_wake_retries=2,
+                ceo_wake_pending=0,
+            ),
+            machine="archlinux",
+        )
+        with mock.patch.dict(os.environ, {"FACTORY_NEEDS_CEO_RETRY_SECONDS": "10", "FACTORY_NEEDS_CEO_MAX_RETRIES": "2"}):
+            with mock.patch.object(herdr, "notification_show"):
+                ctl._maybe_retry_stale_needs_ceo(remote_lane, ceo_status="done")
+        esc_alerts = ledger.list_alerts(open_only=True, lane_id=remote_lane.lane_id)
+        self.assertEqual(len(esc_alerts), 1)
+        self.assertEqual(esc_alerts[0].machine, "archlinux")
+        self.assertIn("NEEDS_CEO unhandled", esc_alerts[0].body)
+        self.assertIn("PR: https://git.butakov.su/org/sc/pulls/12", esc_alerts[0].body)
+        self.assertIn("Risk: Medium", esc_alerts[0].body)
+
+    def test_build_pending_decisions_upgrades_short_blocker_and_decide_cli_prints_meta(self) -> None:
+        import contextlib
+        import io
+        from lib.hq_snapshot import build_pending_decisions
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "dec-meta.db")
+        wt = self.tmp_path / "wt-short"
+        fdir = wt / ".factory"
+        fdir.mkdir(parents=True, exist_ok=True)
+        write_json(
+            fdir / "delivery.json",
+            {"status": "pr_open", "pr_url": "https://git.butakov.su/org/repo/pulls/55", "source_sha": "1" * 40},
+        )
+        write_json(
+            fdir / "blocker.json",
+            {
+                "goal": "Ship feature",
+                "summary": "Awaiting manual check",
+                "evidence": ["Smoke test pending"],
+                "suggested_action": "Verify staging",
+                "options": ["Proceed", "Abort"],
+                "recommended": "Option 1",
+                "risk": "Low",
+            },
+        )
+        lane = ledger.create_lane(
+            lane_id="demo-short",
+            issue_id="d-55",
+            repo_root="/r/demo",
+            repo_name="demo",
+            worktree_path=str(wt),
+            branch="factory/d-55",
+            base_branch="main",
+            base_sha="2" * 40,
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=2,
+            builder_model="m",
+        )
+        ledger.open_alert(
+            "NEEDS_CEO unhandled: demo-short",
+            body="Lane demo-short (deliver) stayed in NEEDS_CEO unhandled for 12m after 2 CEO wake retries.",
+            lane_id=lane.lane_id,
+            source="blocker",
+        )
+        from dataclasses import replace as dc_replace
+
+        rem_lane = dc_replace(
+            ledger.create_lane(
+                lane_id="rem-1",
+                issue_id="r-1",
+                repo_root="/r/rem",
+                repo_name="rem",
+                worktree_path="/remote/wt/rem-1",
+                branch="factory/r-1",
+                base_branch="main",
+                base_sha="3" * 40,
+                delivery_mode="deliver",
+                delivery_style="pr_ci",
+                lane_count=2,
+                builder_model="m",
+            ),
+            machine="archlinux",
+        )
+        ledger.open_alert(
+            "Factory decision needed: rem-1",
+            body="Goal: Remote ship\nPR: https://git.butakov.su/org/rem/pulls/9\nBranch: factory/r-1\nSHA: 333333333333\nEvidence: CI green\nSuggested action: Merge PR\nOptions:\n1) Merge\n2) Hold\nRecommended: Option 1\nRisk: Low",
+            lane_id=rem_lane.lane_id,
+            source="blocker",
+            machine="archlinux",
+        )
+
+        decisions = build_pending_decisions(alerts=ledger.list_alerts(open_only=True), lanes=[lane, rem_lane])
+        by_lane = {d["lane_id"]: d for d in decisions}
+        short_item = by_lane["demo-short"]
+        self.assertIn("NEEDS_CEO unhandled for 12m", short_item["body"])
+        self.assertIn("PR: https://git.butakov.su/org/repo/pulls/55", short_item["body"])
+        self.assertEqual(short_item["pr_url"], "https://git.butakov.su/org/repo/pulls/55")
+        self.assertEqual(short_item["goal"], "Ship feature")
+        self.assertEqual(short_item["risk"], "Low")
+        self.assertEqual(short_item["suggested_action"], "Verify staging")
+        self.assertIn("Smoke test pending", short_item["evidence"])
+        self.assertEqual([o["key"] for o in short_item["options"]], ["1", "2"])
+
+        rem_item = by_lane["rem-1"]
+        self.assertEqual(rem_item["pr_url"], "https://git.butakov.su/org/rem/pulls/9")
+        self.assertEqual(rem_item["goal"], "Remote ship")
+        self.assertEqual(rem_item["risk"], "Low")
+        self.assertEqual(rem_item["suggested_action"], "Merge PR")
+        self.assertEqual(rem_item["evidence"], "CI green")
+
+        cli = _load_cli_module()
+        buf_dup = io.StringIO()
+        with contextlib.redirect_stdout(buf_dup):
+            cli._print_decision_card(rem_item)
+        out_dup = buf_dup.getvalue()
+        self.assertEqual(out_dup.count("PR: https://git.butakov.su/org/rem/pulls/9"), 1)
+        self.assertEqual(out_dup.count("Goal: Remote ship"), 1)
+
+        buf_extra = io.StringIO()
+        with contextlib.redirect_stdout(buf_extra):
+            cli._print_decision_card(
+                {
+                    "alert_id": "al-x",
+                    "title": "Minimal body",
+                    "body": "Approve deployment?",
+                    "goal": "Ship v3",
+                    "pr_url": "https://git.butakov.su/org/rem/pulls/10",
+                    "risk": "Low",
+                    "suggested_action": "Merge",
+                    "evidence": "All checks green",
+                    "options": [],
+                }
+            )
+        out_extra = buf_extra.getvalue()
+        self.assertIn("Goal: Ship v3", out_extra)
+        self.assertIn("PR: https://git.butakov.su/org/rem/pulls/10", out_extra)
+        self.assertIn("Risk: Low", out_extra)
+        self.assertIn("Suggested action: Merge", out_extra)
+        self.assertIn("Evidence: All checks green", out_extra)
+
+        args = cli.build_parser().parse_args(["decide", "--list", "--json"])
+        buf_json = io.StringIO()
+        with (
+            mock.patch.object(cli, "FactoryLedger", return_value=ledger),
+            mock.patch.object(cli.FactoryController, "list_pending_decisions", return_value=decisions),
+            contextlib.redirect_stdout(buf_json),
+        ):
+            rc = cli.cmd_decide(args)
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf_json.getvalue())
+        json_short = next(d for d in payload["decisions"] if d["lane_id"] == "demo-short")
+        self.assertEqual(json_short["pr_url"], "https://git.butakov.su/org/repo/pulls/55")
+        self.assertEqual(json_short["risk"], "Low")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5429,7 +5429,7 @@ export default class FactoryHq extends View {
                 bodyLines.map((ln) => {
                   const trimmed = ln.trim();
                   const isRec = /^recommended\s*:/i.test(trimmed);
-                  const isWarn = /^(auto-deploy paused|hold|risk flags)\s*:/i.test(trimmed);
+                  const isWarn = /^(auto-deploy paused|hold|risk flags|risk)\s*:/i.test(trimmed);
                   return div()
                     .text_size(12)
                     .text_color(isRec ? c.ok : isWarn ? c.warn : t.foreground)

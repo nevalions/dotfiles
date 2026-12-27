@@ -1103,53 +1103,504 @@ def decision_target_agent(source: str | None, lane_id: str | None = None) -> str
     return "ceo"
 
 
-def read_lane_blocker_context(worktree_path: str | Path | None, *, fallback_summary: str | None = None) -> str:
-    """Assemble human-readable blocker context and options from a local lane worktree."""
-    parts: list[str] = []
+_BLOCKER_SENTINEL_VALUES: frozenset[str] = frozenset({"blocked", "needs_user", "needs_ceo", "await_intake"})
+_BLOCKER_DELIVERY_NARRATIVE_STATUSES: frozenset[str] = frozenset(
+    {"blocked", "failed", "error", "needs_user", "ci_failed", "ci_timeout"}
+)
+_BLOCKER_SHA_KEYS: tuple[str, ...] = (
+    "sha",
+    "head_sha",
+    "commit_sha",
+    "source_sha",
+    "merge_commit_sha",
+    "remote_sha",
+    "base_sha",
+)
+_BLOCKER_DELIVERY_SHA_KEYS: tuple[str, ...] = (
+    "source_sha",
+    "commit_sha",
+    "merge_commit_sha",
+    "remote_sha",
+)
+_BLOCKER_NARRATIVE_SPECS: tuple[tuple[str, str], ...] = (
+    ("decision", "Decision"),
+    ("failure", "Failure"),
+    ("reason", "Reason"),
+    ("error", "Error"),
+    ("summary", "Summary"),
+    ("blocker_summary", "Summary"),
+    ("detail", "Detail"),
+    ("context", "Context"),
+)
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_CARD_HEADER_RE = re.compile(
+    r"^\s*(goal|stage|decision|failure|reason|error|summary|detail|context|pr|branch|sha|evidence|files changed|tests run|suggested action|options|recommended|risk|questions)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+_EVIDENCE_DICT_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/ ]{1,40}$")
 
-    def _add(txt: str | None) -> None:
-        val = normalize_decision_text(txt)
-        if not val or val.lower() in ("blocked", "needs_user", "needs_ceo", "await_intake"):
+
+def _truncate_text(text: str, max_len: int) -> str:
+    if max_len <= 0 or len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def _short_sha_if_hex40(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if _HEX40_RE.match(s):
+        return s[:12]
+    return s
+
+
+def _compact_evidence_value(
+    value: Any,
+    *,
+    max_items: int = 6,
+    max_item_len: int = 200,
+    max_str_len: int = 800,
+) -> str | list[str] | dict[str, str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = normalize_decision_text(value)
+        if not cleaned:
+            return None
+        return _truncate_text(cleaned, max_str_len)
+    if isinstance(value, list):
+        items: list[str] = []
+        for raw in value:
+            if len(items) >= max_items:
+                break
+            if isinstance(raw, (dict, list)):
+                s = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+            else:
+                s = str(raw if raw is not None else "")
+            cleaned = " ".join(normalize_decision_text(s).splitlines()).strip()
+            if not cleaned:
+                continue
+            items.append(_truncate_text(cleaned, max_item_len))
+        return items or None
+    if isinstance(value, Mapping):
+        out: dict[str, str] = {}
+        for k, v in value.items():
+            if len(out) >= max_items:
+                break
+            ks = str(k).strip()
+            if not ks:
+                continue
+            if isinstance(v, (dict, list)):
+                vs_raw = json.dumps(v, ensure_ascii=False, sort_keys=True)
+            else:
+                vs_raw = str(v if v is not None else "")
+            vs = " ".join(normalize_decision_text(vs_raw).splitlines()).strip()
+            if not vs:
+                continue
+            out[ks] = _truncate_text(vs, max_item_len)
+        return out or None
+    cleaned = normalize_decision_text(str(value))
+    return _truncate_text(cleaned, max_str_len) if cleaned else None
+
+
+def extract_blocker_card_fields(
+    data: Mapping[str, Any] | None,
+    *,
+    fallback_branch: str | None = None,
+    fallback_sha: str | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(data, Mapping):
+        for key in ("goal", "stage", "pr_url", "branch", "suggested_action", "recommended", "risk"):
+            raw = data.get(key)
+            if raw is None or isinstance(raw, (dict, list, bool)):
+                continue
+            val = normalize_decision_text(str(raw))
+            if val:
+                out[key] = val
+        for key in ("decision", "summary", "reason", "failure", "error", "detail", "context", "blocker_summary"):
+            raw = data.get(key)
+            if raw is None or isinstance(raw, (dict, list, bool)):
+                continue
+            val = normalize_decision_text(str(raw))
+            if val and val.lower() not in _BLOCKER_SENTINEL_VALUES:
+                out[key] = val
+        for sha_key in _BLOCKER_SHA_KEYS:
+            raw = data.get(sha_key)
+            if raw is None or isinstance(raw, (dict, list, bool)):
+                continue
+            sha = _short_sha_if_hex40(raw)
+            if sha:
+                out["sha"] = sha
+                break
+        ev = _compact_evidence_value(data.get("evidence"))
+        if ev:
+            out["evidence"] = ev
+        files = data.get("files_changed")
+        if isinstance(files, list):
+            cleaned_files = [str(x).strip() for x in files if str(x).strip()]
+            if cleaned_files:
+                out["files_changed"] = cleaned_files
+        tests = data.get("tests_run")
+        if isinstance(tests, list):
+            cleaned_tests = [
+                " ".join(normalize_decision_text(str(x)).splitlines()).strip()
+                for x in tests
+                if normalize_decision_text(str(x))
+            ]
+            if cleaned_tests:
+                out["tests_run"] = cleaned_tests
+        opts = data.get("options")
+        if isinstance(opts, list):
+            cleaned_opts = [
+                normalize_decision_text(str(x))
+                for x in opts
+                if normalize_decision_text(str(x))
+            ]
+            if cleaned_opts:
+                out["options"] = cleaned_opts
+    if "branch" not in out:
+        fb_branch = str(fallback_branch or "").strip()
+        if fb_branch:
+            out["branch"] = fb_branch
+    if "sha" not in out:
+        fb_sha = _short_sha_if_hex40(fallback_sha)
+        if fb_sha:
+            out["sha"] = fb_sha
+    return out
+
+
+def merge_blocker_card_fields(*sources: Mapping[str, Any] | None) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for src in sources:
+        if not isinstance(src, Mapping):
+            continue
+        for key, val in src.items():
+            if val is None or val == "" or val == [] or val == {}:
+                continue
+            if key not in merged:
+                merged[key] = val
+    return merged
+
+
+def _format_evidence_block(value: Any) -> str:
+    ev = _compact_evidence_value(value)
+    if not ev:
+        return ""
+    if isinstance(ev, str):
+        if "\n" not in ev and len(ev) <= 120:
+            return f"Evidence: {ev}"
+        return "Evidence:\n" + "\n".join(f"  {ln}" for ln in ev.splitlines())
+    if isinstance(ev, list):
+        return "Evidence:\n" + "\n".join(f"  - {item}" for item in ev)
+    if isinstance(ev, Mapping):
+        return "Evidence:\n" + "\n".join(f"  {k}: {v}" for k, v in ev.items())
+    return f"Evidence: {ev}"
+
+
+def format_blocker_decision_card(
+    fields: Mapping[str, Any] | None,
+    *,
+    fallback_summary: str | None = None,
+    extra_sections: Sequence[str] = (),
+) -> str:
+    data = fields if isinstance(fields, Mapping) else {}
+    sections: list[str] = []
+
+    head_lines: list[str] = []
+    goal = normalize_decision_text(str(data.get("goal") or ""))
+    if goal:
+        head_lines.append(f"Goal: {goal}")
+    stage = normalize_decision_text(str(data.get("stage") or ""))
+    if stage:
+        head_lines.append(f"Stage: {stage}")
+
+    seen_narrative: set[str] = set()
+    for key, label in _BLOCKER_NARRATIVE_SPECS:
+        val = normalize_decision_text(str(data.get(key) or ""))
+        if not val or val.lower() in _BLOCKER_SENTINEL_VALUES:
+            continue
+        norm_key = " ".join(val.split()).lower()
+        if norm_key in seen_narrative:
+            continue
+        seen_narrative.add(norm_key)
+        head_lines.append(f"{label}: {val}")
+
+    fb = normalize_decision_text(fallback_summary or "")
+    if fb and fb.lower() not in _BLOCKER_SENTINEL_VALUES:
+        norm_fb = " ".join(fb.split()).lower()
+        if norm_fb not in seen_narrative:
+            seen_narrative.add(norm_fb)
+            head_lines.append(f"Summary: {fb}")
+
+    if head_lines:
+        sections.append("\n".join(head_lines))
+
+    ref_lines: list[str] = []
+    pr_url = normalize_decision_text(str(data.get("pr_url") or ""))
+    if pr_url:
+        ref_lines.append(f"PR: {pr_url}")
+    branch = normalize_decision_text(str(data.get("branch") or ""))
+    if branch:
+        ref_lines.append(f"Branch: {branch}")
+    sha = _short_sha_if_hex40(data.get("sha"))
+    if sha:
+        ref_lines.append(f"SHA: {sha}")
+    if ref_lines:
+        sections.append("\n".join(ref_lines))
+
+    ev_block = _format_evidence_block(data.get("evidence"))
+    if ev_block:
+        sections.append(ev_block)
+
+    files = data.get("files_changed")
+    if isinstance(files, list):
+        clean_files = [str(x).strip() for x in files if str(x).strip()]
+        if clean_files:
+            file_lines = [f"  - {p}" for p in clean_files[:8]]
+            if len(clean_files) > 8:
+                file_lines.append(f"  (+{len(clean_files) - 8} more)")
+            sections.append("Files changed:\n" + "\n".join(file_lines))
+
+    tests = data.get("tests_run")
+    if isinstance(tests, list):
+        clean_tests = [
+            " ".join(normalize_decision_text(str(x)).splitlines()).strip()
+            for x in tests
+            if normalize_decision_text(str(x))
+        ]
+        if clean_tests:
+            test_lines = [f"  - {t}" for t in clean_tests[:6]]
+            if len(clean_tests) > 6:
+                test_lines.append(f"  (+{len(clean_tests) - 6} more)")
+            sections.append("Tests run:\n" + "\n".join(test_lines))
+
+    suggested = normalize_decision_text(str(data.get("suggested_action") or ""))
+    if suggested:
+        sections.append(f"Suggested action: {suggested}")
+
+    for raw_sec in extra_sections:
+        sec = normalize_decision_text(raw_sec)
+        if not sec or sec.lower() in _BLOCKER_SENTINEL_VALUES:
+            continue
+        if sec not in "\n\n".join(sections):
+            sections.append(sec)
+
+    raw_opts = data.get("options")
+    if isinstance(raw_opts, list) and raw_opts:
+        opt_lines = [
+            f"{i + 1}) {normalize_decision_text(str(o))}"
+            for i, o in enumerate(raw_opts)
+            if normalize_decision_text(str(o))
+        ]
+        if opt_lines:
+            sections.append("Options:\n" + "\n".join(opt_lines))
+
+    tail_lines: list[str] = []
+    rec = normalize_decision_text(str(data.get("recommended") or ""))
+    if rec:
+        tail_lines.append(f"Recommended: {rec}")
+    risk = normalize_decision_text(str(data.get("risk") or ""))
+    if risk:
+        tail_lines.append(f"Risk: {risk}")
+    if tail_lines:
+        sections.append("\n".join(tail_lines))
+
+    return "\n\n".join(sections).strip()
+
+
+def parse_blocker_card_fields(text: str | None) -> dict[str, Any]:
+    cleaned = normalize_decision_text(text)
+    if not cleaned:
+        return {}
+    out: dict[str, Any] = {}
+    block_key: str | None = None
+    block_lines: list[str] = []
+
+    def _flush_block() -> None:
+        nonlocal block_key, block_lines
+        if not block_key or not block_lines:
+            block_key = None
+            block_lines = []
             return
-        if val not in parts:
-            parts.append(val)
+        if block_key == "evidence":
+            if all(ln.startswith(("- ", "* ", "• ")) for ln in block_lines):
+                out["evidence"] = [ln[2:].strip() for ln in block_lines if ln[2:].strip()]
+            else:
+                parsed_dict: dict[str, str] = {}
+                all_kv = True
+                for ln in block_lines:
+                    if ":" not in ln or ln.startswith(("http://", "https://")):
+                        all_kv = False
+                        break
+                    k, v = ln.split(":", 1)
+                    ks = k.strip()
+                    vs = v.strip()
+                    if not ks or not vs or not _EVIDENCE_DICT_KEY_RE.match(ks):
+                        all_kv = False
+                        break
+                    parsed_dict[ks] = vs
+                out["evidence"] = parsed_dict if (all_kv and parsed_dict) else "\n".join(block_lines)
+        elif block_key in ("files_changed", "tests_run"):
+            items = [
+                (ln[2:].strip() if ln.startswith(("- ", "* ", "• ")) else ln.strip())
+                for ln in block_lines
+            ]
+            items = [it for it in items if it and not (it.startswith("(+") and it.endswith(" more)"))]
+            if items:
+                out[block_key] = items
+        block_key = None
+        block_lines = []
 
-    _add(fallback_summary)
+    for raw_line in cleaned.splitlines():
+        if not raw_line.strip():
+            _flush_block()
+            continue
+        m = _CARD_HEADER_RE.match(raw_line)
+        if m and not raw_line.startswith((" ", "\t")):
+            _flush_block()
+            hdr = m.group(1).strip().lower()
+            val = m.group(2).strip()
+            if hdr == "evidence":
+                if val:
+                    out["evidence"] = val
+                else:
+                    block_key = "evidence"
+            elif hdr == "files changed":
+                block_key = "files_changed"
+            elif hdr == "tests run":
+                block_key = "tests_run"
+            elif hdr == "pr" and val:
+                out["pr_url"] = val
+            elif hdr == "sha" and val:
+                out["sha"] = _short_sha_if_hex40(val)
+            elif hdr == "suggested action" and val:
+                out["suggested_action"] = val
+            elif hdr in ("goal", "stage", "branch", "risk", "recommended") and val:
+                out[hdr] = val
+            continue
+        if block_key is not None:
+            if raw_line.startswith((" ", "\t")) or raw_line.lstrip().startswith(("- ", "* ", "• ")):
+                stripped = raw_line.strip()
+                if stripped:
+                    block_lines.append(stripped)
+            else:
+                _flush_block()
+    _flush_block()
+    return out
+
+
+def _read_delivery_blocker_fields(fdir: Path) -> dict[str, Any]:
+    deliv = read_json(fdir / "delivery.json")
+    if not isinstance(deliv, dict):
+        return {}
+    out: dict[str, Any] = {}
+    pr_url = normalize_decision_text(str(deliv.get("pr_url") or ""))
+    if pr_url:
+        out["pr_url"] = pr_url
+    branch = normalize_decision_text(str(deliv.get("branch") or ""))
+    if branch:
+        out["branch"] = branch
+    for sha_key in _BLOCKER_DELIVERY_SHA_KEYS:
+        sha = _short_sha_if_hex40(deliv.get(sha_key))
+        if sha:
+            out["sha"] = sha
+            break
+    status = str(deliv.get("status") or "").lower()
+    if status in _BLOCKER_DELIVERY_NARRATIVE_STATUSES:
+        for key in ("summary", "reason", "error", "detail"):
+            raw = deliv.get(key)
+            if raw is None or isinstance(raw, (dict, list, bool)):
+                continue
+            val = normalize_decision_text(str(raw))
+            if val and val.lower() not in _BLOCKER_SENTINEL_VALUES:
+                out[key] = val
+        raw_blk = deliv.get("blocker")
+        if raw_blk is not None and not isinstance(raw_blk, (dict, list, bool)):
+            val = normalize_decision_text(str(raw_blk))
+            if val and val.lower() not in _BLOCKER_SENTINEL_VALUES and "failure" not in out:
+                out["failure"] = val
+    return out
+
+
+def _read_lane_extra_sections(worktree_path: str | Path | None) -> list[str]:
+    if not worktree_path:
+        return []
+    fdir = Path(worktree_path) / FACTORY_DIR_NAME
+    if not fdir.is_dir():
+        return []
+    out: list[str] = []
+    for fname in ("blocker.md", "intake_questions.md"):
+        p = fdir / fname
+        try:
+            if p.exists():
+                txt = normalize_decision_text(p.read_text(encoding="utf-8", errors="replace")[:1200])
+                if txt and txt.lower() not in _BLOCKER_SENTINEL_VALUES:
+                    out.append(txt)
+        except Exception:
+            pass
+    iq = read_json(fdir / "intake_questions.json")
+    if isinstance(iq, dict) and isinstance(iq.get("questions"), list) and iq["questions"]:
+        q_lines = [f"{i + 1}) {normalize_decision_text(str(q))}" for i, q in enumerate(iq["questions"]) if normalize_decision_text(str(q))]
+        if q_lines:
+            out.append("Questions:\n" + "\n".join(q_lines))
+    return out
+
+
+def read_lane_blocker_fields(
+    worktree_path: str | Path | None,
+    *,
+    fallback_summary: str | None = None,
+    branch: str | None = None,
+    base_sha: str | None = None,
+) -> dict[str, Any]:
+    blk_fields: dict[str, Any] = {}
+    deliv_fields: dict[str, Any] = {}
     if worktree_path:
         fdir = Path(worktree_path) / FACTORY_DIR_NAME
         if fdir.is_dir():
             blk = read_json(fdir / "blocker.json")
             if isinstance(blk, dict):
-                for key in ("decision", "summary", "reason", "failure", "error", "detail", "context"):
-                    if blk.get(key):
-                        _add(str(blk[key]))
-                raw_opts = blk.get("options")
-                if isinstance(raw_opts, list) and raw_opts:
-                    opt_lines = [f"{i + 1}) {o}" for i, o in enumerate(raw_opts) if str(o).strip()]
-                    if opt_lines:
-                        _add("Options:\n" + "\n".join(opt_lines))
-                if blk.get("recommended"):
-                    _add(f"Recommended: {blk['recommended']}")
-            for fname in ("blocker.md", "intake_questions.md"):
-                p = fdir / fname
-                try:
-                    if p.exists():
-                        _add(p.read_text(encoding="utf-8", errors="replace")[:2000])
-                except Exception:
-                    pass
-            iq = read_json(fdir / "intake_questions.json")
-            if isinstance(iq, dict) and isinstance(iq.get("questions"), list) and iq["questions"]:
-                q_lines = [f"{i + 1}) {q}" for i, q in enumerate(iq["questions"]) if str(q).strip()]
-                if q_lines:
-                    _add("Questions:\n" + "\n".join(q_lines))
-            deliv = read_json(fdir / "delivery.json")
-            if isinstance(deliv, dict) and str(deliv.get("status") or "").lower() in ("blocked", "failed", "error", "needs_user"):
-                for key in ("summary", "reason", "error", "detail", "blocker"):
-                    if deliv.get(key):
-                        _add(str(deliv[key]))
-                if deliv.get("pr_url"):
-                    _add(f"PR: {deliv['pr_url']}")
-    return "\n\n".join(parts).strip()
+                blk_fields = extract_blocker_card_fields(blk)
+            deliv_fields = _read_delivery_blocker_fields(fdir)
+    fb_fields: dict[str, Any] = {}
+    fb = normalize_decision_text(fallback_summary or "")
+    if fb and fb.lower() not in _BLOCKER_SENTINEL_VALUES:
+        fb_fields["summary"] = fb
+    if branch and str(branch).strip():
+        fb_fields["branch"] = str(branch).strip()
+    fb_sha = _short_sha_if_hex40(base_sha)
+    if fb_sha:
+        fb_fields["sha"] = fb_sha
+    return merge_blocker_card_fields(blk_fields, deliv_fields, fb_fields)
+
+
+def read_lane_blocker_context(
+    worktree_path: str | Path | None,
+    *,
+    fallback_summary: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+    branch: str | None = None,
+    base_sha: str | None = None,
+) -> str:
+    """Assemble human-readable blocker context and options from a local lane worktree."""
+    extra_fields = extract_blocker_card_fields(extra) if isinstance(extra, Mapping) else {}
+    disk_fields = read_lane_blocker_fields(
+        worktree_path,
+        fallback_summary=fallback_summary,
+        branch=branch,
+        base_sha=base_sha,
+    )
+    merged = merge_blocker_card_fields(extra_fields, disk_fields)
+    extra_sections = _read_lane_extra_sections(worktree_path)
+    return format_blocker_decision_card(
+        merged,
+        fallback_summary=fallback_summary,
+        extra_sections=extra_sections,
+    )
 
 
 def _excerpt_hash(excerpt: str) -> str:
@@ -2323,18 +2774,61 @@ class FactoryController:
         if not isinstance(blocker, Mapping):
             return {}
         out: dict[str, Any] = {}
-        for key, limit in (("goal", 160), ("reason", 400), ("failure", 300), ("recommended", 240), ("risk", 200)):
+        limits = (
+            ("stage", 32),
+            ("goal", 240),
+            ("decision", 300),
+            ("summary", 400),
+            ("reason", 400),
+            ("failure", 400),
+            ("error", 300),
+            ("detail", 400),
+            ("context", 400),
+            ("pr_url", 240),
+            ("branch", 120),
+            ("sha", 64),
+            ("head_sha", 64),
+            ("commit_sha", 64),
+            ("source_sha", 64),
+            ("base_sha", 64),
+            ("suggested_action", 300),
+            ("recommended", 240),
+            ("risk", 240),
+        )
+        for key, limit in limits:
             val = blocker.get(key)
-            if isinstance(val, str) and val.strip():
-                out[key] = val.strip()[:limit]
+            if isinstance(val, str):
+                cleaned = normalize_decision_text(val)
+                if cleaned:
+                    out[key] = cleaned[:limit]
+        if isinstance(blocker.get("needs_human"), bool):
+            out["needs_human"] = blocker["needs_human"]
+        ev = _compact_evidence_value(blocker.get("evidence"))
+        if ev:
+            out["evidence"] = ev
         opts = blocker.get("options")
         if isinstance(opts, list) and opts:
-            out["options"] = [str(x).strip()[:160] for x in opts[:4] if str(x).strip()]
+            cleaned_opts = [
+                normalize_decision_text(str(x))[:200]
+                for x in opts[:9]
+                if normalize_decision_text(str(x))
+            ]
+            if cleaned_opts:
+                out["options"] = cleaned_opts
         files = blocker.get("files_changed")
         if isinstance(files, list):
             out["files_changed_count"] = len(files)
             if files:
                 out["files_changed"] = [str(x).strip() for x in files[:8] if str(x).strip()]
+        tests = blocker.get("tests_run")
+        if isinstance(tests, list):
+            out["tests_run_count"] = len(tests)
+            if tests:
+                out["tests_run"] = [
+                    " ".join(normalize_decision_text(str(x)).splitlines()).strip()[:160]
+                    for x in tests[:6]
+                    if normalize_decision_text(str(x))
+                ]
         return out
 
     @staticmethod
@@ -8083,23 +8577,25 @@ class FactoryController:
             "ceo_wake_pending": 1 if deferred_reason else 0,
         }
         if notify_user:
-            pkt_parts: list[str] = []
-            for key in ("decision", "failure", "summary", "reason", "blocker_summary", "detail", "context"):
-                val = normalize_decision_text(str(packet.get(key) or ""))
-                if val and val.lower() not in ("blocked", "needs_user", "needs_ceo") and val not in pkt_parts:
-                    pkt_parts.append(val)
-            raw_opts = packet.get("options")
-            if isinstance(raw_opts, list) and raw_opts:
-                pkt_parts.append("Options:\n" + "\n".join(f"{i + 1}) {o}" for i, o in enumerate(raw_opts) if str(o).strip()))
-            if packet.get("recommended"):
-                pkt_parts.append(f"Recommended: {packet['recommended']}")
-            artifact_ctx = read_lane_blocker_context(
+            blk_fields = extract_blocker_card_fields(packet.get("blocker"))
+            pkt_fields = extract_blocker_card_fields(packet)
+            local_fields = read_lane_blocker_fields(
                 None if lane.machine else lane.worktree_path,
                 fallback_summary=lane.blocker_summary,
+                branch=lane.branch,
+                base_sha=lane.base_sha,
             )
-            if artifact_ctx and artifact_ctx not in "\n".join(pkt_parts):
-                pkt_parts.append(artifact_ctx)
-            notify_body = "\n\n".join(p for p in pkt_parts if p).strip() or str(packet.get("failure") or packet.get("summary") or wake_key)
+            fallback_refs = extract_blocker_card_fields(None, fallback_branch=lane.branch, fallback_sha=lane.base_sha)
+            merged_fields = merge_blocker_card_fields(blk_fields, pkt_fields, local_fields, fallback_refs)
+            extra_sections = () if lane.machine else _read_lane_extra_sections(lane.worktree_path)
+            notify_body = (
+                format_blocker_decision_card(
+                    merged_fields,
+                    fallback_summary=lane.blocker_summary,
+                    extra_sections=extra_sections,
+                )
+                or str(packet.get("failure") or packet.get("summary") or wake_key)
+            )
             open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
             has_non_intake_alert = any(
                 a.source != "await_intake" and a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES
@@ -8112,6 +8608,10 @@ class FactoryController:
                     lane_id=lane.lane_id,
                     source="blocker",
                     sound="request",
+                    issue_id=lane.issue_id,
+                    repo=lane.repo_name,
+                    repo_path=lane.repo_root,
+                    machine=lane.machine or "",
                 )
                 self.herdr.notification_show(
                     f"Factory decision needed: {lane.lane_id}",
@@ -8270,9 +8770,28 @@ class FactoryController:
 
         elapsed_s = int(max(0.0, now - float(wake_ts)))
         elapsed_m = max(1, elapsed_s // 60)
-        artifact_ctx = read_lane_blocker_context(
-            None if lane.machine else lane.worktree_path,
+        wake_pkt: Mapping[str, Any] = {}
+        wake_evs = self.ledger.list_events(lane_id=lane.lane_id, kind="ceo_wake", limit=1)
+        if wake_evs and isinstance(wake_evs[-1].payload, Mapping):
+            raw_wp = wake_evs[-1].payload.get("packet")
+            if isinstance(raw_wp, Mapping):
+                wake_pkt = raw_wp
+        merged_fields = merge_blocker_card_fields(
+            extract_blocker_card_fields(wake_pkt.get("blocker")),
+            extract_blocker_card_fields(wake_pkt),
+            read_lane_blocker_fields(
+                None if lane.machine else lane.worktree_path,
+                fallback_summary=lane.blocker_summary,
+                branch=lane.branch,
+                base_sha=lane.base_sha,
+            ),
+            extract_blocker_card_fields(None, fallback_branch=lane.branch, fallback_sha=lane.base_sha),
+        )
+        extra_sections = () if lane.machine else _read_lane_extra_sections(lane.worktree_path)
+        artifact_ctx = format_blocker_decision_card(
+            merged_fields,
             fallback_summary=lane.blocker_summary,
+            extra_sections=extra_sections,
         )
         parts = [
             f"Lane {lane.lane_id} ({lane.stage}) stayed in NEEDS_CEO unhandled for {elapsed_m}m after {lane.ceo_wake_retries} CEO wake retries.",
@@ -8287,6 +8806,10 @@ class FactoryController:
             lane_id=lane.lane_id,
             source="blocker",
             sound="request",
+            issue_id=lane.issue_id,
+            repo=lane.repo_name,
+            repo_path=lane.repo_root,
+            machine=lane.machine or "",
             dedupe_key=f"needs_ceo_stale:{lane.lane_id}:{lane.last_ceo_wake_key}",
         )
         self.herdr.notification_show(title, body=summary_body, sound="request")
@@ -8578,6 +9101,23 @@ class FactoryController:
             blocker_inline = self._compact_blocker_inline(blocker)
             if blocker_inline:
                 wake_packet["blocker"] = blocker_inline
+            deliv_fields = _read_delivery_blocker_fields(fdir) if fdir.is_dir() else {}
+            blk_map = blocker if isinstance(blocker, Mapping) else {}
+            pkt_branch = str(blk_map.get("branch") or deliv_fields.get("branch") or lane.branch or "").strip()
+            if pkt_branch:
+                wake_packet["branch"] = pkt_branch
+            pkt_sha = _short_sha_if_hex40(
+                blk_map.get("sha")
+                or blk_map.get("head_sha")
+                or blk_map.get("commit_sha")
+                or deliv_fields.get("sha")
+                or lane.base_sha
+            )
+            if pkt_sha:
+                wake_packet["sha"] = pkt_sha
+            pkt_pr_url = str(blk_map.get("pr_url") or deliv_fields.get("pr_url") or "").strip()
+            if pkt_pr_url:
+                wake_packet["pr_url"] = pkt_pr_url
             ci_fail_path = fdir / "ci_failure.json"
             if ci_fail_path.is_file():
                 wake_packet["ci_failure_path"] = str(ci_fail_path)

@@ -5587,6 +5587,32 @@ def _print_decision_card(item: dict[str, Any], *, index: int | None = None, tota
     body = str(item.get("body") or "").strip()
     if body:
         print(body)
+    body_prefixes = {
+        ln.split(":", 1)[0].strip().lower()
+        for ln in body.splitlines()
+        if ":" in ln and not ln.startswith((" ", "\t"))
+    }
+    extra_meta: list[str] = []
+    for key, label in (
+        ("goal", "Goal"),
+        ("branch", "Branch"),
+        ("sha", "SHA"),
+        ("pr_url", "PR"),
+        ("risk", "Risk"),
+        ("suggested_action", "Suggested action"),
+        ("evidence", "Evidence"),
+    ):
+        val = str(item.get(key) or "").strip()
+        if not val or label.lower() in body_prefixes:
+            continue
+        if "\n" in val:
+            extra_meta.append(f"{label}:\n" + "\n".join(f"  {ln}" for ln in val.splitlines()))
+        else:
+            extra_meta.append(f"{label}: {val}")
+    if extra_meta:
+        if body:
+            print()
+        print("\n".join(extra_meta))
     opts = item.get("options") or []
     if opts:
         print("\nParsed options:")
@@ -6351,7 +6377,9 @@ def cmd_decide(args: argparse.Namespace) -> int:
             tgt_agent = str(item.get("target_agent") or "ceo").upper()
             lane_tag = f" lane={item['lane_id']}" if item.get("lane_id") else ""
             opts_tag = f" [{len(item.get('options') or [])} opts]" if item.get("options") else ""
-            print(f"{idx:2d}. [{tgt_agent}] {tid}{lane_tag}{opts_tag} — {item.get('title') or ''}")
+            pr_tag = " [PR]" if str(item.get("pr_url") or "").strip() else ""
+            risk_tag = " [risk]" if str(item.get("risk") or "").strip() else ""
+            print(f"{idx:2d}. [{tgt_agent}] {tid}{lane_tag}{opts_tag}{pr_tag}{risk_tag} — {item.get('title') or ''}")
         return 0
 
     def _resolve_target(ref: str) -> dict[str, Any] | None:

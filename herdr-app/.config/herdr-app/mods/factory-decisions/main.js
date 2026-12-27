@@ -140,7 +140,7 @@ export function decisionBodyLines(body) {
 export function bodyLineTone(line) {
   const low = String(line ?? "").trim().toLowerCase();
   if (low.startsWith("recommended:")) return "ok";
-  if (low.startsWith("auto-deploy paused:") || low.startsWith("hold:") || low.startsWith("risk flags:")) return "warn";
+  if (low.startsWith("auto-deploy paused:") || low.startsWith("hold:") || low.startsWith("risk flags:") || low.startsWith("risk:")) return "warn";
   return null;
 }
 
