@@ -156,16 +156,33 @@ def _git(worktree: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+_FORCE_WITH_LEASE_PREFIXES: tuple[str, ...] = ("factory/", "portfolio-sync/")
+
+
+def validate_feature_branch_name(branch: str, *, base_branch: str = "main") -> str:
+    name = str(branch or "").strip()
+    if not name:
+        raise ValueError("Feature branch name must not be empty.")
+    protected = {b for b in (str(base_branch or "").strip(), "main", "master") if b}
+    if name in protected:
+        raise ValueError(f"Refusing protected branch name {name!r}.")
+    if name.startswith("-") or name.startswith("/") or name.endswith("/") or name.startswith(".") or name.endswith("."):
+        raise ValueError(f"Invalid feature branch name {name!r}.")
+    if name.endswith(".lock") or "//" in name or ".." in name or ":" in name or "@{" in name:
+        raise ValueError(f"Invalid feature branch name {name!r}.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "~^?*[]\\" for ch in name):
+        raise ValueError(f"Invalid feature branch name {name!r}.")
+    if any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")):
+        raise ValueError(f"Invalid feature branch name {name!r}.")
+    return name
+
+
 def _can_force_with_lease_branch(lane_branch: str, *, base_branch: str) -> bool:
-    return (
-        bool(lane_branch)
-        and lane_branch.startswith("factory/")
-        and len(lane_branch) > len("factory/")
-        and lane_branch not in (base_branch, "main", "master")
-        and ":" not in lane_branch
-        and ".." not in lane_branch
-        and not lane_branch.startswith("-")
-    )
+    try:
+        name = validate_feature_branch_name(lane_branch, base_branch=base_branch)
+    except ValueError:
+        return False
+    return any(name.startswith(prefix) and len(name) > len(prefix) for prefix in _FORCE_WITH_LEASE_PREFIXES)
 
 
 def _is_non_fast_forward_push_error(output: str) -> bool:
@@ -179,17 +196,24 @@ def push_feature_branch(
     lane_branch: str,
     base_branch: str,
     allow_force_with_lease: bool = False,
+    push_ref: str | None = None,
     log_fn: Callable[[str], None] | None = None,
     retry_attempts: int = DEFAULT_GIT_RETRY_ATTEMPTS,
     retry_backoff_s: float = DEFAULT_GIT_RETRY_BACKOFF_S,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
-    """Push a feature branch, retrying with --force-with-lease only for guarded factory/* NFF rejections.
+    """Push a feature branch, retrying with --force-with-lease only for guarded factory/* or portfolio-sync/* NFF rejections.
 
     Returns True when --force-with-lease was used, False when plain push succeeded.
     """
+    if push_ref is None:
+        push_args = ("push", "-u", remote, lane_branch)
+        lease_args = ("push", "--force-with-lease", "-u", remote, lane_branch)
+    else:
+        push_args = ("push", remote, push_ref)
+        lease_args = ("push", "--force-with-lease", remote, push_ref)
     push_proc = run_git_with_transient_retry(
-        lambda: _git(wt, "push", "-u", remote, lane_branch),
+        lambda: _git(wt, *push_args),
         attempts=retry_attempts,
         backoff_s=retry_backoff_s,
         sleep_fn=sleep_fn,
@@ -208,7 +232,7 @@ def push_feature_branch(
                 "retrying with --force-with-lease."
             )
         lease_proc = run_git_with_transient_retry(
-            lambda: _git(wt, "push", "--force-with-lease", "-u", remote, lane_branch),
+            lambda: _git(wt, *lease_args),
             attempts=retry_attempts,
             backoff_s=retry_backoff_s,
             sleep_fn=sleep_fn,

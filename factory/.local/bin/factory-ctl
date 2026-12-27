@@ -496,6 +496,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     title = args.title or ""
     body = args.body or ""
     note = (getattr(args, "note", None) or "").strip()
+    explicit_branch = (getattr(args, "branch", None) or "").strip() or None
     new_title = (getattr(args, "new", None) or "").strip()
     labels: list[str] = list(getattr(args, "label", None) or ())
     created_new_bead = False
@@ -658,6 +659,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             forwarded.extend(["--mode", str(args.mode)])
         if args.lanes and args.lanes != "auto":
             forwarded.extend(["--lanes", str(args.lanes)])
+        if explicit_branch:
+            forwarded.extend(["--branch", explicit_branch])
         if args.no_focus:
             forwarded.append("--no-focus")
         if note:
@@ -735,6 +738,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         routing_meta=route_meta,
         requested_mode=args.mode,
         lanes_opt=args.lanes,
+        branch=explicit_branch,
         worktree_base_dir=wt_base,
         use_herdr_worktree=not args.git_worktree_only,
         focus=not args.no_focus,
@@ -1964,7 +1968,9 @@ def cmd_deliver_pr(args: argparse.Namespace) -> int:
         title=args.title,
         body_file=args.body_file,
         remote=args.remote,
+        branch=getattr(args, "branch", None) or None,
         no_merge=bool(args.no_merge),
+        approve_merge=bool(getattr(args, "approve_merge", False)),
         required_checks=args.require or None,
         checks_timeout=float(args.checks_timeout),
         poll_interval=float(args.poll_interval),
@@ -1972,7 +1978,7 @@ def cmd_deliver_pr(args: argparse.Namespace) -> int:
         settle_seconds=float(args.settle_seconds),
         delete_branch_after_merge=not bool(args.keep_remote_branch),
     )
-    if not args.dry_run and res.get("status") == "delivered":
+    if not args.dry_run and res.get("status") in ("delivered", "pr_ci_passed"):
         try:
             ctl = _make_controller(args)
             ctl.ensure_watch_running_best_effort()
@@ -6358,6 +6364,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sp.add_argument("--mode", default="auto", choices=("auto", "local-only", "commit-only", "pr", "deliver"))
     p_sp.add_argument("--lanes", default="auto", choices=("auto", "2", "3"))
+    p_sp.add_argument("--branch", help="Override allocated feature branch name (e.g. portfolio-sync/YYYY-MM-DD)")
     p_sp.add_argument("--worktree-dir", help="Override worktree parent directory")
     p_sp.add_argument("--git-worktree-only", action="store_true", help="Use git worktree add directly")
     p_sp.add_argument("--no-focus", action="store_true", help="Do not focus the new task workspace on spawn")
@@ -6548,7 +6555,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpr.add_argument("-m", "--title", help="PR title and squash-merge subject (default: HEAD commit subject)")
     p_dpr.add_argument("-F", "--body-file", help="PR body and squash-merge body file")
     p_dpr.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
+    p_dpr.add_argument("--branch", help="Override target Forgejo PR head branch (pushes HEAD:refs/heads/<branch>)")
     p_dpr.add_argument("--no-merge", action="store_true", help="Open PR and wait for PR CI without merging")
+    p_dpr.add_argument("--approve-merge", action="store_true", help="Explicitly allow merging a merge_mode: review_pr PR after green CI")
     p_dpr.add_argument("--require", action="append", help="Exact required Forgejo status context (repeatable)")
     p_dpr.add_argument("--checks-timeout", type=float, default=DEFAULT_CHECKS_TIMEOUT, help="Max seconds to wait for PR CI")
     p_dpr.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Seconds between Forgejo CI polls")

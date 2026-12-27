@@ -166,7 +166,7 @@ def _build_narrative_bead_description(digest: dict[str, Any], digest_path: Path)
         f"- Structural deltas: `{json.dumps(deltas.get('structuralDeltas') or {}, sort_keys=True)}`\n"
         f"{entries_block}\n\n"
         f"## Builder Instructions\n"
-        f"1. Use branch name `portfolio-sync/{as_of}`.\n"
+        f"1. Verify/use branch `portfolio-sync/{as_of}` (allocated automatically by `factory-ctl spawn` via `factory_branch`).\n"
         f"2. Apply verified numeric updates via `python3 -B scripts/portfolio_sync/apply_metrics.py --digest {digest_path} --telemetry src/data/telemetry.generated.json`.\n"
         f"3. Condense/replace older minor bullets where needed so `dist/index.html` stays `<= 1,950` static visible words and PDFs stay `<= 3p` (all) / `<= 2p` (role tracks).\n"
         f"4. Regenerate root `CV.md` via `python3 validate.py --sync-cv` and verify full `python3 validate.py` exits `0`.\n\n"
@@ -174,7 +174,8 @@ def _build_narrative_bead_description(digest: dict[str, Any], digest_path: Path)
         f"- Zero secrets, tokens, `@butakov.su` emails, `mailto:`, Tailscale/RFC1918 IPs, `.svc.cluster.local` FQDNs, internal hostnames, private client/repo names, or excluded clones.\n"
         f"- Every claim must trace directly to `{digest_path}`; Swiss datasheet editorial standard preserved.\n\n"
         f"## Delivery Policy (Tier B — Option 1A)\n"
-        f"- `merge_mode: review_pr`: push branch `portfolio-sync/{as_of}`, open Forgejo PR against `main`, wait for PR CI (`validate`, `gitleaks`, `sync-scope`, `container`), and notify Herdr HQ / operator for 1-click approval WITHOUT auto-merging.\n"
+        f"- `factory_branch: portfolio-sync/{as_of}`\n"
+        f"- `merge_mode: review_pr`: run `factory-ctl deliver-pr . --no-merge` (on legacy lanes without branch `portfolio-sync/{as_of}`, pass `--branch portfolio-sync/{as_of}`) to push branch `portfolio-sync/{as_of}`, open Forgejo PR against `main`, and wait for PR CI (`validate`, `gitleaks`, `sync-scope`, `container`); green CI records `pr_ci_passed` and automatically holds the lane in `NEEDS_USER` with an operator approval alert WITHOUT auto-merging.\n"
     )
 
 

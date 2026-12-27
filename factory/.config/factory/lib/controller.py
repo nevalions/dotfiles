@@ -47,6 +47,7 @@ from .artifacts import (
     read_json,
     run_adversarial_review,
     run_cleanup_audit,
+    validate_feature_branch_name,
     write_json,
 )
 from .beads import (
@@ -1239,11 +1240,73 @@ def _git_ref_exists(repo_root: Path, ref: str) -> bool:
     return proc.returncode == 0
 
 
-def _allocate_lane_branch(repo_root: Path, issue_id: str, *, attempt: int = 1) -> str:
-    base_branch = f"factory/{_slug(issue_id)}"
+_FACTORY_BRANCH_HINT_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?`?factory_branch:\s*`?([^\s`]+)`?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PORTFOLIO_SYNC_BRANCH_RE = re.compile(
+    r"\b(portfolio-sync/\d{4}-\d{2}-\d{2}(?:-[A-Za-z0-9._-]+)?)\b"
+)
+_PORTFOLIO_SYNC_TITLE_DATE_RE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)")
+_MERGE_MODE_REVIEW_PR_RE = re.compile(
+    r"\bmerge_mode:\s*`?review_pr`?(?=$|[\s.,;:)`'\"])",
+    re.IGNORECASE,
+)
+
+
+def extract_requested_branch_hint(
+    *,
+    title: str = "",
+    body: str = "",
+    labels: Sequence[str] = (),
+    base_branch: str = "main",
+) -> str | None:
+    candidate = ""
+    match = _FACTORY_BRANCH_HINT_RE.search(body or "")
+    if match:
+        candidate = match.group(1).strip()
+    if not candidate:
+        norm_labels = {str(lbl or "").strip().lower() for lbl in (labels or ())}
+        is_portfolio_sync = "portfolio-sync" in norm_labels or (
+            title or ""
+        ).strip().lower().startswith("portfolio-sync:")
+        if is_portfolio_sync:
+            body_match = _PORTFOLIO_SYNC_BRANCH_RE.search(body or "")
+            if body_match:
+                candidate = body_match.group(1).strip()
+            else:
+                date_match = _PORTFOLIO_SYNC_TITLE_DATE_RE.search(title or "")
+                if date_match:
+                    candidate = f"portfolio-sync/{date_match.group(1)}"
+    if not candidate:
+        return None
+    try:
+        return validate_feature_branch_name(candidate, base_branch=base_branch)
+    except ValueError:
+        return None
+
+
+def extract_merge_mode_hint(*, body: str = "", labels: Sequence[str] = ()) -> str | None:
+    if _MERGE_MODE_REVIEW_PR_RE.search(body or ""):
+        return "review_pr"
+    return None
+
+
+def _allocate_lane_branch(
+    repo_root: Path,
+    issue_id: str,
+    *,
+    attempt: int = 1,
+    branch_override: str | None = None,
+    base_branch: str = "main",
+) -> str:
+    if branch_override is not None and str(branch_override).strip():
+        target_base = validate_feature_branch_name(branch_override, base_branch=base_branch)
+    else:
+        target_base = f"factory/{_slug(issue_id)}"
     n = max(1, int(attempt))
     while True:
-        candidate = base_branch if n == 1 else f"{base_branch}-{n}"
+        candidate = target_base if n == 1 else f"{target_base}-{n}"
         if not _git_ref_exists(repo_root, f"refs/heads/{candidate}") and not _git_ref_exists(
             repo_root, f"refs/remotes/origin/{candidate}"
         ):
@@ -5843,6 +5906,7 @@ class FactoryController:
         routing_meta: Mapping[str, Any] | None = None,
         requested_mode: str = "auto",
         lanes_opt: str = "auto",
+        branch: str | None = None,
         worktree_base_dir: Path | None = None,
         use_herdr_worktree: bool = True,
         focus: bool = True,
@@ -5866,6 +5930,7 @@ class FactoryController:
                 routing_meta=routing_meta,
                 requested_mode=requested_mode,
                 lanes_opt=lanes_opt,
+                branch=branch,
                 worktree_base_dir=worktree_base_dir,
                 use_herdr_worktree=use_herdr_worktree,
                 focus=focus,
@@ -5891,6 +5956,7 @@ class FactoryController:
         routing_meta: Mapping[str, Any] | None = None,
         requested_mode: str = "auto",
         lanes_opt: str = "auto",
+        branch: str | None = None,
         worktree_base_dir: Path | None = None,
         use_herdr_worktree: bool = True,
         focus: bool = True,
@@ -5981,6 +6047,20 @@ class FactoryController:
 
         clean_note = str(user_note or "").strip()
         effective_body = merge_body_with_user_note(body, clean_note)
+        explicit_branch = str(branch or "").strip()
+        if explicit_branch:
+            branch_override: str | None = validate_feature_branch_name(
+                explicit_branch,
+                base_branch=policy.default_branch,
+            )
+        else:
+            branch_override = extract_requested_branch_hint(
+                title=title,
+                body=effective_body,
+                labels=effective_labels,
+                base_branch=policy.default_branch,
+            )
+        merge_mode = extract_merge_mode_hint(body=effective_body, labels=effective_labels)
         try:
             proactive_cfg_for_routing = self._explicit_proactive_config or load_proactive_config()
             heavy_build_routing_enabled = bool(proactive_cfg_for_routing.heavy_build_routing)
@@ -6077,12 +6157,20 @@ class FactoryController:
         }
         if routing_hints is not None:
             pipeline_meta["routing_hints"] = routing_hints
+        if merge_mode:
+            pipeline_meta["merge_mode"] = merge_mode
 
         wt_root = worktree_base_dir or (Path.home() / ".herdr/worktrees")
         wt_root.mkdir(parents=True, exist_ok=True)
         base_lane_id = _make_lane_id(policy.repo_name, issue_id)
         lane_id, lane_attempt = self._allocate_lane_id(base_lane_id, wt_root=wt_root)
-        branch = _allocate_lane_branch(repo_root, issue_id, attempt=lane_attempt)
+        branch = _allocate_lane_branch(
+            repo_root,
+            issue_id,
+            attempt=lane_attempt,
+            branch_override=branch_override,
+            base_branch=policy.default_branch,
+        )
         wt_path = (wt_root / lane_id).resolve()
 
         ws_id: str | None = None
@@ -6204,6 +6292,8 @@ class FactoryController:
                 task_payload["user_note"] = clean_note
             if routing_hints is not None:
                 task_payload["routing_hints"] = routing_hints
+            if merge_mode:
+                task_payload["merge_mode"] = merge_mode
             write_json(fdir / "task.json", task_payload)
 
             orch_pane: str | None = None
@@ -8511,7 +8601,8 @@ class FactoryController:
                 and intake_status == "working"
                 and prev_intake_status == "working"
             )
-            if not skip_intake_clear:
+            skip_pr_review_clear = self._is_delivery_awaiting_pr_review(lane, fdir)
+            if not skip_intake_clear and not skip_pr_review_clear:
                 prev_wake = lane.last_ceo_wake_key or ""
                 still_progress_stalled = False
                 if prev_wake.startswith("progress_stall:"):
@@ -9166,6 +9257,111 @@ class FactoryController:
                     summary = f"PR #{pr_num} CI {ci_state}"
                     if lane.blocker_summary != summary:
                         lane = self.ledger.update_lane(lane.lane_id, blocker_summary=summary)
+                elif d_status == "pr_ci_passed":
+                    pr_url = str(delivery.get("pr_url") or "").strip()
+                    pr_branch = str(
+                        delivery.get("source_branch")
+                        or delivery.get("branch")
+                        or lane.branch
+                        or ""
+                    ).strip()
+                    head_sha = str(
+                        delivery.get("source_sha")
+                        or delivery.get("commit_sha")
+                        or lane.last_candidate_sha
+                        or ""
+                    ).strip()
+                    pr_label = f"PR #{pr_num}" if pr_num else "PR"
+                    summary = f"{pr_label} CI {ci_state} — awaiting operator merge approval"
+                    if pr_branch:
+                        summary = f"{pr_label} ({pr_branch}) CI {ci_state} — awaiting operator merge approval"
+                    wake_key = f"pr_review:{pr_num or lane.lane_id}:{head_sha[:12]}"
+                    self.ledger.finish_open_agent_tasks(
+                        lane.lane_id,
+                        stage="deliver",
+                        status="completed",
+                        outcome="pr_ci_passed",
+                    )
+                    self._clear_stale_stage_progress(fdir)
+                    self._lane_idle_since.pop(lane.lane_id, None)
+                    self._lane_watchdog_extensions.pop(lane.lane_id, None)
+                    open_alerts = self.ledger.list_alerts(open_only=True, lane_id=lane.lane_id)
+                    has_open_review_alert = any(
+                        a.source != "await_intake" and a.source not in LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES
+                        for a in open_alerts
+                    )
+                    alert_created = False
+                    if not has_open_review_alert and lane.last_ceo_wake_key != wake_key:
+                        body_lines = [summary]
+                        if pr_url:
+                            body_lines.append(f"PR: {pr_url}")
+                        if pr_branch:
+                            body_lines.append(f"Branch: {pr_branch}")
+                        body_lines.append(f"CI state: {ci_state}")
+                        if head_sha:
+                            body_lines.append(f"Head SHA: {head_sha[:12]}")
+                        body_lines.append(
+                            "Options:\n"
+                            f"1) Merge PR on Forgejo (or run factory-ctl deliver-pr {lane.worktree_path} --approve-merge)\n"
+                            "2) Request changes in the lane worktree\n"
+                            "3) Close PR and cancel lane"
+                        )
+                        alert_title = f"{pr_label} ready for approval: {lane.lane_id}"
+                        alert_body = "\n".join(body_lines)
+                        _alert, alert_created = self.ledger.open_alert(
+                            alert_title,
+                            body=alert_body,
+                            lane_id=lane.lane_id,
+                            source="ceo_notify",
+                            sound="request",
+                            issue_id=lane.issue_id,
+                            repo=lane.repo_name,
+                            repo_path=lane.repo_root,
+                            machine=lane.machine,
+                            dedupe_key=f"pr_review:{lane.lane_id}:{pr_num or 'pr'}:{head_sha[:12]}",
+                        )
+                        if alert_created and not self.dry_run:
+                            self.herdr.notification_show(
+                                alert_title,
+                                body=alert_body,
+                                sound="request",
+                            )
+                        if alert_created:
+                            self.ledger.record_event(
+                                "pr_review_ready",
+                                {
+                                    "pr_number": pr_num,
+                                    "pr_url": pr_url,
+                                    "branch": pr_branch,
+                                    "ci_state": ci_state,
+                                    "head_sha": head_sha,
+                                    "wake_key": wake_key,
+                                },
+                                lane_id=lane.lane_id,
+                            )
+                    self._drop_ceo_inbox_lane(lane.lane_id)
+                    if (
+                        not alert_created
+                        and lane.status == "NEEDS_USER"
+                        and lane.blocker_summary == summary
+                        and lane.failure_category is None
+                        and lane.last_ceo_wake_key == wake_key
+                        and not lane.ceo_wake_pending
+                        and not lane.ceo_wake_retries
+                    ):
+                        return lane
+                    pr_updates: dict[str, Any] = {
+                        "status": "NEEDS_USER",
+                        "blocker_summary": summary,
+                        "failure_category": None,
+                        "ceo_wake_pending": 0,
+                        "ceo_wake_retries": 0,
+                        "last_ceo_wake_key": wake_key,
+                        "last_ceo_wake_at": time.time(),
+                    }
+                    if alert_created:
+                        pr_updates["human_escalations"] = lane.human_escalations + 1
+                    return self.ledger.update_lane(lane.lane_id, **pr_updates)
                 elif d_status in ("ci_failed", "ci_timeout") and pr_num:
                     failed_list = delivery.get("failed_checks") or []
                     detail = ", ".join(str(x) for x in failed_list[:2])
@@ -12535,6 +12731,27 @@ class FactoryController:
             pass
         return updated
 
+    @staticmethod
+    def _is_delivery_awaiting_pr_review(lane: LaneRecord, fdir: Path) -> bool:
+        if lane.stage != "deliver":
+            return False
+        delivery = read_json(fdir / "delivery.json")
+        if not isinstance(delivery, dict):
+            return False
+        if str(delivery.get("status") or "").strip().lower() != "pr_ci_passed":
+            return False
+        last_sha = str(lane.last_candidate_sha or "").strip().lower()
+        delivery_sha = str(delivery.get("candidate_sha256") or "").strip().lower()
+        if delivery_sha and last_sha and delivery_sha != last_sha:
+            return False
+        if (fdir / "candidate.json").exists():
+            cand_raw = read_json(fdir / "candidate.json")
+            if isinstance(cand_raw, dict):
+                cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
+                if cand_sha and last_sha and cand_sha != last_sha:
+                    return False
+        return True
+
     def _stage_artifact_ready_for_transition(self, lane: LaneRecord, fdir: Path) -> bool:
         """Return True when the current stage already has an output artifact ready for normal transition."""
         if read_json(fdir / "blocker.json") is not None:
@@ -12590,7 +12807,7 @@ class FactoryController:
                 if delivery_sha and last_sha and delivery_sha != last_sha:
                     return False
                 d_status = str(delivery.get("status") or "").strip().lower()
-                if d_status in ("delivered", "pr_open"):
+                if d_status in ("delivered", "pr_open", "pr_ci_passed"):
                     return True
                 if d_status in ("ci_failed", "ci_timeout") and not (fdir / "ci_failure.json").exists():
                     return True

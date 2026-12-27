@@ -25,6 +25,7 @@ from .artifacts import (
     preflight_candidate,
     push_feature_branch,
     read_json,
+    validate_feature_branch_name,
     write_json,
 )
 from .llm_router import request_json_with_socks_fallback
@@ -1030,7 +1031,9 @@ def deliver_pr(
     title: str | None = None,
     body_file: str | Path | None = None,
     remote: str = "origin",
+    branch: str | None = None,
     no_merge: bool = False,
+    approve_merge: bool = False,
     required_checks: list[str] | None = None,
     checks_timeout: float = DEFAULT_CHECKS_TIMEOUT,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
@@ -1050,6 +1053,8 @@ def deliver_pr(
     fallback_poll_interval: float | None = None,
 ) -> dict[str, Any]:
     """Push reviewed branch, open/reuse Forgejo PR, wait for PR CI, and squash-merge on green."""
+    if no_merge and approve_merge:
+        raise ValueError("Cannot combine --no-merge and --approve-merge.")
     log = log_fn or (lambda msg: print(f"[deliver-pr] {msg}", file=sys.stderr, flush=True))
 
     wt = Path(worktree).resolve()
@@ -1089,9 +1094,24 @@ def deliver_pr(
         )
 
     base_branch = str(task.get("base_branch") or "main")
-    lane_branch = str(task.get("branch") or "")
-    if not lane_branch or lane_branch in (base_branch, "main", "master"):
-        raise RuntimeError(f"Refusing deliver-pr: invalid feature branch {lane_branch!r}.")
+    explicit_branch = str(branch or "").strip()
+    if explicit_branch:
+        try:
+            lane_branch = validate_feature_branch_name(explicit_branch, base_branch=base_branch)
+        except ValueError as exc:
+            raise RuntimeError(f"Refusing deliver-pr: {exc}") from exc
+    else:
+        lane_branch = str(task.get("branch") or "").strip()
+        if not lane_branch or lane_branch in (base_branch, "main", "master"):
+            raise RuntimeError(f"Refusing deliver-pr: invalid feature branch {lane_branch!r}.")
+    cur_branch = _git(wt, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if not explicit_branch and cur_branch not in ("", "HEAD", lane_branch):
+        raise RuntimeError(
+            f"Refusing deliver-pr: checked-out branch {cur_branch!r} does not match task branch "
+            f"{lane_branch!r}. Pass --branch {cur_branch} or switch back to {lane_branch}."
+        )
+    push_ref = f"HEAD:refs/heads/{lane_branch}" if (cur_branch and cur_branch != lane_branch) else None
+    merge_mode = str(task.get("merge_mode") or "").strip().lower()
 
     policy = task.get("repo_policy") if isinstance(task.get("repo_policy"), Mapping) else {}
     delivery_style = str(policy.get("delivery_style") or "pr_ci")
@@ -1184,6 +1204,7 @@ def deliver_pr(
         lane_branch=lane_branch,
         base_branch=base_branch,
         allow_force_with_lease=True,
+        push_ref=push_ref,
         log_fn=log,
     )
     fetch_branch = _git(wt, "fetch", remote, lane_branch)
@@ -1289,6 +1310,8 @@ def deliver_pr(
         "pr_url": pr_url,
         "ci_state": "pending",
     }
+    if merge_mode:
+        pr_state_doc["merge_mode"] = merge_mode
     write_json(fdir / "delivery.json", pr_state_doc)
 
     # Step 3: poll PR CI commit statuses on exact head_sha.
@@ -1555,7 +1578,8 @@ def deliver_pr(
             sleep_fn(wait_s)
 
     # If delivery_mode == "pr" or --no-merge, stop cleanly with green PR CI.
-    if no_merge or delivery_mode == "pr":
+    effective_no_merge = bool(no_merge) or (merge_mode == "review_pr" and not approve_merge)
+    if effective_no_merge or delivery_mode == "pr":
         result = {
             **pr_state_doc,
             "status": "delivered" if delivery_mode == "pr" else "pr_ci_passed",

@@ -397,6 +397,7 @@ class TestPortfolioSyncRunner(unittest.TestCase):
             self.assertEqual(len(created_calls), 1)
             self.assertIn(AUTO_FACTORY_LABEL, created_calls[0]["labels"])
             self.assertIn(PORTFOLIO_SYNC_LABEL, created_calls[0]["labels"])
+            self.assertIn("factory_branch: portfolio-sync/", created_calls[0]["description"])
             self.assertIn("merge_mode: review_pr", created_calls[0]["description"])
 
             latest_digest = tmp / "state" / "latest-digest.json"
