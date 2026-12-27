@@ -245,6 +245,75 @@ def push_feature_branch(
     raise RuntimeError(f"git push failed: {push_proc.stderr.strip() or push_proc.stdout.strip()}")
 
 
+def _resolve_commit(worktree: Path, ref: str) -> str | None:
+    raw = str(ref or "").strip()
+    if not raw or raw.startswith("-"):
+        return None
+    proc = _git(worktree, "rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}")
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip().lower()
+    if len(sha) != 40 or not all(ch in "0123456789abcdef" for ch in sha):
+        return None
+    return sha
+
+
+def _is_ancestor(worktree: Path, ancestor: str, descendant: str) -> bool:
+    return _git(worktree, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+
+def resolve_and_validate_base_sha(
+    worktree: str | Path,
+    candidate_base_sha: str,
+    *,
+    current_base_sha: str | None = None,
+    base_branch: str | None = None,
+    base_ref: str | None = None,
+    allow_refresh: bool = True,
+) -> tuple[str, bool]:
+    wt = Path(worktree)
+    resolved = _resolve_commit(wt, candidate_base_sha)
+    if resolved is None:
+        raise ValueError(f"Invalid base_sha {candidate_base_sha!r}: does not resolve to a commit.")
+    current_raw = str(current_base_sha or "").strip()
+    if not current_raw:
+        return resolved, False
+    current_resolved = _resolve_commit(wt, current_raw)
+    if current_resolved == resolved:
+        return resolved, False
+    if not allow_refresh:
+        raise ValueError(
+            f"Refusing base_sha refresh from {current_raw!r} to {resolved}: refresh disabled."
+        )
+    if not _is_ancestor(wt, resolved, "HEAD"):
+        raise ValueError(
+            f"Invalid base_sha {resolved}: commit is not an ancestor of HEAD."
+        )
+    if current_resolved is not None and _is_ancestor(wt, resolved, current_resolved):
+        raise ValueError(
+            f"Invalid base_sha {resolved}: strict downgrade behind current base_sha {current_resolved}."
+        )
+    target_branch = str(base_branch or "").strip() or "main"
+    candidate_refs: list[str] = []
+    for raw_ref in (
+        str(base_ref or "").strip(),
+        f"refs/remotes/origin/{target_branch}",
+        f"refs/heads/{target_branch}",
+    ):
+        if raw_ref and raw_ref not in candidate_refs:
+            candidate_refs.append(raw_ref)
+    existing_refs = [ref for ref in candidate_refs if _resolve_commit(wt, ref) is not None]
+    if not existing_refs:
+        raise ValueError(
+            f"Invalid base_sha {resolved}: no trusted base ref found among {candidate_refs}."
+        )
+    if not any(_is_ancestor(wt, resolved, ref) for ref in existing_refs):
+        raise ValueError(
+            f"Invalid base_sha {resolved}: commit is not reachable from any trusted base ref {existing_refs}."
+        )
+    return resolved, True
+
+
 def freeze_candidate(
     worktree: str | Path,
     base_sha: str,
@@ -254,8 +323,20 @@ def freeze_candidate(
 ) -> dict[str, Any]:
     """Freeze tracked + untracked candidate diff into .factory/diff.patch and compute exact SHA-256."""
     wt = Path(worktree)
-    fdir = factory_dir(wt)
+    fdir = wt / FACTORY_DIR_NAME
+    task = read_json(fdir / "task.json")
+    task_base_sha = str(task.get("base_sha") or "").strip() if task is not None else ""
+    task_base_branch = str(task.get("base_branch") or "").strip() or None if task is not None else None
+    task_base_ref = str(task.get("base_ref") or "").strip() or None if task is not None else None
+    resolved_base_sha, base_changed = resolve_and_validate_base_sha(
+        wt,
+        base_sha,
+        current_base_sha=task_base_sha or None,
+        base_branch=task_base_branch,
+        base_ref=task_base_ref,
+    )
 
+    fdir = factory_dir(wt)
     status = _git(wt, "status", "--porcelain", "-uall")
     changed_paths: list[str] = []
     untracked_paths: list[str] = []
@@ -272,7 +353,10 @@ def freeze_candidate(
         if code == "??":
             untracked_paths.append(rel)
 
-    diff_proc = _git(wt, "diff", "--no-color", base_sha, "--", ".", f":(exclude){FACTORY_DIR_NAME}")
+    diff_proc = _git(wt, "diff", "--no-color", resolved_base_sha, "--", ".", f":(exclude){FACTORY_DIR_NAME}")
+    if diff_proc.returncode != 0:
+        detail = diff_proc.stderr.strip() or diff_proc.stdout.strip() or f"exit {diff_proc.returncode}"
+        raise RuntimeError(f"git diff failed for base_sha {resolved_base_sha}: {detail}")
     parts: list[str] = [diff_proc.stdout]
     for rel in sorted(untracked_paths):
         fpath = wt / rel
@@ -307,7 +391,7 @@ def freeze_candidate(
     clean_summary = summary.strip() if isinstance(summary, str) and summary.strip() else existing.get("summary", "")
     candidate_payload = {
         "candidate_sha256": digest,
-        "base_sha": base_sha,
+        "base_sha": resolved_base_sha,
         "files_changed": sorted(set(changed_paths)),
         "computed": {
             "files": len(set(changed_paths)),
@@ -318,6 +402,11 @@ def freeze_candidate(
         "summary": clean_summary,
     }
     write_json(fdir / "candidate.json", candidate_payload)
+    if task is not None and (base_changed or (task_base_sha and task_base_sha != resolved_base_sha)):
+        if task_base_sha and task_base_sha != resolved_base_sha:
+            task.setdefault("initial_base_sha", task_base_sha)
+        task["base_sha"] = resolved_base_sha
+        write_json(fdir / "task.json", task)
     return candidate_payload
 
 
@@ -399,6 +488,7 @@ def preflight_candidate(
     payload: dict[str, Any] = {
         "worktree": str(wt),
         "head_sha": head_sha,
+        "base_sha": candidate.get("base_sha") or task.get("base_sha"),
         "diff_sha256": diff_sha,
         "candidate_sha256": cand_sha,
         "checks_sha256": checks_sha,

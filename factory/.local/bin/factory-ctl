@@ -48,7 +48,7 @@ from lib.agy_watch import (  # noqa: E402
     summarize_agy_startup_errors,
     validate_releases_url,
 )
-from lib.artifacts import clear_blocker, deliver_push, freeze_candidate, preflight_candidate, read_json  # noqa: E402
+from lib.artifacts import clear_blocker, deliver_push, factory_dir, freeze_candidate, preflight_candidate, read_json  # noqa: E402
 from lib.osc7577 import clear_self_resume, emit_self_resume  # noqa: E402
 from lib.permissions_stats import compute_permission_stats, render_permission_stats  # noqa: E402
 from lib.portfolio_sync_runner import (  # noqa: E402
@@ -1897,16 +1897,32 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     res = freeze_candidate(args.worktree, args.base_sha, checks=checks, summary=args.summary)
     preflight_candidate(args.worktree, expected_sha=str(res["candidate_sha256"]), write_artifact=True)
     if not args.dry_run:
-        try:
+        if args.advance:
             ctl = _make_controller(args)
-            ctl.ensure_watch_running_best_effort()
-            if args.advance:
-                updated = ctl.advance_lane(args.worktree)
-                if updated is not None:
-                    res["lane_stage"] = updated.stage
-                    res["lane_status"] = updated.status
-        except Exception:
-            pass
+            try:
+                ctl.ensure_watch_running_best_effort()
+            except Exception:
+                pass
+            ctl.sync_lane_base_sha(args.worktree, str(res["base_sha"]))
+            updated = ctl.advance_lane(args.worktree)
+            if updated is None:
+                raise RuntimeError(f"No active factory lane found for '{args.worktree}'.")
+            res["lane_stage"] = updated.stage
+            res["lane_status"] = updated.status
+            res["lane_base_sha"] = updated.base_sha
+            post_cand = read_json(factory_dir(args.worktree) / "candidate.json")
+            if isinstance(post_cand, dict):
+                if post_cand.get("candidate_sha256"):
+                    res["candidate_sha256"] = post_cand["candidate_sha256"]
+                if post_cand.get("base_sha"):
+                    res["base_sha"] = post_cand["base_sha"]
+        else:
+            try:
+                ctl = _make_controller(args)
+                ctl.ensure_watch_running_best_effort()
+                ctl.sync_lane_base_sha(args.worktree, str(res["base_sha"]))
+            except Exception:
+                pass
     print(json.dumps(res, indent=2))
     return 0
 

@@ -45,6 +45,7 @@ from .artifacts import (
     parse_review,
     preflight_candidate,
     read_json,
+    resolve_and_validate_base_sha,
     run_adversarial_review,
     run_cleanup_audit,
     validate_feature_branch_name,
@@ -7326,8 +7327,22 @@ class FactoryController:
                     statuses.pop(lane.build_pane, None)
             elif verdict is not None and lane.brain_pane:
                 statuses.pop(lane.brain_pane, None)
-        elif lane.stage == "deliver" and (fdir / "delivery.json").is_file() and lane.build_pane:
-            statuses.pop(lane.build_pane, None)
+        elif lane.stage == "deliver" and lane.build_pane:
+            if (fdir / "delivery.json").is_file():
+                statuses.pop(lane.build_pane, None)
+            else:
+                cand_raw = read_json(fdir / "candidate.json") or {}
+                cand_sha = str(cand_raw.get("candidate_sha256") or "").strip().lower()
+                last_sha = (lane.last_candidate_sha or "").strip().lower()
+                if cand_sha and cand_sha != last_sha:
+                    verdict = parse_review(wt)
+                    already_passed = (
+                        verdict is not None
+                        and verdict.verdict == "PASS"
+                        and (verdict.candidate_sha256 or "").strip().lower() == cand_sha
+                    )
+                    if not already_passed:
+                        statuses.pop(lane.build_pane, None)
         updated = self.process_lane(lane, agent_statuses=statuses)
         if updated.stage == "done" and updated.status == "DONE":
             updated = self._process_done_cleanup(updated)
@@ -9264,6 +9279,7 @@ class FactoryController:
                 )
                 synced_pass = False
                 if already_passed:
+                    lane, _ = self._resolve_effective_base_sha(lane, fdir=fdir, wt=wt)
                     preflight = preflight_candidate(
                         wt,
                         expected_sha=cand_sha,
@@ -11499,6 +11515,102 @@ class FactoryController:
             source=source,
         )
 
+    def _sync_lane_base_sha_record(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        new_base_sha: str,
+        task_raw: dict[str, Any] | None,
+    ) -> LaneRecord:
+        old_base_sha = lane.base_sha
+        lane = self.ledger.update_lane(lane.lane_id, base_sha=new_base_sha)
+        if task_raw is not None:
+            old_task_base = str(task_raw.get("base_sha") or "").strip()
+            if old_task_base != new_base_sha:
+                if old_task_base:
+                    task_raw.setdefault("initial_base_sha", old_task_base)
+                task_raw["base_sha"] = new_base_sha
+                write_json(fdir / "task.json", task_raw)
+        self.ledger.record_event(
+            "lane_base_sha_refreshed",
+            {
+                "old_base_sha": old_base_sha,
+                "new_base_sha": new_base_sha,
+                "stage": lane.stage,
+            },
+            lane_id=lane.lane_id,
+        )
+        return lane
+
+    def _resolve_effective_base_sha(
+        self,
+        lane: LaneRecord,
+        *,
+        fdir: Path,
+        wt: Path,
+    ) -> tuple[LaneRecord, str]:
+        cand_raw = read_json(fdir / "candidate.json") or {}
+        task_raw = read_json(fdir / "task.json")
+        task_dict = task_raw if isinstance(task_raw, dict) else {}
+        candidate_override = str(cand_raw.get("base_sha") or task_dict.get("base_sha") or "").strip()
+        if not candidate_override:
+            return lane, lane.base_sha
+        base_ref = str(task_dict.get("base_ref") or "").strip() or None
+        try:
+            resolved, changed = resolve_and_validate_base_sha(
+                wt,
+                candidate_override,
+                current_base_sha=lane.base_sha,
+                base_branch=lane.base_branch,
+                base_ref=base_ref,
+            )
+        except ValueError as exc:
+            self.ledger.record_event(
+                "lane_base_sha_rejected",
+                {
+                    "attempted_base_sha": candidate_override,
+                    "current_base_sha": lane.base_sha,
+                    "error": str(exc),
+                    "stage": lane.stage,
+                },
+                lane_id=lane.lane_id,
+            )
+            return lane, lane.base_sha
+        if changed or resolved != lane.base_sha:
+            lane = self._sync_lane_base_sha_record(
+                lane,
+                fdir=fdir,
+                new_base_sha=resolved,
+                task_raw=task_raw if isinstance(task_raw, dict) else None,
+            )
+        return lane, resolved
+
+    def sync_lane_base_sha(self, target: str, base_sha: str) -> LaneRecord | None:
+        lane = self._find_lane_by_target(target)
+        if lane is None:
+            return None
+        wt = Path(lane.worktree_path)
+        fdir = wt / FACTORY_DIR_NAME
+        task_raw = read_json(fdir / "task.json")
+        task_dict = task_raw if isinstance(task_raw, dict) else {}
+        base_ref = str(task_dict.get("base_ref") or "").strip() or None
+        resolved, changed = resolve_and_validate_base_sha(
+            wt,
+            base_sha,
+            current_base_sha=lane.base_sha,
+            base_branch=lane.base_branch,
+            base_ref=base_ref,
+        )
+        if changed or resolved != lane.base_sha:
+            lane = self._sync_lane_base_sha_record(
+                lane,
+                fdir=fdir,
+                new_base_sha=resolved,
+                task_raw=task_raw if isinstance(task_raw, dict) else None,
+            )
+        return lane
+
     def _submit_candidate_for_review(
         self,
         lane: LaneRecord,
@@ -11509,7 +11621,8 @@ class FactoryController:
         from_stage: str,
         allow_checks_only: bool,
     ) -> tuple[LaneRecord, bool]:
-        frozen = freeze_candidate(wt, lane.base_sha, checks=checks)
+        lane, effective_base_sha = self._resolve_effective_base_sha(lane, fdir=fdir, wt=wt)
+        frozen = freeze_candidate(wt, effective_base_sha, checks=checks)
         sha = str(frozen["candidate_sha256"])
         checks_sha = _checks_digest(checks)
         prev_sub = read_json(fdir / "review_submission.json") or {}

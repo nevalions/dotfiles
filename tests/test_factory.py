@@ -13726,6 +13726,22 @@ class TestAdvanceAndWatchRevival(unittest.TestCase):
             def is_inside_herdr(self) -> bool:
                 return True
 
+            def worktree_create(
+                self,
+                cwd: str,
+                branch: str,
+                base: str | None = None,
+                label: str | None = None,
+                path: str | None = None,
+                focus: bool = False,
+            ) -> dict:
+                if path:
+                    cmd = ["git", "worktree", "add", path, "-b", branch]
+                    if base:
+                        cmd.append(base)
+                    subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
+                return super().worktree_create(cwd, branch, base=base, label=label, path=path, focus=focus)
+
         with tempfile.TemporaryDirectory(prefix="factory-adv-") as td:
             base = Path(td)
             repo = base / "repo"

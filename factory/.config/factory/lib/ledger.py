@@ -1964,13 +1964,17 @@ class FactoryLedger:
             "last_candidate_sha", "last_ceo_wake_key", "last_ceo_wake_at",
             "ceo_wake_retries", "ceo_wake_pending", "blocker_summary",
             "builder_model", "completed_at", "pipeline_version", "pipeline_meta",
-            "failure_category", "experiments", "prompt_variant",
+            "failure_category", "experiments", "prompt_variant", "base_sha",
         }
         updates: dict[str, Any] = {}
         for k, v in fields.items():
             if k not in allowed:
                 raise ValueError(f"Unsupported lane field: {k}")
-            if k == "finding_counts":
+            if k == "base_sha":
+                if not isinstance(v, str) or not v.strip():
+                    raise ValueError("base_sha must be a non-empty string.")
+                updates[k] = v.strip()
+            elif k == "finding_counts":
                 updates["finding_counts_json"] = json.dumps(v, sort_keys=True)
             elif k == "pipeline_meta":
                 updates["pipeline_meta_json"] = json.dumps(v or {}, sort_keys=True)
