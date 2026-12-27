@@ -303,6 +303,11 @@ from lib.wiki_hub import (  # noqa: E402
     process_next_wiki_delta,
     validate_wiki_delta,
 )
+from lib.wiki_search import (  # noqa: E402
+    VALID_SEARCH_CATEGORY_CHOICES,
+    format_search_results,
+    search_wiki,
+)
 
 STATUS_ICON = {"in_progress": "◐", "open": "○", "blocked": "●"}
 NEW_BEAD_KEY = "__new__"
@@ -2576,6 +2581,29 @@ def cmd_wiki(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 1
         print(json.dumps({"ok": True, "delta": normalized, "preflight": preflight}, indent=2))
+        return 0
+
+    if action == "search":
+        query = " ".join(args.query).strip()
+        try:
+            payload = search_wiki(
+                query,
+                category=args.category,
+                tag=args.tag,
+                limit=args.limit,
+                include_raw=bool(args.include_raw),
+                cfg=cfg,
+            )
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(format_search_results(payload))
         return 0
 
     ledger = FactoryLedger(db_path=db_path)
@@ -6756,6 +6784,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk_drop.add_argument("receipt_id")
     p_wk_drop.add_argument("--json", action="store_true")
     p_wk_drop.set_defaults(func=cmd_wiki)
+
+    p_wk_search = wk_sub.add_parser("search", help="Search local RW/ wiki pages by query, category, and tag (read-only)")
+    p_wk_search.add_argument("query", nargs="*", help="Search query text (optional when --tag is supplied)")
+    p_wk_search.add_argument("--category", choices=VALID_SEARCH_CATEGORY_CHOICES, default="all", help="Limit search to a specific RW/ category (default: all)")
+    p_wk_search.add_argument("--tag", default=None, help="Filter pages by frontmatter tag (case-insensitive)")
+    p_wk_search.add_argument("--limit", type=int, default=15, help="Maximum ranked results to return (default: 15)")
+    p_wk_search.add_argument("--include-raw", action="store_true", help="Include RW/raw-evidence/ files when --category is all")
+    p_wk_search.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    p_wk_search.set_defaults(func=cmd_wiki)
 
     p_dr = sub.add_parser("drain", help="Summarize active lanes for workday end")
     p_dr.set_defaults(func=cmd_drain)
