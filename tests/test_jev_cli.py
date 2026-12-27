@@ -180,7 +180,7 @@ class JevCliTests(unittest.TestCase):
             self.assertEqual(smoke_doc["status"], "ok")
             self.assertEqual(smoke_doc["missing_gates"], [])
             self.assertEqual(set(smoke_doc["gates_covered"]), set(GATE_DISPATCH.keys()))
-            self.assertEqual(len(smoke_doc["gates_covered"]), 15)
+            self.assertEqual(len(smoke_doc["gates_covered"]), 16)
             self.assertFalse(smoke_doc["model_check"]["checked"])
 
             p_smoke_txt = _run_ctl(["jev", "smoke"], env=env)

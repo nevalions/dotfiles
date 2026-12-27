@@ -149,6 +149,7 @@ from lib.fleet import (  # noqa: E402
     sync_fleet_dotfiles,
 )
 from lib.proactive import (  # noqa: E402
+    DEFAULT_AUTO_SPAWN_LABEL,
     DEFAULT_TRIAGE_SNOOZE_HOURS,
     ProactiveConfig,
     VALID_MASTER_SPAWN_POLICIES,
@@ -157,6 +158,7 @@ from lib.proactive import (  # noqa: E402
     build_autospawn_repos,
     canonical_dedupe_key,
     canonical_repo_entry,
+    is_repo_disabled,
     load_proactive_config,
     save_proactive_config,
     update_proactive_repo_policy,
@@ -4286,6 +4288,153 @@ def cmd_proactive(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown proactive subcommand: {action}")
 
 
+def _evaluate_bead_auto_label(
+    *,
+    repo_path: Path,
+    title: str,
+    body: str = "",
+    acceptance: str = "",
+    priority: int = 2,
+    issue_type: str = "bug",
+    labels: Sequence[str] = (),
+    auto_label_jev: bool = False,
+    no_auto_label: bool = False,
+    record_only: bool = False,
+    proactive_config_path: Path | None = None,
+    gates_config_path: Path | None = None,
+    jev_router: FactoryJevRouter | None = None,
+) -> dict[str, Any]:
+    try:
+        p_path = Path(proactive_config_path).expanduser() if proactive_config_path is not None else None
+        g_path = Path(gates_config_path).expanduser() if gates_config_path is not None else None
+        pcfg = load_proactive_config(config_path=p_path)
+        gate_modes = load_gate_modes(config_path=g_path)
+    except Exception as exc:
+        reason = f"config_error:{type(exc).__name__}"
+        return {
+            "auto_labeled": False,
+            "action": "propose",
+            "reason": reason,
+            "strip_auto_label": False,
+            "auto_spawn_label": DEFAULT_AUTO_SPAWN_LABEL,
+            "jev": {
+                "gate": "bead_auto_label",
+                "active": False,
+                "decision": {"action": "propose", "allow_auto_label": False, "reason": reason},
+            },
+        }
+
+    auto_spawn_label = (pcfg.auto_spawn_label or DEFAULT_AUTO_SPAWN_LABEL).strip() or DEFAULT_AUTO_SPAWN_LABEL
+    if no_auto_label:
+        return {
+            "auto_labeled": False,
+            "action": "skipped",
+            "reason": "explicit_no_auto_label",
+            "strip_auto_label": True,
+            "auto_spawn_label": auto_spawn_label,
+            "jev": None,
+        }
+    if record_only:
+        return {
+            "auto_labeled": False,
+            "action": "skipped",
+            "reason": "record_only_semantics",
+            "strip_auto_label": True,
+            "auto_spawn_label": auto_spawn_label,
+            "jev": None,
+        }
+    if not auto_label_jev and not bool(gate_modes.get("bead_auto_label", False)):
+        return {
+            "auto_labeled": False,
+            "action": "skipped",
+            "reason": "gate_disabled",
+            "strip_auto_label": False,
+            "auto_spawn_label": auto_spawn_label,
+            "jev": None,
+        }
+    if is_repo_disabled(repo_path.name, pcfg.disabled_repos, repo_path=str(repo_path)):
+        decision = {
+            "action": "propose",
+            "allow_auto_label": False,
+            "reason": "repo_disabled_in_proactive",
+        }
+        return {
+            "auto_labeled": False,
+            "action": "propose",
+            "reason": "repo_disabled_in_proactive",
+            "strip_auto_label": False,
+            "auto_spawn_label": auto_spawn_label,
+            "jev": {
+                "gate": "bead_auto_label",
+                "active": True,
+                "decision": decision,
+                "candidate": dict(decision),
+                "unsure_keys": [],
+                "probabilities": {},
+                "cached": False,
+            },
+        }
+
+    try:
+        router = jev_router if jev_router is not None else FactoryJevRouter(active_gates=gate_modes)
+        res = router.gate16_bead_auto_label(
+            repo=repo_path.name,
+            title=title,
+            body=body,
+            acceptance=acceptance,
+            priority=priority,
+            issue_type=issue_type,
+            labels=labels,
+            computed={
+                "explicit_no_auto_label": False,
+                "record_only": False,
+                "repo_disabled": False,
+                "single_repo_scope": True,
+            },
+            active_override=True if auto_label_jev else None,
+        )
+        action = str(res.decision.get("action") or "propose")
+        reason = str(res.decision.get("reason") or "jev_propose_or_unsure")
+        allow = bool(res.decision.get("allow_auto_label", False)) and action == "auto_factory"
+        return {
+            "auto_labeled": allow,
+            "action": action,
+            "reason": reason,
+            "strip_auto_label": False,
+            "auto_spawn_label": auto_spawn_label,
+            "jev": res.to_dict(),
+        }
+    except Exception as exc:
+        reason = f"jev_error:{type(exc).__name__}"
+        return {
+            "auto_labeled": False,
+            "action": "propose",
+            "reason": reason,
+            "strip_auto_label": False,
+            "auto_spawn_label": auto_spawn_label,
+            "jev": {
+                "gate": "bead_auto_label",
+                "active": False,
+                "decision": {"action": "propose", "allow_auto_label": False, "reason": reason},
+            },
+        }
+
+
+def _format_bead_create_human(res: Mapping[str, Any]) -> str:
+    issue_id = str(res.get("issue_id") or "")
+    repo = str(res.get("repo") or "")
+    priority = res.get("priority", 2)
+    issue_type = str(res.get("issue_type") or "")
+    labels = [str(lbl) for lbl in (res.get("labels") or ()) if str(lbl)]
+    label_text = ",".join(labels) if labels else "-"
+    line = f"Created {issue_id} [{repo}] P{priority} {issue_type} labels={label_text}"
+    decision = str(res.get("auto_label_decision") or "")
+    reason = str(res.get("auto_label_reason") or "")
+    if decision and reason != "gate_disabled":
+        line = f"{line} auto-label={decision} ({reason})"
+    return line
+
+
 def cmd_bead(args: argparse.Namespace) -> int:
     action = args.bead_cmd
     repo_path = Path(args.repo).expanduser().resolve()
@@ -4340,18 +4489,55 @@ def cmd_bead(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2))
         return 0
     if action == "create":
+        body = getattr(args, "body", "") or ""
+        acceptance = getattr(args, "acceptance", "") or ""
+        priority = int(getattr(args, "priority", 2))
+        issue_type = getattr(args, "type", "bug") or "bug"
+        raw_labels = list(getattr(args, "label", None) or ())
+        proactive_cfg_arg = getattr(args, "proactive_config", None)
+        gates_cfg_arg = getattr(args, "gates_config", None)
+        gate_out = _evaluate_bead_auto_label(
+            repo_path=repo_path,
+            title=args.title,
+            body=body,
+            acceptance=acceptance,
+            priority=priority,
+            issue_type=issue_type,
+            labels=raw_labels,
+            auto_label_jev=bool(getattr(args, "auto_label_jev", False)),
+            no_auto_label=bool(getattr(args, "no_auto_label", False)),
+            record_only=bool(getattr(args, "record_only", False)),
+            proactive_config_path=Path(proactive_cfg_arg) if proactive_cfg_arg else None,
+            gates_config_path=Path(gates_cfg_arg) if gates_cfg_arg else None,
+        )
+        auto_spawn_label = str(gate_out.get("auto_spawn_label") or DEFAULT_AUTO_SPAWN_LABEL)
+        bead_labels = [
+            lbl
+            for lbl in raw_labels
+            if not (gate_out.get("strip_auto_label") and str(lbl or "").strip() == auto_spawn_label)
+        ]
+        if gate_out.get("auto_labeled") and auto_spawn_label not in [str(lbl or "").strip() for lbl in bead_labels]:
+            bead_labels.append(auto_spawn_label)
         res = file_bead(
             repo_path,
             args.title,
-            description=getattr(args, "body", "") or "",
-            priority=int(getattr(args, "priority", 2)),
-            issue_type=getattr(args, "type", "bug") or "bug",
-            labels=args.label or (),
+            description=body,
+            acceptance=acceptance,
+            priority=priority,
+            issue_type=issue_type,
+            labels=bead_labels,
             push_dolt=not bool(getattr(args, "no_push", False)),
             timeout=float(raw_timeout) if raw_timeout is not None else 30.0,
             conflict_strategy=getattr(args, "conflict_strategy", None),
         )
-        print(json.dumps(res, indent=2))
+        res["auto_labeled"] = bool(gate_out["auto_labeled"])
+        res["auto_label_decision"] = gate_out["action"]
+        res["auto_label_reason"] = gate_out["reason"]
+        res["auto_label_jev"] = gate_out["jev"]
+        if bool(getattr(args, "plain", False)) and not bool(getattr(args, "json", False)):
+            print(_format_bead_create_human(res))
+        else:
+            print(json.dumps(res, indent=2))
         return 0
     if action == "label":
         res = label_bead(
@@ -7328,9 +7514,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_bd_crt.add_argument("--repo", required=True, help="Local repository path")
     p_bd_crt.add_argument("--title", required=True, help="Bead title")
     p_bd_crt.add_argument("--body", default="", help="Optional bead description")
+    p_bd_crt.add_argument("--acceptance", default="", help="Optional bead acceptance criteria")
     p_bd_crt.add_argument("--priority", type=int, choices=(0, 1, 2, 3, 4), default=2, help="Issue priority (0-4)")
     p_bd_crt.add_argument("--type", choices=("bug", "task"), default="bug", help="Issue type")
     p_bd_crt.add_argument("--label", action="append", default=None, help="Label to add (repeatable)")
+    p_bd_crt.add_argument("--auto-label-jev", action="store_true", default=False, help="Run fail-closed Jev Gate 16 (bead_auto_label) to decide auto-factory label")
+    p_bd_crt.add_argument("--no-auto-label", action="store_true", default=False, help="Explicitly forbid auto-factory labeling and skip Jev Gate 16")
+    p_bd_crt.add_argument("--record-only", action="store_true", default=False, help="Record-only semantics: forbid auto-factory labeling and skip Jev Gate 16")
+    p_bd_crt.add_argument("--proactive-config", default=None, help="Optional path to proactive.json")
+    p_bd_crt.add_argument("--gates-config", default=None, help="Optional path to gates.json")
+    p_bd_crt.add_argument("--json", action="store_true", default=False, help="Emit JSON output (default)")
+    p_bd_crt.add_argument("--plain", action="store_true", default=False, help="Emit concise human-readable single-line output")
     p_bd_crt.add_argument("--no-push", action="store_true", help="Skip best-effort bd dolt push")
     p_bd_crt.add_argument("--timeout", type=float, default=30.0, help="bd create timeout in seconds")
     p_bd_crt.add_argument("--conflict-strategy", choices=("ours", "theirs"), default=None, help="Explicit Dolt conflict resolution strategy if live conflicts block write")

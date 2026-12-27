@@ -4042,6 +4042,7 @@ def file_bead(
     title: str,
     *,
     description: str = "",
+    acceptance: str = "",
     priority: int = 2,
     issue_type: str = "bug",
     labels: Iterable[str] = (),
@@ -4058,13 +4059,14 @@ def file_bead(
     cleaned_title = (title or "").strip()
     if not cleaned_title:
         raise ValueError("file_bead requires a non-empty --title")
-    cleaned_labels = [str(lbl or "").strip() for lbl in labels if str(lbl or "").strip()]
+    cleaned_labels = list(dict.fromkeys(str(lbl or "").strip() for lbl in labels if str(lbl or "").strip()))
     created, warnings, recovery_actions = _create_bead_with_meta(
         root,
         cleaned_title,
         description=description,
         priority=int(priority),
         issue_type=(issue_type or "bug").strip() or "bug",
+        acceptance=acceptance,
         labels=cleaned_labels,
         timeout=timeout,
         conflict_strategy=conflict_strategy,

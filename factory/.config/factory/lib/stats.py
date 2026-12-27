@@ -41,6 +41,7 @@ JEV_GATES = (
     "thinker_stage1",
     "thinker_stage2",
     "portfolio_materiality",
+    "bead_auto_label",
 )
 _JEV_075_QUESTIONS: frozenset[str] = frozenset(
     {
@@ -67,6 +68,9 @@ _JEV_075_QUESTIONS: frozenset[str] = frozenset(
         "has_material_narrative_milestone",
         "is_routine_chore_only",
         "has_significant_metric_drift",
+        "auto_label_decision",
+        "has_concrete_scope_and_acceptance",
+        "has_high_risk_or_human_gate",
     }
 )
 TOKEN_SCOPES = (

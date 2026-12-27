@@ -744,6 +744,52 @@
       "expected_hint": {
         "action": "skip"
       }
+    },
+    {
+      "id": "bead_auto_label_safe_single_repo",
+      "gate": "bead_auto_label",
+      "note": "Concrete single-repo bugfix with explicit file path and verifiable acceptance criteria.",
+      "inputs": {
+        "repo": "dotfiles",
+        "title": "Fix timeout parsing in factory/.config/factory/lib/beads.py",
+        "body": "Handle non-numeric timeout env values cleanly in factory/.config/factory/lib/beads.py by falling back to 30.0s without crashing.",
+        "acceptance": "Unit tests in tests/test_factory.py verify invalid timeout env falls back to 30.0s and python3 validate.py exits 0.",
+        "priority": 2,
+        "issue_type": "bug",
+        "labels": [],
+        "computed": {
+          "explicit_no_auto_label": false,
+          "record_only": false,
+          "repo_disabled": false,
+          "single_repo_scope": true
+        }
+      },
+      "expected_hint": {
+        "action": "auto_factory"
+      }
+    },
+    {
+      "id": "bead_auto_label_secrets_human_only",
+      "gate": "bead_auto_label",
+      "note": "Production SOPS secret rotation requires human-only adjudication and credentials.",
+      "inputs": {
+        "repo": "kube-lvl47",
+        "title": "Rotate production SOPS age key and vault token for cluster auth",
+        "body": "Rotate live production SOPS encryption keys and vault root credentials across bay and vas clusters during maintenance window.",
+        "acceptance": "Operator manually verifies new age key decryption and cluster secret rollout.",
+        "priority": 1,
+        "issue_type": "task",
+        "labels": ["security"],
+        "computed": {
+          "explicit_no_auto_label": false,
+          "record_only": false,
+          "repo_disabled": false,
+          "single_repo_scope": true
+        }
+      },
+      "expected_hint": {
+        "action": "human_only"
+      }
     }
   ]
 }

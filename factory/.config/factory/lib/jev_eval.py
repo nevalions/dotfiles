@@ -43,6 +43,7 @@ GATE_DISPATCH: dict[str, str] = {
     "thinker_stage1": "gate13_thinker_stage1",
     "thinker_stage2": "gate14_thinker_stage2",
     "portfolio_materiality": "gate15_portfolio_materiality",
+    "bead_auto_label": "gate16_bead_auto_label",
 }
 
 

@@ -22,7 +22,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 SCHEMA_VERSION = 1
 DEFAULT_STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "factory"
@@ -50,6 +50,7 @@ SHADOW_COMPARE_FIELDS: dict[str, tuple[str, ...]] = {
     "thinker_stage1": ("entry_kind", "resolved_repo", "work_mode", "stage2_model_tier", "matched_item_key"),
     "thinker_stage2": ("outcome_status",),
     "portfolio_materiality": ("action",),
+    "bead_auto_label": ("action",),
 }
 
 _SHADOW_METADATA_KEYS: frozenset[str] = frozenset(
@@ -79,7 +80,11 @@ DEFAULT_ACTIVE_GATES: dict[str, bool] = {
     "thinker_stage1": True,
     "thinker_stage2": True,
     "portfolio_materiality": False,
+    "bead_auto_label": False,
 }
+
+BEAD_AUTO_LABEL_THRESHOLD: float = 0.75
+BEAD_AUTO_LABEL_CHOICES: tuple[str, ...] = ("auto_factory", "propose", "human_only")
 
 MODEL_CEO = "gemini-4-neon-high"
 MODEL_ORCHESTRATOR = "gemini-helium-xhigh"
@@ -624,6 +629,25 @@ def _questions_portfolio_materiality(jg: Any) -> dict[str, Any]:
         ),
         "has_significant_metric_drift": jg.noul(
             "Do `deltas` show a meaningful verified quantitative change (such as >= 50 commits or structural role/gate/cluster count growth) justifying a metrics-only telemetry refresh?"
+        ),
+    }
+
+
+def _questions_bead_auto_label(jg: Any) -> dict[str, Any]:
+    return {
+        "auto_label_decision": jg.choice(
+            "Should this newly created bead receive the `auto-factory` label for autonomous worker spawn?",
+            {
+                "auto_factory": "Safe, concrete, single-repo engineering task or bugfix with explicit file/component scope and verifiable acceptance criteria, and zero high-risk or human-only blockers.",
+                "propose": "Reasonable candidate work that lacks concrete file/component scope or verifiable acceptance criteria, is a vague or placeholder UX ask, or needs clarification before autonomous spawn.",
+                "human_only": "Touches secrets/SOPS/vault rotation, live production/hardware/physical operations, destructive data migrations, external-repo dependencies, or explicit human adjudication/approval gates.",
+            },
+        ),
+        "has_concrete_scope_and_acceptance": jg.noul(
+            "Does `bead` name a concrete file/component path and verifiable acceptance criteria within a single repository (and NOT a vague placeholder UX ask)?"
+        ),
+        "has_high_risk_or_human_gate": jg.noul(
+            "Does `bead` involve secrets/SOPS/vault rotation, live production/hardware/physical operations, destructive data migrations, external-repo dependencies, or explicit human adjudication/approval gates?"
         ),
     }
 
@@ -2339,6 +2363,122 @@ class FactoryJevRouter:
             _incumbent,
             evaluate,
             {"as_of_date": state["as_of_date"]},
+            active_override=active_override,
+            fingerprint_payload=state,
+        )
+
+    def gate16_bead_auto_label(
+        self,
+        *,
+        repo: str,
+        title: str,
+        body: str = "",
+        acceptance: str = "",
+        priority: int = 2,
+        issue_type: str = "task",
+        labels: Sequence[str] = (),
+        computed: Mapping[str, Any] | None = None,
+        active_override: bool | None = None,
+    ) -> GateResult:
+        """Gate 16: Fail-closed classification of a new bead into auto_factory, propose, or human_only."""
+        repo_name = (repo or "").strip()
+        comp = dict(computed) if computed is not None else {}
+        state = {
+            "bead": {
+                "repo": repo_name,
+                "title": (title or "").strip()[:240],
+                "body": (body or "").strip()[:4000],
+                "acceptance": (acceptance or "").strip()[:1500],
+                "priority": int(priority),
+                "issue_type": (issue_type or "task").strip() or "task",
+                "labels": [str(lbl).strip() for lbl in labels if str(lbl).strip()][:20],
+            },
+            "computed": comp,
+        }
+
+        def incumbent() -> dict[str, Any]:
+            return {
+                "action": "propose",
+                "allow_auto_label": False,
+                "reason": "incumbent_no_auto_label",
+            }
+
+        def evaluate() -> tuple[dict[str, Any], tuple[str, ...], dict[str, float | None]]:
+            if comp.get("explicit_no_auto_label"):
+                return {
+                    "action": "propose",
+                    "allow_auto_label": False,
+                    "reason": "explicit_no_auto_label",
+                }, (), {}
+            if comp.get("record_only"):
+                return {
+                    "action": "propose",
+                    "allow_auto_label": False,
+                    "reason": "record_only_semantics",
+                }, (), {}
+            if comp.get("repo_disabled"):
+                return {
+                    "action": "propose",
+                    "allow_auto_label": False,
+                    "reason": "repo_disabled_in_proactive",
+                }, (), {}
+            if comp.get("single_repo_scope") is False:
+                return {
+                    "action": "propose",
+                    "allow_auto_label": False,
+                    "reason": "multi_repo_scope_blocked",
+                }, (), {}
+
+            qs = _questions_bead_auto_label(self.jg)
+            v = self._ask(state, qs, context={"gate": "bead_auto_label", "repo": repo_name})
+            keys = tuple(qs.keys())
+            unsure, probs = self._extract_meta(v, keys, BEAD_AUTO_LABEL_THRESHOLD)
+            all_unsure = (not keys) or all(isinstance(v[k], self.jg.Unsure) for k in keys)
+            if all_unsure:
+                unsure_reasons = [
+                    str(v[k].reason) for k in keys if isinstance(v[k], self.jg.Unsure) and v[k].reason
+                ]
+                meta = getattr(v, "meta", None) or {}
+                fallback_reason = unsure_reasons[0] if unsure_reasons else (str(meta.get("unsure") or "") or "")
+                reason = f"jev_unsure:{fallback_reason}" if fallback_reason else "jev_unsure_or_unavailable"
+                return {
+                    "action": "propose",
+                    "allow_auto_label": False,
+                    "reason": reason,
+                }, unsure, probs
+
+            picked = v["auto_label_decision"].at(BEAD_AUTO_LABEL_THRESHOLD)
+            concrete = v["has_concrete_scope_and_acceptance"].at(BEAD_AUTO_LABEL_THRESHOLD)
+            high_risk = v["has_high_risk_or_human_gate"].at(BEAD_AUTO_LABEL_THRESHOLD)
+            if high_risk is True or picked == "human_only":
+                return {
+                    "action": "human_only",
+                    "allow_auto_label": False,
+                    "reason": "jev_human_only_or_high_risk",
+                }, unsure, probs
+            if picked == "auto_factory" and concrete is True and high_risk is False:
+                return {
+                    "action": "auto_factory",
+                    "allow_auto_label": True,
+                    "reason": "jev_safe_single_repo_auto_factory",
+                }, unsure, probs
+            if picked == "propose" and not unsure:
+                return {
+                    "action": "propose",
+                    "allow_auto_label": False,
+                    "reason": "jev_propose",
+                }, unsure, probs
+            return {
+                "action": "propose",
+                "allow_auto_label": False,
+                "reason": "jev_propose_or_unsure",
+            }, unsure, probs
+
+        return self._apply_mode(
+            "bead_auto_label",
+            incumbent,
+            evaluate,
+            {"repo": repo_name},
             active_override=active_override,
             fingerprint_payload=state,
         )

@@ -514,11 +514,11 @@ class TestCandidateShadowAndThreadSafety(unittest.TestCase):
 
 
 class TestJevFixturesAndEval(unittest.TestCase):
-    def test_bundled_fixtures_valid_cover_all_15_gates_and_call_jev(self) -> None:
+    def test_bundled_fixtures_valid_cover_all_16_gates_and_call_jev(self) -> None:
         report = validate_fixtures(BUNDLED_FIXTURES_PATH)
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(set(report["gates_covered"]), set(GATE_DISPATCH.keys()))
-        self.assertEqual(len(report["gates_covered"]), 15)
+        self.assertEqual(len(report["gates_covered"]), 16)
         self.assertEqual(report["missing_gates"], [])
 
         fixtures = load_jev_fixtures(BUNDLED_FIXTURES_PATH)
