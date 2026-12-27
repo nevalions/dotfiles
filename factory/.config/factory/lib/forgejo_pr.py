@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -35,8 +36,29 @@ DEFAULT_POLL_INTERVAL = 15.0
 DEFAULT_APPEAR_TIMEOUT = 120.0
 DEFAULT_SETTLE_SECONDS = 15.0
 DEFAULT_API_TIMEOUT = 60.0
+DEFAULT_MERGE_TIMEOUT = 180.0
+DEFAULT_MERGE_RECOVERY_ATTEMPTS = 4
+DEFAULT_MERGE_RECOVERY_DELAY = 3.0
 DEFAULT_API_ATTEMPTS = 4
 DEFAULT_API_RETRY_DELAY = 2.0
+
+
+def resolve_merge_timeout(override: float | None = None) -> float:
+    """Resolve Forgejo PR merge timeout from explicit override, env var, or default."""
+    if override is not None:
+        val = float(override)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"merge_timeout must be a finite positive number, got {override!r}")
+        return val
+    raw = os.environ.get("FACTORY_FORGEJO_MERGE_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = 0.0
+        if math.isfinite(val) and val > 0:
+            return val
+    return DEFAULT_MERGE_TIMEOUT
 
 _WIP_TITLE_RE = re.compile(r"^\s*(?:wip|draft)(?:\s*:|\s+)", re.IGNORECASE)
 _REMOTE_URL_RE = re.compile(
@@ -119,6 +141,7 @@ class ForgejoClient:
         token: str,
         *,
         timeout: float = DEFAULT_API_TIMEOUT,
+        merge_timeout: float | None = None,
         attempts: int = DEFAULT_API_ATTEMPTS,
         retry_delay: float = DEFAULT_API_RETRY_DELAY,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -126,6 +149,7 @@ class ForgejoClient:
         self.api_base = api_base.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.merge_timeout = resolve_merge_timeout(merge_timeout)
         self.attempts = max(1, attempts)
         self.retry_delay = max(0.0, retry_delay)
         self._sleep = sleep_fn
@@ -137,7 +161,11 @@ class ForgejoClient:
         payload: Mapping[str, Any] | None = None,
         *,
         retry_404: bool = True,
+        timeout: float | None = None,
     ) -> Any:
+        req_timeout = self.timeout if timeout is None else float(timeout)
+        if not math.isfinite(req_timeout) or req_timeout <= 0:
+            raise ValueError(f"timeout must be a finite positive number, got {req_timeout!r}")
         url = f"{self.api_base}/{path.lstrip('/')}"
         body_bytes = (
             json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -159,7 +187,7 @@ class ForgejoClient:
                     url,
                     headers,
                     body_bytes,
-                    self.timeout,
+                    req_timeout,
                     response_label="Forgejo API",
                     allow_empty=True,
                 )
@@ -235,6 +263,7 @@ class ForgejoClient:
         head_commit_id: str,
         delete_branch_after_merge: bool = True,
         merge_when_checks_succeed: bool = False,
+        timeout: float | None = None,
     ) -> Any:
         payload: dict[str, Any] = {
             "Do": "squash",
@@ -245,7 +274,13 @@ class ForgejoClient:
         }
         if merge_when_checks_succeed:
             payload["merge_when_checks_succeed"] = True
-        return self.request("POST", f"repos/{repo}/pulls/{number}/merge", payload)
+        req_timeout = self.merge_timeout if timeout is None else resolve_merge_timeout(timeout)
+        return self.request(
+            "POST",
+            f"repos/{repo}/pulls/{number}/merge",
+            payload,
+            timeout=req_timeout,
+        )
 
     def update_pull_branch(self, repo: str, number: int) -> Any:
         """Merge the base branch into an outdated pull request branch."""
@@ -964,6 +999,136 @@ def _default_pr_title_and_body(
     return resolved_title, resolved_body
 
 
+def _is_merge_transport_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, ForgejoAPIError):
+        return exc.status is None or exc.status in (502, 503, 504)
+    return False
+
+
+def _find_landed_commit_on_remote(
+    wt: Path,
+    *,
+    remote: str,
+    base_branch: str,
+    pre_merge_remote_sha: str,
+    head_sha: str,
+) -> str | None:
+    fetch = _git(wt, "fetch", "--prune", remote, base_branch)
+    if fetch.returncode != 0:
+        return None
+    remote_ref = f"{remote}/{base_branch}"
+    fetched_sha = _git(wt, "rev-parse", remote_ref).stdout.strip()
+    if not fetched_sha:
+        return None
+    if head_sha:
+        anc = _git(wt, "merge-base", "--is-ancestor", head_sha, remote_ref)
+        if anc.returncode == 0:
+            return fetched_sha
+    if not pre_merge_remote_sha or fetched_sha == pre_merge_remote_sha or not head_sha:
+        return None
+    head_tree_proc = _git(wt, "rev-parse", f"{head_sha}^{{tree}}")
+    base_tree_proc = _git(wt, "rev-parse", f"{pre_merge_remote_sha}^{{tree}}")
+    if head_tree_proc.returncode != 0 or base_tree_proc.returncode != 0:
+        return None
+    head_tree = head_tree_proc.stdout.strip()
+    base_tree = base_tree_proc.stdout.strip()
+    if not head_tree or not base_tree or head_tree == base_tree:
+        return None
+    log_proc = _git(
+        wt,
+        "log",
+        "-n",
+        "20",
+        "--format=%H %T",
+        f"{pre_merge_remote_sha}..{remote_ref}",
+    )
+    if log_proc.returncode != 0:
+        return None
+    for line in log_proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == head_tree:
+            return parts[0]
+    return None
+
+
+def _recover_merged_pr_after_merge_error(
+    exc: BaseException,
+    *,
+    client: ForgejoClient,
+    wt: Path,
+    repo_slug: str,
+    pr_number: int,
+    pr_url: str,
+    remote: str,
+    lane_branch: str,
+    base_branch: str,
+    pre_merge_remote_sha: str,
+    head_sha: str,
+    poll_interval: float,
+    sleep_fn: Callable[[float], None],
+    log: Callable[[str], None],
+    recovery_attempts: int = DEFAULT_MERGE_RECOVERY_ATTEMPTS,
+    recovery_delay: float = DEFAULT_MERGE_RECOVERY_DELAY,
+) -> dict[str, Any] | None:
+    if not _is_merge_transport_timeout(exc):
+        try:
+            check_pr = client.get_pull(repo_slug, pr_number)
+        except (ForgejoAPIError, TimeoutError):
+            return None
+        return check_pr if isinstance(check_pr, dict) and check_pr.get("merged") else None
+
+    log(f"PR #{pr_number}: merge request hit transport/timeout error ({exc}); checking whether merge landed")
+    attempts = max(1, int(recovery_attempts))
+    delay = max(0.0, min(float(poll_interval), float(recovery_delay)))
+    for attempt in range(1, attempts + 1):
+        try:
+            check_pr = client.get_pull(repo_slug, pr_number)
+        except (ForgejoAPIError, TimeoutError):
+            check_pr = None
+        if isinstance(check_pr, dict) and check_pr.get("merged"):
+            log(f"PR #{pr_number}: confirmed merged via API get_pull on recovery attempt {attempt}/{attempts}")
+            return check_pr
+
+        try:
+            found_pr = _find_merged_pr(
+                client,
+                repo_slug,
+                head_branch=lane_branch,
+                base_branch=base_branch,
+                head_sha=head_sha,
+            )
+        except (ForgejoAPIError, TimeoutError):
+            found_pr = None
+        if isinstance(found_pr, dict) and found_pr.get("merged"):
+            log(f"PR #{pr_number}: confirmed merged via closed PR lookup on recovery attempt {attempt}/{attempts}")
+            return found_pr
+
+        landed_sha = _find_landed_commit_on_remote(
+            wt,
+            remote=remote,
+            base_branch=base_branch,
+            pre_merge_remote_sha=pre_merge_remote_sha,
+            head_sha=head_sha,
+        )
+        if landed_sha:
+            log(
+                f"PR #{pr_number}: confirmed landed on {remote}/{base_branch} "
+                f"as {landed_sha[:12]} via git fetch on recovery attempt {attempt}/{attempts}"
+            )
+            return {
+                "number": pr_number,
+                "merged": True,
+                "merge_commit_sha": landed_sha,
+                "html_url": pr_url,
+            }
+
+        if attempt < attempts and delay > 0:
+            sleep_fn(delay)
+    return None
+
+
 def _verify_merge_on_remote(
     wt: Path,
     *,
@@ -1039,6 +1204,7 @@ def deliver_pr(
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     appear_timeout: float = DEFAULT_APPEAR_TIMEOUT,
     settle_seconds: float = DEFAULT_SETTLE_SECONDS,
+    merge_timeout: float | None = None,
     delete_branch_after_merge: bool = True,
     client: ForgejoClient | None = None,
     repo_slug: str | None = None,
@@ -1055,6 +1221,9 @@ def deliver_pr(
     """Push reviewed branch, open/reuse Forgejo PR, wait for PR CI, and squash-merge on green."""
     if no_merge and approve_merge:
         raise ValueError("Cannot combine --no-merge and --approve-merge.")
+    resolved_merge_timeout: float | None = (
+        resolve_merge_timeout(merge_timeout) if merge_timeout is not None else None
+    )
     log = log_fn or (lambda msg: print(f"[deliver-pr] {msg}", file=sys.stderr, flush=True))
 
     wt = Path(worktree).resolve()
@@ -1134,7 +1303,12 @@ def deliver_pr(
         )
         repo_slug = repo_slug or parsed_slug
         if client is None:
-            client = ForgejoClient(api_base, load_forgejo_token(), sleep_fn=sleep_fn)
+            client = ForgejoClient(
+                api_base,
+                load_forgejo_token(),
+                merge_timeout=resolved_merge_timeout,
+                sleep_fn=sleep_fn,
+            )
 
     head_sha = _git(wt, "rev-parse", "HEAD").stdout.strip()
     if not head_sha:
@@ -1607,20 +1781,37 @@ def deliver_pr(
                 "Rebase/merge base branch, re-run checks, re-freeze, and re-review."
             )
         merge_title = (title or "").strip() or existing_title or pr_title
+        pre_merge_remote_sha = _git(wt, "rev-parse", f"{remote}/{base_branch}").stdout.strip()
+        merge_kwargs: dict[str, Any] = {
+            "title": merge_title,
+            "message": pr_body,
+            "head_commit_id": head_sha,
+            "delete_branch_after_merge": delete_branch_after_merge,
+        }
+        if resolved_merge_timeout is not None:
+            merge_kwargs["timeout"] = resolved_merge_timeout
         try:
-            client.merge_pull(
-                repo_slug,
-                pr_number,
-                title=merge_title,
-                message=pr_body,
-                head_commit_id=head_sha,
-                delete_branch_after_merge=delete_branch_after_merge,
+            client.merge_pull(repo_slug, pr_number, **merge_kwargs)
+        except (ForgejoAPIError, TimeoutError) as exc:
+            recovered = _recover_merged_pr_after_merge_error(
+                exc,
+                client=client,
+                wt=wt,
+                repo_slug=repo_slug,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                remote=remote,
+                lane_branch=lane_branch,
+                base_branch=base_branch,
+                pre_merge_remote_sha=pre_merge_remote_sha,
+                head_sha=head_sha,
+                poll_interval=poll_interval,
+                sleep_fn=sleep_fn,
+                log=log,
             )
-        except ForgejoAPIError:
-            check_pr = client.get_pull(repo_slug, pr_number)
-            if not check_pr.get("merged"):
+            if recovered is None:
                 raise
-            pre_merge_pr = check_pr
+            pre_merge_pr = recovered
         else:
             pre_merge_pr = client.get_pull(repo_slug, pr_number)
         if not pre_merge_pr.get("merged"):

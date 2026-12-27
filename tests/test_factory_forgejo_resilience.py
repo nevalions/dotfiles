@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import io
+import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -540,6 +544,490 @@ class TestGitTransportRetryAndTimeouts(unittest.TestCase):
     def test_proactive_default_beads_sync_interval_is_900s(self) -> None:
         self.assertEqual(proactive.DEFAULT_BEADS_SYNC_INTERVAL_S, 900.0)
         self.assertEqual(proactive.ProactiveConfig().beads_sync_interval_s, 900.0)
+
+
+def _git_cmd(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_reviewed_pr_worktree(base: Path, *, branch: str = "factory/v7o-1") -> tuple[Path, Path, str, str]:
+    origin = base / "origin.git"
+    seed = base / "seed"
+    wt = base / "wt"
+
+    _git_cmd(base, "init", "--bare", "-b", "main", str(origin))
+    _git_cmd(base, "clone", str(origin), str(seed))
+    _git_cmd(seed, "config", "user.email", "test@example.com")
+    _git_cmd(seed, "config", "user.name", "Test")
+    (seed / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git_cmd(seed, "add", "app.py")
+    _git_cmd(seed, "commit", "-m", "initial")
+    _git_cmd(seed, "push", "-u", "origin", "main")
+    base_sha = _git_cmd(seed, "rev-parse", "HEAD")
+
+    _git_cmd(base, "clone", str(origin), str(wt))
+    _git_cmd(wt, "config", "user.email", "test@example.com")
+    _git_cmd(wt, "config", "user.name", "Test")
+    _git_cmd(wt, "checkout", "-b", branch)
+    (wt / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git_cmd(wt, "add", "app.py")
+    _git_cmd(wt, "commit", "-m", "feat: raise merge timeout")
+    head_sha = _git_cmd(wt, "rev-parse", "HEAD")
+
+    fdir = wt / ".factory"
+    fdir.mkdir(parents=True, exist_ok=True)
+    artifacts.write_json(
+        fdir / "task.json",
+        {
+            "issue_id": "v7o-1",
+            "title": "Raise merge timeout",
+            "base_branch": "main",
+            "branch": branch,
+            "delivery_mode": "deliver",
+            "repo_policy": {"delivery_style": "pr_ci"},
+        },
+    )
+    artifacts.freeze_candidate(
+        wt,
+        base_sha=base_sha,
+        checks=[{"command": "true", "exit_code": 0}],
+        summary="ready",
+    )
+    cand = artifacts.read_json(fdir / "candidate.json")
+    assert cand is not None
+    (fdir / "review.md").write_text(
+        f"VERDICT: PASS\nCANDIDATE_SHA256: {cand['candidate_sha256']}\n",
+        encoding="utf-8",
+    )
+    return origin, wt, base_sha, head_sha
+
+
+def _land_squash_commit_on_origin(base: Path, origin: Path, *, content: str, message: str) -> str:
+    pusher = base / "pusher"
+    if not pusher.exists():
+        _git_cmd(base, "clone", str(origin), str(pusher))
+        _git_cmd(pusher, "config", "user.email", "merge@example.com")
+        _git_cmd(pusher, "config", "user.name", "Merge Bot")
+    else:
+        _git_cmd(pusher, "pull", "--ff-only", "origin", "main")
+    (pusher / "app.py").write_text(content, encoding="utf-8")
+    _git_cmd(pusher, "add", "app.py")
+    _git_cmd(pusher, "commit", "-m", message)
+    _git_cmd(pusher, "push", "origin", "main")
+    return _git_cmd(pusher, "rev-parse", "HEAD")
+
+
+class _MergeRecoveryClient:
+    def __init__(
+        self,
+        *,
+        head_sha: str,
+        branch: str,
+        merge_exc: BaseException,
+        get_pull_after_merge: list[dict[str, object] | BaseException],
+        closed_pulls_after_merge: list[list[dict[str, object]] | BaseException] | None = None,
+        on_merge: object | None = None,
+    ) -> None:
+        self.head_sha = head_sha
+        self.branch = branch
+        self.merge_exc = merge_exc
+        self.get_pull_after_merge = list(get_pull_after_merge)
+        self.closed_pulls_after_merge = list(closed_pulls_after_merge or [])
+        self.on_merge = on_merge
+        self.merge_called = False
+        self.merge_calls: list[dict[str, object]] = []
+        self.get_pull_after_merge_calls = 0
+        self.list_closed_after_merge_calls = 0
+        self.pr_open: dict[str, object] | None = None
+
+    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50, page: int = 1, sort: str | None = None):
+        if state == "open":
+            return [self.pr_open] if self.pr_open is not None else []
+        if not self.merge_called:
+            return []
+        self.list_closed_after_merge_calls += 1
+        if not self.closed_pulls_after_merge:
+            return []
+        idx = min(self.list_closed_after_merge_calls - 1, len(self.closed_pulls_after_merge) - 1)
+        item = self.closed_pulls_after_merge[idx]
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def create_pull(self, repo: str, *, head: str, base: str, title: str, body: str):
+        self.pr_open = {
+            "number": 59,
+            "html_url": "https://git.example/owner/repo/pulls/59",
+            "title": title,
+            "draft": False,
+            "state": "open",
+            "merged": False,
+            "mergeable": True,
+            "head": {"ref": head, "sha": self.head_sha},
+            "base": {"ref": base},
+        }
+        return dict(self.pr_open)
+
+    def get_branch_protection(self, repo: str, branch: str):
+        return {"status_check_contexts": ["ci/test"]}
+
+    def get_pull(self, repo: str, number: int):
+        if not self.merge_called:
+            assert self.pr_open is not None
+            return dict(self.pr_open)
+        self.get_pull_after_merge_calls += 1
+        if not self.get_pull_after_merge:
+            assert self.pr_open is not None
+            return dict(self.pr_open)
+        idx = min(self.get_pull_after_merge_calls - 1, len(self.get_pull_after_merge) - 1)
+        item = self.get_pull_after_merge[idx]
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def get_commit_status(self, repo: str, sha: str):
+        return {"state": "success", "statuses": [{"context": "ci/test", "status": "success"}]}
+
+    def merge_pull(self, repo: str, number: int, **kwargs):
+        self.merge_called = True
+        self.merge_calls.append({"repo": repo, "number": number, **kwargs})
+        if callable(self.on_merge):
+            self.on_merge()
+        raise self.merge_exc
+
+
+class TestForgejoMergeTimeoutAndRecovery(unittest.TestCase):
+    def test_request_timeout_default_override_and_invalid_values(self) -> None:
+        seen_timeouts: list[float] = []
+
+        def fake_req(method, url, headers, body_bytes, timeout, **kwargs):
+            seen_timeouts.append(timeout)
+            return {}
+
+        client = forgejo_pr.ForgejoClient("https://git.example/api/v1", "tok", attempts=1)
+        with mock.patch.object(forgejo_pr, "request_json_with_socks_fallback", side_effect=fake_req):
+            client.request("GET", "repos/owner/repo/pulls?state=open")
+            client.request("POST", "repos/owner/repo/pulls/1/merge", {}, timeout=123.5)
+
+        self.assertEqual(seen_timeouts, [60.0, 123.5])
+
+        for bad in (0.0, -5.0, math.nan, math.inf, -math.inf):
+            with self.assertRaises(ValueError):
+                client.request("GET", "repos/owner/repo/pulls", timeout=bad)
+            with self.assertRaises(ValueError):
+                forgejo_pr.resolve_merge_timeout(bad)
+
+    def test_merge_pull_timeout_precedence_and_non_merge_stays_60s(self) -> None:
+        seen: list[tuple[str, str, float]] = []
+
+        def fake_req(method, url, headers, body_bytes, timeout, **kwargs):
+            seen.append((method, url, timeout))
+            return {}
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "FACTORY_FORGEJO_MERGE_TIMEOUT"}
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            client = forgejo_pr.ForgejoClient("https://git.example/api/v1", "tok", attempts=1)
+            self.assertEqual(client.timeout, 60.0)
+            self.assertEqual(client.merge_timeout, 180.0)
+            with mock.patch.object(forgejo_pr, "request_json_with_socks_fallback", side_effect=fake_req):
+                client.get_pull("owner/repo", 5)
+                client.create_pull("owner/repo", head="f/a", base="main", title="t", body="b")
+                client.merge_pull("owner/repo", 5, title="t", message="m", head_commit_id="abc")
+                client.merge_pull("owner/repo", 5, title="t", message="m", head_commit_id="abc", timeout=300.0)
+
+        self.assertEqual(seen[0][2], 60.0)
+        self.assertEqual(seen[1][2], 60.0)
+        self.assertEqual(seen[2][2], 180.0)
+        self.assertEqual(seen[3][2], 300.0)
+
+        with mock.patch.dict(os.environ, {"FACTORY_FORGEJO_MERGE_TIMEOUT": "210"}, clear=False):
+            env_client = forgejo_pr.ForgejoClient("https://git.example/api/v1", "tok", attempts=1)
+            self.assertEqual(env_client.merge_timeout, 210.0)
+            explicit_client = forgejo_pr.ForgejoClient(
+                "https://git.example/api/v1", "tok", merge_timeout=275.0, attempts=1
+            )
+            self.assertEqual(explicit_client.merge_timeout, 275.0)
+            seen_env: list[float] = []
+
+            def fake_req_env(method, url, headers, body_bytes, timeout, **kwargs):
+                seen_env.append(timeout)
+                return {}
+
+            with mock.patch.object(forgejo_pr, "request_json_with_socks_fallback", side_effect=fake_req_env):
+                env_client.merge_pull("owner/repo", 5, title="t", message="m", head_commit_id="abc")
+                explicit_client.merge_pull("owner/repo", 5, title="t", message="m", head_commit_id="abc")
+            self.assertEqual(seen_env, [210.0, 275.0])
+
+        with mock.patch.dict(os.environ, {"FACTORY_FORGEJO_MERGE_TIMEOUT": "invalid"}, clear=False):
+            self.assertEqual(forgejo_pr.resolve_merge_timeout(), forgejo_pr.DEFAULT_MERGE_TIMEOUT)
+
+    def test_deliver_pr_recovers_timeout_after_land_via_delayed_get_pull(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin, wt, _, head_sha = _init_reviewed_pr_worktree(base)
+            landed_holder: list[str] = []
+            sleeps: list[float] = []
+
+            def land() -> None:
+                landed_holder.append(
+                    _land_squash_commit_on_origin(base, origin, content="VALUE = 2\n", message="squash PR #59")
+                )
+
+            merged_pr = {
+                "number": 59,
+                "merged": True,
+                "merge_commit_sha": "",
+                "html_url": "https://git.example/owner/repo/pulls/59",
+            }
+
+            class _DelayedClient(_MergeRecoveryClient):
+                def get_pull(self, repo: str, number: int):
+                    if self.merge_called and self.get_pull_after_merge_calls == 1:
+                        merged_pr["merge_commit_sha"] = landed_holder[0]
+                    return super().get_pull(repo, number)
+
+                def list_pulls(self, repo: str, *, state: str = "open", limit: int = 50, page: int = 1, sort: str | None = None):
+                    if state == "closed" and self.merge_called:
+                        return []
+                    return super().list_pulls(repo, state=state, limit=limit, page=page, sort=sort)
+
+            client = _DelayedClient(
+                head_sha=head_sha,
+                branch="factory/v7o-1",
+                merge_exc=forgejo_pr.ForgejoAPIError("POST", "repos/owner/repo/pulls/59/merge", None, "timed out"),
+                get_pull_after_merge=[
+                    {"number": 59, "merged": False, "head": {"sha": head_sha}},
+                    merged_pr,
+                ],
+                on_merge=land,
+            )
+
+            with mock.patch.object(
+                forgejo_pr,
+                "_find_landed_commit_on_remote",
+                return_value=None,
+            ):
+                res = forgejo_pr.deliver_pr(
+                    wt,
+                    client=client,  # type: ignore[arg-type]
+                    repo_slug="owner/repo",
+                    merge_timeout=240.0,
+                    poll_interval=15.0,
+                    settle_seconds=0.0,
+                    sleep_fn=sleeps.append,
+                    use_ci_bridge=False,
+                    log_fn=lambda _m: None,
+                )
+
+            self.assertEqual(res["status"], "delivered")
+            self.assertTrue(res["remote_verified"])
+            self.assertEqual(res["merge_commit_sha"], landed_holder[0])
+            self.assertEqual(client.merge_calls[0]["timeout"], 240.0)
+            self.assertEqual(sleeps, [forgejo_pr.DEFAULT_MERGE_RECOVERY_DELAY])
+
+    def test_deliver_pr_recovers_timeout_after_land_via_find_merged_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin, wt, _, head_sha = _init_reviewed_pr_worktree(base)
+            landed_holder: list[str] = []
+
+            def land() -> None:
+                landed_holder.append(
+                    _land_squash_commit_on_origin(base, origin, content="VALUE = 2\n", message="squash PR #59")
+                )
+
+            closed_doc = {
+                "number": 59,
+                "merged": True,
+                "merge_commit_sha": "",
+                "html_url": "https://git.example/owner/repo/pulls/59",
+                "head": {"ref": "factory/v7o-1", "sha": head_sha},
+                "base": {"ref": "main"},
+            }
+
+            def land_and_populate() -> None:
+                land()
+                closed_doc["merge_commit_sha"] = landed_holder[0]
+
+            client = _MergeRecoveryClient(
+                head_sha=head_sha,
+                branch="factory/v7o-1",
+                merge_exc=TimeoutError("read timed out"),
+                get_pull_after_merge=[
+                    forgejo_pr.ForgejoAPIError("GET", "repos/owner/repo/pulls/59", 503, "busy"),
+                ],
+                closed_pulls_after_merge=[[closed_doc]],
+                on_merge=land_and_populate,
+            )
+
+            res = forgejo_pr.deliver_pr(
+                wt,
+                client=client,  # type: ignore[arg-type]
+                repo_slug="owner/repo",
+                settle_seconds=0.0,
+                sleep_fn=lambda _s: None,
+                use_ci_bridge=False,
+                log_fn=lambda _m: None,
+            )
+
+            self.assertEqual(res["status"], "delivered")
+            self.assertEqual(res["merge_commit_sha"], landed_holder[0])
+            self.assertNotIn("timeout", client.merge_calls[0])
+
+    def test_deliver_pr_recovers_timeout_after_land_via_git_fetch_tree_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            origin, wt, _, head_sha = _init_reviewed_pr_worktree(base)
+            landed_holder: list[str] = []
+
+            def land() -> None:
+                landed_holder.append(
+                    _land_squash_commit_on_origin(base, origin, content="VALUE = 2\n", message="squash PR #59")
+                )
+
+            client = _MergeRecoveryClient(
+                head_sha=head_sha,
+                branch="factory/v7o-1",
+                merge_exc=forgejo_pr.ForgejoAPIError("POST", "repos/owner/repo/pulls/59/merge", 504, "gateway timeout"),
+                get_pull_after_merge=[
+                    forgejo_pr.ForgejoAPIError("GET", "repos/owner/repo/pulls/59", 504, "gateway timeout"),
+                ],
+                closed_pulls_after_merge=[
+                    forgejo_pr.ForgejoAPIError("GET", "repos/owner/repo/pulls", 504, "gateway timeout"),
+                ],
+                on_merge=land,
+            )
+
+            res = forgejo_pr.deliver_pr(
+                wt,
+                client=client,  # type: ignore[arg-type]
+                repo_slug="owner/repo",
+                settle_seconds=0.0,
+                sleep_fn=lambda _s: None,
+                use_ci_bridge=False,
+                log_fn=lambda _m: None,
+            )
+
+            self.assertEqual(res["status"], "delivered")
+            self.assertTrue(res["remote_verified"])
+            self.assertEqual(res["commit_sha"], landed_holder[0])
+            self.assertEqual(res["merge_commit_sha"], landed_holder[0])
+
+    def test_deliver_pr_timeout_does_not_false_recover_on_unrelated_commit_or_no_land(self) -> None:
+        for land_unrelated in (False, True):
+            with self.subTest(land_unrelated=land_unrelated):
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    origin, wt, _, head_sha = _init_reviewed_pr_worktree(base)
+
+                    def maybe_land_unrelated() -> None:
+                        if land_unrelated:
+                            _land_squash_commit_on_origin(
+                                base,
+                                origin,
+                                content="VALUE = 999\n",
+                                message="unrelated concurrent commit",
+                            )
+
+                    sleeps: list[float] = []
+                    client = _MergeRecoveryClient(
+                        head_sha=head_sha,
+                        branch="factory/v7o-1",
+                        merge_exc=forgejo_pr.ForgejoAPIError(
+                            "POST",
+                            "repos/owner/repo/pulls/59/merge",
+                            None,
+                            "timed out",
+                        ),
+                        get_pull_after_merge=[
+                            {"number": 59, "merged": False, "head": {"sha": head_sha}},
+                        ],
+                        closed_pulls_after_merge=[[]],
+                        on_merge=maybe_land_unrelated,
+                    )
+
+                    with self.assertRaises(forgejo_pr.ForgejoAPIError) as ctx:
+                        forgejo_pr.deliver_pr(
+                            wt,
+                            client=client,  # type: ignore[arg-type]
+                            repo_slug="owner/repo",
+                            settle_seconds=0.0,
+                            sleep_fn=sleeps.append,
+                            use_ci_bridge=False,
+                            log_fn=lambda _m: None,
+                        )
+
+                    self.assertIn("timed out", str(ctx.exception))
+                    self.assertEqual(
+                        len(sleeps),
+                        forgejo_pr.DEFAULT_MERGE_RECOVERY_ATTEMPTS - 1,
+                    )
+                    delivery = artifacts.read_json(wt / ".factory" / "delivery.json")
+                    self.assertIsNotNone(delivery)
+                    assert delivery is not None
+                    self.assertNotEqual(delivery.get("status"), "delivered")
+
+    def test_deliver_pr_non_transport_409_checks_get_pull_once_and_reraises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            _, wt, _, head_sha = _init_reviewed_pr_worktree(base)
+            sleeps: list[float] = []
+            client = _MergeRecoveryClient(
+                head_sha=head_sha,
+                branch="factory/v7o-1",
+                merge_exc=forgejo_pr.ForgejoAPIError("POST", "repos/owner/repo/pulls/59/merge", 409, "conflict"),
+                get_pull_after_merge=[
+                    {"number": 59, "merged": False, "head": {"sha": head_sha}},
+                ],
+            )
+
+            with self.assertRaises(forgejo_pr.ForgejoAPIError) as ctx:
+                forgejo_pr.deliver_pr(
+                    wt,
+                    client=client,  # type: ignore[arg-type]
+                    repo_slug="owner/repo",
+                    settle_seconds=0.0,
+                    sleep_fn=sleeps.append,
+                    use_ci_bridge=False,
+                    log_fn=lambda _m: None,
+                )
+
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(client.get_pull_after_merge_calls, 1)
+            self.assertEqual(client.list_closed_after_merge_calls, 0)
+            self.assertEqual(sleeps, [])
+
+    def test_factory_ctl_deliver_pr_merge_timeout_flag(self) -> None:
+        ctl_path = DOTFILES_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
+        spec = spec_from_loader(
+            "factory_ctl_dpr_timeout_mod",
+            SourceFileLoader("factory_ctl_dpr_timeout_mod", str(ctl_path)),
+        )
+        assert spec is not None and spec.loader is not None
+        ctl_mod = module_from_spec(spec)
+        spec.loader.exec_module(ctl_mod)
+
+        seen_kwargs: list[dict[str, object]] = []
+
+        def fake_deliver_pr(worktree, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return {"status": "delivered"}
+
+        with mock.patch.object(ctl_mod, "deliver_pr", side_effect=fake_deliver_pr):
+            with mock.patch("sys.stdout", new=io.StringIO()):
+                rc1 = ctl_mod.main(["--dry-run", "deliver-pr", "."])
+                rc2 = ctl_mod.main(["--dry-run", "deliver-pr", ".", "--merge-timeout", "240"])
+
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertIsNone(seen_kwargs[0]["merge_timeout"])
+        self.assertEqual(seen_kwargs[1]["merge_timeout"], 240.0)
 
 
 if __name__ == "__main__":

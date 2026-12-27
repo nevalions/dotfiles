@@ -74,6 +74,7 @@ from lib.forgejo_logs import (  # noqa: E402
 from lib.forgejo_pr import (  # noqa: E402
     DEFAULT_APPEAR_TIMEOUT,
     DEFAULT_CHECKS_TIMEOUT,
+    DEFAULT_MERGE_TIMEOUT,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_SETTLE_SECONDS,
     deliver_pr,
@@ -1984,6 +1985,7 @@ def cmd_deliver_pr(args: argparse.Namespace) -> int:
         poll_interval=float(args.poll_interval),
         appear_timeout=float(args.appear_timeout),
         settle_seconds=float(args.settle_seconds),
+        merge_timeout=getattr(args, "merge_timeout", None),
         delete_branch_after_merge=not bool(args.keep_remote_branch),
     )
     if not args.dry_run and res.get("status") in ("delivered", "pr_ci_passed"):
@@ -6792,6 +6794,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpr.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help="Seconds between Forgejo CI polls")
     p_dpr.add_argument("--appear-timeout", type=float, default=DEFAULT_APPEAR_TIMEOUT, help="Max seconds to wait for first CI status")
     p_dpr.add_argument("--settle-seconds", type=float, default=DEFAULT_SETTLE_SECONDS, help="Stability window after all seen checks turn green")
+    p_dpr.add_argument(
+        "--merge-timeout",
+        type=float,
+        default=None,
+        help=(
+            "HTTP timeout in seconds for Forgejo PR merge POST "
+            f"(default: FACTORY_FORGEJO_MERGE_TIMEOUT env or {int(DEFAULT_MERGE_TIMEOUT)}s)"
+        ),
+    )
     p_dpr.add_argument("--keep-remote-branch", action="store_true", help="Do not delete remote feature branch on merge")
     p_dpr.set_defaults(func=cmd_deliver_pr)
 
