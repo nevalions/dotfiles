@@ -301,6 +301,7 @@ from lib.wiki_hub import (  # noqa: E402
     load_wiki_config,
     preflight_wiki_delta_markdown,
     process_next_wiki_delta,
+    rotate_wiki_log,
     validate_wiki_delta,
 )
 from lib.wiki_search import (  # noqa: E402
@@ -2571,6 +2572,20 @@ def cmd_wiki(args: argparse.Namespace) -> int:
         res = ensure_wiki_hub_synced(cfg, auto_clone=bool(args.auto_clone))
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+
+    if action == "rotate-log":
+        try:
+            res = rotate_wiki_log(
+                wiki_dir=Path(args.dir).expanduser() if args.dir else None,
+                cfg=cfg,
+                before_month=args.before,
+                dry_run=bool(args.dry_run),
+            )
+        except (OSError, ValueError, WikiValidationError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
 
     if action == "validate":
         try:
@@ -6793,6 +6808,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk_search.add_argument("--include-raw", action="store_true", help="Include RW/raw-evidence/ files when --category is all")
     p_wk_search.add_argument("--json", action="store_true", help="Emit structured JSON output")
     p_wk_search.set_defaults(func=cmd_wiki)
+
+    p_wk_rot = wk_sub.add_parser("rotate-log", help="Archive completed prior-month RW/log.md entries into RW/logs/YYYY-MM.md")
+    p_wk_rot.add_argument("--dir", help="Override wiki hub directory")
+    p_wk_rot.add_argument("--before", help="Archive entries strictly before YYYY-MM (default: current UTC month)")
+    p_wk_rot.add_argument("--dry-run", action="store_true", help="Report planned rotation without modifying files")
+    p_wk_rot.add_argument("--json", action="store_true")
+    p_wk_rot.set_defaults(func=cmd_wiki)
 
     p_dr = sub.add_parser("drain", help="Summarize active lanes for workday end")
     p_dr.set_defaults(func=cmd_drain)

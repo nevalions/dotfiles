@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -31,9 +32,12 @@ from lib.fleet import (  # noqa: E402
 from lib.herdr_client import HerdrClient  # noqa: E402
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.wiki_hub import (  # noqa: E402
+    INDEX_SUMMARY_MAX_LEN,
     WIKI_HUB_LINT_DEDUPE_KEY,
     WikiHubConfig,
     WikiValidationError,
+    _format_index_bullet,
+    _truncate_index_summary,
     apply_delta_to_worktree,
     decode_delta_b64,
     drain_wiki_queue,
@@ -46,8 +50,10 @@ from lib.wiki_hub import (  # noqa: E402
     inspect_wiki_hub,
     preflight_wiki_delta_markdown,
     process_next_wiki_delta,
+    rotate_wiki_log,
     sanitize_markdown_text,
     validate_wiki_delta,
+    verify_wiki_worktree,
 )
 
 _TEST_ENV_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
@@ -338,7 +344,15 @@ class TestFactoryWikiHub(unittest.TestCase):
 
             log_text = (hub / "RW" / "log.md").read_text(encoding="utf-8")
             self.assertIn("ingest | Lane 1 delivery", log_text)
-            self.assertIn("cleanup | commit ", log_text)
+            self.assertNotIn("cleanup | commit ", log_text)
+            self.assertEqual(
+                _git(["log", "-1", "--format=%s", remote_sha], cwd=hub),
+                "docs: ingest Lane 1 delivery",
+            )
+            self.assertIn(
+                f"Factory-Wiki-Receipt: {delta['receipt_id']}",
+                _git(["log", "-1", "--format=%B", remote_sha], cwd=hub),
+            )
 
     def test_lint_fail_closed_and_retry_recovery(self) -> None:
         with tempfile.TemporaryDirectory(prefix="wiki-fail-") as td:
@@ -952,11 +966,12 @@ class TestFactoryWikiHub(unittest.TestCase):
             bare, seed = _create_wiki_origin(base)
 
             # Seed >800 bytes of pre-existing markdownlint errors across log.md, index.md, and topic page.
+            current_month = datetime.now(timezone.utc).strftime("%Y-%m")
             legacy_log_lines = ["# Wiki log", ""]
             for i in range(18):
                 legacy_log_lines.extend(
                     [
-                        f"## [2026-12-01 00:{i:02d}] ingest | Legacy entry {i}   ",
+                        f"## [{current_month}-01 00:{i:02d}] ingest | Legacy entry {i}   ",
                         "",
                         f"- notes: Legacy <node-{i}> entry with bare https://legacy.example.com/{i} URL.",
                         "",
@@ -1148,8 +1163,9 @@ class TestFactoryWikiHub(unittest.TestCase):
             base = Path(td)
             bare, seed = _create_wiki_origin(base)
             # Add pre-existing lines that must NOT be rewritten.
+            current_month = datetime.now(timezone.utc).strftime("%Y-%m")
             (seed / "RW" / "log.md").write_text(
-                "# Wiki log\n\n## [2026-12-01 00:00] ingest | Old\n\n- notes: Legacy https://old.example <old>\n",
+                f"# Wiki log\n\n## [{current_month}-01 00:00] ingest | Old\n\n- notes: Legacy https://old.example <old>\n",
                 encoding="utf-8",
             )
             (seed / "RW" / "index.md").write_text(
@@ -1873,6 +1889,518 @@ class TestFactoryWikiHub(unittest.TestCase):
             double_h1 = "# Updates\n\n# Additional updates\n"
             rendered_h1 = _ensure_section_bullets(double_h1, "Updates", ["Safe fallback bullet."])
             self.assertIn("## Updates 2\n\n- Safe fallback bullet.", rendered_h1)
+
+    def test_split_sources_index_routing_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-split-idx-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            (seed / "RW" / "index.md").write_text(
+                "# Wiki index\n\n"
+                "**Status: 1 sources ingested.** See [[sources-index]].\n\n"
+                "## Topics (1)\n\n"
+                "- [[factory-topic]] — existing rich topic summary\n\n"
+                "## Entities (0)\n\n"
+                "## Synthesis (0)\n",
+                encoding="utf-8",
+            )
+            (seed / "RW" / "sources-index.md").write_text(
+                "# Sources index\n\n"
+                "## Sources (1)\n\n"
+                "- [[initial-source]] — initial baseline\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW/index.md", "RW/sources-index.md"], cwd=seed)
+            _git(["commit", "-m", "enable split sources index"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            d1 = validate_wiki_delta(_sample_delta(801, lane_id="lane-split-1"))
+            ledger.enqueue_wiki_delta(d1["receipt_id"], d1, lane_id="lane-split-1", title=d1["title"])
+            res1 = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res1["ok"], res1)
+
+            index_text = (hub / "RW" / "index.md").read_text(encoding="utf-8")
+            sources_text = (hub / "RW" / "sources-index.md").read_text(encoding="utf-8")
+            self.assertNotIn("## Sources", index_text)
+            self.assertIn("**Status: 2 sources ingested.** See [[sources-index]].", index_text)
+            self.assertIn("## Sources (2)", sources_text)
+            self.assertIn("- [[lane-801-delivery]] —", sources_text)
+            self.assertIn("RW/sources-index.md", _git(["show", "--name-only", "--format=", res1["applied_sha"]], cwd=hub).splitlines())
+
+            # Topic-only delta must leave RW/sources-index.md untouched.
+            d2 = validate_wiki_delta(
+                {
+                    "schema_version": 1,
+                    "kind": "bump",
+                    "title": "Topic-only bump",
+                    "summary": "Updated topic only.",
+                    "topic_updates": [
+                        {
+                            "category": "topics",
+                            "slug": "factory-topic",
+                            "section": "Updates",
+                            "bullets": ["Topic-only update."],
+                        }
+                    ],
+                }
+            )
+            ledger.enqueue_wiki_delta(d2["receipt_id"], d2, title=d2["title"])
+            res2 = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res2["ok"], res2)
+            changed_2 = _git(["show", "--name-only", "--format=", res2["applied_sha"]], cwd=hub).splitlines()
+            self.assertNotIn("RW/sources-index.md", changed_2)
+            self.assertIn("RW/topics/factory-topic.md", changed_2)
+            self.assertIn("RW/log.md", changed_2)
+
+            # verify_wiki_worktree rejects mismatched ## Sources (N) in RW/sources-index.md.
+            (hub / "RW" / "sources-index.md").write_text(
+                sources_text.replace("## Sources (2)", "## Sources (99)"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WikiValidationError):
+                verify_wiki_worktree(hub, changed_files=["RW/sources-index.md"], run_markdownlint=lambda _w, _f: (True, ""))
+
+            # verify_wiki_worktree rejects missing ## Sources (N) heading in RW/sources-index.md.
+            (hub / "RW" / "sources-index.md").write_text("# Sources index\n\n- [[initial-source]]\n", encoding="utf-8")
+            with self.assertRaises(WikiValidationError):
+                verify_wiki_worktree(hub, changed_files=["RW/sources-index.md"], run_markdownlint=lambda _w, _f: (True, ""))
+
+            # verify_wiki_worktree rejects mismatched ## Sources (N) if someone re-adds it to RW/index.md.
+            (hub / "RW" / "sources-index.md").write_text(sources_text, encoding="utf-8")
+            (hub / "RW" / "index.md").write_text(
+                index_text + "\n## Sources (99)\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(WikiValidationError):
+                verify_wiki_worktree(hub, changed_files=["RW/index.md"], run_markdownlint=lambda _w, _f: (True, ""))
+
+    def test_legacy_index_fallback_without_sources_index(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-legacy-idx-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            self.assertFalse((hub / "RW" / "sources-index.md").exists())
+            ledger = FactoryLedger(db_path=base / "state.db")
+            d1 = validate_wiki_delta(_sample_delta(802, lane_id="lane-legacy-1"))
+            ledger.enqueue_wiki_delta(d1["receipt_id"], d1, lane_id="lane-legacy-1", title=d1["title"])
+            res = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertTrue(res["ok"], res)
+            self.assertFalse((hub / "RW" / "sources-index.md").exists())
+            index_text = (hub / "RW" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("## Sources (2)", index_text)
+            self.assertIn("- [[lane-802-delivery]] —", index_text)
+
+            (hub / "RW" / "index.md").write_text(
+                index_text.replace("## Sources (2)", "## Sources (7)"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WikiValidationError):
+                verify_wiki_worktree(hub, changed_files=["RW/index.md"], run_markdownlint=lambda _w, _f: (True, ""))
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_index_bullet_cap_normalization_and_syntax_safety(self) -> None:
+        long_multiline = (
+            "Delivered a major refactor across multiple controllers,\n"
+            "  services, validators, and background schedulers to keep index bullets compact "
+            "and readable while preserving `inline_code_token` and [[some-very-long-target-slug]] "
+            "without breaking markdown syntax at the boundary."
+        )
+        bullet = _format_index_bullet("sample-slug", long_multiline)
+        self.assertNotIn("\n", bullet)
+        self.assertLessEqual(len(bullet), INDEX_SUMMARY_MAX_LEN)
+        self.assertTrue(bullet.endswith("..."))
+        self.assertEqual(bullet.count("`") % 2, 0)
+        self.assertEqual(bullet.count("[["), bullet.count("]]"))
+
+        # Force an odd backtick and unclosed wikilink right at the cut boundary.
+        odd_tick = ("word " * 30) + "`unclosed_code_span_that_crosses_the_limit"
+        trunc_tick = _truncate_index_summary(odd_tick, 165)
+        self.assertLessEqual(len(trunc_tick), 165)
+        self.assertEqual(trunc_tick.count("`") % 2, 0)
+        self.assertTrue(trunc_tick.endswith("..."))
+
+        open_wl = ("word " * 30) + "[[unclosed-wikilink-spanning-past-limit"
+        trunc_wl = _truncate_index_summary(open_wl, 165)
+        self.assertLessEqual(len(trunc_wl), 165)
+        self.assertEqual(trunc_wl.count("[["), trunc_wl.count("]]"))
+        self.assertTrue(trunc_wl.endswith("..."))
+
+        # End-to-end: pre-existing untouched long bullet stays verbatim; new bullets in both
+        # RW/index.md and RW/sources-index.md are capped <= 180 chars and pass markdownlint.
+        with tempfile.TemporaryDirectory(prefix="wiki-bullet-cap-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            preexisting_long = "- [[factory-topic]] — " + ("untouched " * 25).strip()
+            self.assertGreater(len(preexisting_long), INDEX_SUMMARY_MAX_LEN)
+            (seed / "RW" / "index.md").write_text(
+                "# Wiki index\n\n"
+                "**Status: 1 sources ingested.**\n\n"
+                "## Topics (1)\n\n"
+                f"{preexisting_long}\n\n"
+                "## Entities (0)\n\n"
+                "## Synthesis (0)\n",
+                encoding="utf-8",
+            )
+            (seed / "RW" / "sources-index.md").write_text(
+                "# Sources index\n\n"
+                "## Sources (1)\n\n"
+                "- [[initial-source]] — initial baseline\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW/index.md", "RW/sources-index.md"], cwd=seed)
+            _git(["commit", "-m", "seed long untouched bullet"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            raw = _sample_delta(803, lane_id="lane-cap")
+            raw["source_page"]["index_summary"] = long_multiline  # type: ignore[index]
+            raw["topic_updates"].append(  # type: ignore[union-attr]
+                {
+                    "category": "topics",
+                    "slug": "new-long-topic",
+                    "section": "Overview",
+                    "bullets": ["Added new topic."],
+                    "index_summary": long_multiline,
+                }
+            )
+            delta = validate_wiki_delta(raw)
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-cap", title=delta["title"])
+            res = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res["ok"], res)
+
+            idx_lines = (hub / "RW" / "index.md").read_text(encoding="utf-8").splitlines()
+            src_lines = (hub / "RW" / "sources-index.md").read_text(encoding="utf-8").splitlines()
+            self.assertIn(preexisting_long, idx_lines)
+            new_topic_line = next(ln for ln in idx_lines if ln.startswith("- [[new-long-topic]]"))
+            new_src_line = next(ln for ln in src_lines if ln.startswith("- [[lane-803-delivery]]"))
+            self.assertLessEqual(len(new_topic_line), INDEX_SUMMARY_MAX_LEN)
+            self.assertLessEqual(len(new_src_line), INDEX_SUMMARY_MAX_LEN)
+            self.assertTrue(new_topic_line.endswith("..."))
+            self.assertTrue(new_src_line.endswith("..."))
+
+    def test_single_commit_ingest_and_receipt_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-single-commit-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            commits_before = int(_git(["rev-list", "--count", "refs/heads/main"], cwd=bare))
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(804, lane_id="lane-single"))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-single", title=delta["title"])
+
+            orig_run_git = __import__("lib.wiki_hub", fromlist=["_run_git"])._run_git
+            simulated = {"timed_out": False}
+
+            def _timeout_after_push(args, *, cwd=None, timeout_s=30.0):
+                if args and args[0] == "push" and not simulated["timed_out"]:
+                    simulated["timed_out"] = True
+                    real = orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+                    assert real.returncode == 0, real.stderr
+                    return subprocess.CompletedProcess(["git", *args], 124, stdout="", stderr="timed out")
+                if args and args[0] == "ls-remote" and simulated["timed_out"]:
+                    simulated["timed_out"] = False
+                    return subprocess.CompletedProcess(["git", *args], 124, stdout="", stderr="ls-remote timed out")
+                return orig_run_git(args, cwd=cwd, timeout_s=timeout_s)
+
+            with mock.patch("lib.wiki_hub._run_git", side_effect=_timeout_after_push):
+                res1 = process_next_wiki_delta(ledger, cfg, push=True, run_markdownlint=lambda _w, _f: (True, ""))
+            self.assertFalse(res1["ok"])
+            commits_after = int(_git(["rev-list", "--count", "refs/heads/main"], cwd=bare))
+            self.assertEqual(commits_after, commits_before + 1)
+
+            res2 = process_next_wiki_delta(
+                ledger,
+                cfg,
+                push=True,
+                ignore_backoff=True,
+                run_markdownlint=lambda _w, _f: (True, ""),
+            )
+            self.assertTrue(res2["ok"], res2)
+            self.assertTrue(res2["already_on_remote"])
+            self.assertEqual(int(_git(["rev-list", "--count", "refs/heads/main"], cwd=bare)), commits_after)
+            log_text = (hub / "RW" / "log.md").read_text(encoding="utf-8")
+            self.assertNotIn("cleanup | commit ", log_text)
+            head_msg = _git(["log", "-1", "--format=%B", res2["applied_sha"]], cwd=hub)
+            self.assertTrue(head_msg.startswith("docs: ingest Lane 804 delivery"))
+            self.assertIn(f"Factory-Wiki-Receipt: {delta['receipt_id']}", head_msg)
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_rotate_wiki_log_verbatim_fences_order_idempotency_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-rotate-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            raw_log = (
+                "# Wiki log\n\n"
+                "Format:\n\n"
+                "```markdown\n"
+                "## [YYYY-MM-DD HH:MM] ingest | example\n"
+                "## [2025-01-01 00:00] ingest | fenced decoy\n"
+                "```\n\n"
+                "## [2026-10-30 23:55] ingest | October entry\n\n"
+                "- notes: Oct detail  \n\n"
+                "## [2026-11-01 00:05] ingest | Early Nov\n\n"
+                "- notes: Nov 1 detail\n\n"
+                "## [2026-10-31 23:59] ingest | Out-of-order Oct\n\n"
+                "- notes: Late Oct detail\n\n"
+                "## [2026-12-05 10:00] ingest | Current Dec\n\n"
+                "- notes: Keep in main log\n"
+            )
+            (seed / "RW" / "log.md").write_text(raw_log, encoding="utf-8")
+            _git(["add", "RW/log.md"], cwd=seed)
+            _git(["commit", "-m", "seed multi-month log"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+
+            # Invalid before_month rejected.
+            with self.assertRaises(WikiValidationError):
+                rotate_wiki_log(hub, before_month="2026-13")
+
+            # Dry run makes zero disk changes.
+            dry = rotate_wiki_log(hub, before_month="2026-12", dry_run=True)
+            self.assertTrue(dry["rotated"])
+            self.assertEqual(dry["rotated_months"], ["2026-10", "2026-11"])
+            self.assertEqual(dry["entries_archived"], 3)
+            self.assertEqual(dry["entries_remaining"], 1)
+            self.assertFalse((hub / "RW" / "logs").exists())
+            self.assertEqual((hub / "RW" / "log.md").read_text(encoding="utf-8"), raw_log)
+
+            # Lint failure on a newly written line rolls back files and removes newly created RW/logs dir.
+            with self.assertRaises(WikiValidationError):
+                rotate_wiki_log(
+                    hub,
+                    before_month="2026-12",
+                    run_markdownlint=lambda _w, _f: (False, "RW/logs/2026-10.md:1 MD099 forced failure"),
+                )
+            self.assertFalse((hub / "RW" / "logs").exists())
+            self.assertEqual((hub / "RW" / "log.md").read_text(encoding="utf-8"), raw_log)
+
+            # Real rotation succeeds and passes markdownlint-cli2.
+            rot = rotate_wiki_log(hub, before_month="2026-12")
+            self.assertTrue(rot["ok"])
+            self.assertTrue(rot["rotated"])
+            self.assertTrue(rot["lint_checked"])
+            self.assertEqual(rot["rotated_months"], ["2026-10", "2026-11"])
+            self.assertEqual(
+                rot["changed_files"],
+                ["RW/log.md", "RW/logs/2026-10.md", "RW/logs/2026-11.md"],
+            )
+
+            main_log = (hub / "RW" / "log.md").read_text(encoding="utf-8")
+            self.assertIn("## [2025-01-01 00:00] ingest | fenced decoy", main_log)
+            self.assertIn("## Archives\n\n- [[RW/logs/2026-10]] — archived log entries for 2026-10\n- [[RW/logs/2026-11]] — archived log entries for 2026-11", main_log)
+            self.assertIn("## [2026-12-05 10:00] ingest | Current Dec", main_log)
+            self.assertNotIn("October entry", main_log)
+            self.assertNotIn("Out-of-order Oct", main_log)
+            self.assertNotIn("Early Nov", main_log)
+
+            oct_log = (hub / "RW" / "logs" / "2026-10.md").read_text(encoding="utf-8")
+            self.assertIn("October entry", oct_log)
+            self.assertIn("- notes: Oct detail  ", oct_log)
+            self.assertIn("Out-of-order Oct", oct_log)
+            self.assertNotIn("Early Nov", oct_log)
+            self.assertLess(oct_log.index("October entry"), oct_log.index("Out-of-order Oct"))
+
+            nov_log = (hub / "RW" / "logs" / "2026-11.md").read_text(encoding="utf-8")
+            self.assertIn("Early Nov", nov_log)
+            self.assertNotIn("October entry", nov_log)
+
+            # Second run is a strict no-op.
+            again = rotate_wiki_log(hub, before_month="2026-12")
+            self.assertFalse(again["rotated"])
+            self.assertEqual(again["changed_files"], [])
+
+            # Appending a late 2026-10 entry preserves existing archive contents.
+            (hub / "RW" / "log.md").write_text(
+                main_log + "\n## [2026-10-31 12:00] ingest | Very late Oct\n\n- notes: Appended\n",
+                encoding="utf-8",
+            )
+            rot_append = rotate_wiki_log(hub, before_month="2026-12")
+            self.assertTrue(rot_append["rotated"])
+            self.assertEqual(rot_append["rotated_months"], ["2026-10"])
+            oct_after = (hub / "RW" / "logs" / "2026-10.md").read_text(encoding="utf-8")
+            self.assertIn("October entry", oct_after)
+            self.assertIn("Out-of-order Oct", oct_after)
+            self.assertIn("Very late Oct", oct_after)
+            self.assertEqual(
+                (hub / "RW" / "log.md").read_text(encoding="utf-8").count("## Archives"),
+                1,
+            )
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_cli_wiki_rotate_log_and_auto_rollover_with_preexisting_lint(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wiki-rot-cli-") as td:
+            base = Path(td)
+            bare, seed = _create_wiki_origin(base)
+            # Pre-existing lint warning inside a prior-month log entry (MD034 bare URL).
+            (seed / "RW" / "log.md").write_text(
+                "# Wiki log\n\n"
+                "## [2026-10-15 09:00] ingest | Old bare url entry\n\n"
+                "- notes: Legacy https://legacy.example.com/old bare url.\n",
+                encoding="utf-8",
+            )
+            _git(["add", "RW/log.md"], cwd=seed)
+            _git(["commit", "-m", "seed prior-month log with lint warning"], cwd=seed)
+            _git(["push", "origin", "main"], cwd=seed)
+
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            env = {**os.environ, "FACTORY_WIKI_CONFIG": str(base / "wiki.json")}
+
+            bad = subprocess.run(
+                [sys.executable, str(FACTORY_CTL), "wiki", "rotate-log", "--dir", str(hub), "--before", "bad", "--json"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(bad.returncode, 1)
+            self.assertFalse(json.loads(bad.stdout)["ok"])
+
+            dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "wiki",
+                    "rotate-log",
+                    "--dir",
+                    str(hub),
+                    "--before",
+                    "2026-11",
+                    "--dry-run",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout)
+            dry_out = json.loads(dry.stdout)
+            self.assertTrue(dry_out["ok"])
+            self.assertTrue(dry_out["rotated"])
+            self.assertFalse((hub / "RW" / "logs").exists())
+
+            # Clean delta triggers automatic rollover of 2026-10 into RW/logs/2026-10.md;
+            # verbatim-rotated historical MD034 line must NOT block the clean delta.
+            ledger = FactoryLedger(db_path=base / "state.db")
+            delta = validate_wiki_delta(_sample_delta(805, lane_id="lane-rollover"))
+            ledger.enqueue_wiki_delta(delta["receipt_id"], delta, lane_id="lane-rollover", title=delta["title"])
+            res = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["preexisting_lint_warnings"])
+            self.assertTrue((hub / "RW" / "logs" / "2026-10.md").is_file())
+            self.assertIn("RW/logs/2026-10.md", (hub / "RW" / "log.md").read_text(encoding="utf-8"))
+
+            # Subsequent CLI apply reports rotated=False.
+            applied = subprocess.run(
+                [
+                    sys.executable,
+                    str(FACTORY_CTL),
+                    "wiki",
+                    "rotate-log",
+                    "--dir",
+                    str(hub),
+                    "--before",
+                    "2026-11",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(applied.returncode, 0, applied.stdout)
+            self.assertFalse(json.loads(applied.stdout)["rotated"])
+
+    @unittest.skipUnless(find_markdownlint() is not None, "markdownlint-cli2 required")
+    def test_wiki_delta_kind_bump_and_review_fix(self) -> None:
+        base_bump = {
+            "schema_version": 1,
+            "kind": "bump",
+            "title": "Bump cert-manager to v1.22.1",
+            "summary": "Updated cert-manager HelmRelease pin to v1.22.1.",
+            "topic_updates": [
+                {
+                    "category": "topics",
+                    "slug": "factory-topic",
+                    "section": "Updates",
+                    "bullets": ["Bumped cert-manager to v1.22.1."],
+                }
+            ],
+        }
+        v_ingest = validate_wiki_delta({k: v for k, v in base_bump.items() if k != "kind"})
+        v_bump = validate_wiki_delta(base_bump)
+        v_review = validate_wiki_delta({**base_bump, "kind": "review-fix"})
+        self.assertEqual(v_ingest["kind"], "ingest")
+        self.assertEqual(v_bump["kind"], "bump")
+        self.assertEqual(v_review["kind"], "review-fix")
+        self.assertNotEqual(v_ingest["receipt_id"], v_bump["receipt_id"])
+        self.assertNotEqual(v_bump["receipt_id"], v_review["receipt_id"])
+
+        for bad_kind in ("patch", "cleanup", 123, False):
+            with self.assertRaises(WikiValidationError):
+                validate_wiki_delta({**base_bump, "kind": bad_kind})
+
+        pf = preflight_wiki_delta_markdown(v_bump)
+        self.assertTrue(pf["ok"])
+        self.assertEqual(pf["rendered_files"], ["RW/topics/factory-topic.md", "RW/index.md", "RW/log.md"])
+
+        with tempfile.TemporaryDirectory(prefix="wiki-kind-bump-") as td:
+            base = Path(td)
+            bare, _ = _create_wiki_origin(base)
+            hub = base / "hub"
+            cfg = WikiHubConfig(wiki_dir=hub, remote_url=str(bare), branch="main")
+            init_wiki_hub(cfg, clone=True, config_path=base / "wiki.json")
+            _git(["config", "user.email", "w@example.com"], cwd=hub)
+            _git(["config", "user.name", "W"], cwd=hub)
+
+            ledger = FactoryLedger(db_path=base / "state.db")
+            ledger.enqueue_wiki_delta(v_bump["receipt_id"], v_bump, title=v_bump["title"])
+            res = process_next_wiki_delta(ledger, cfg, push=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(
+                _git(["log", "-1", "--format=%s", res["applied_sha"]], cwd=hub),
+                "docs: bump Bump cert-manager to v1.22.1",
+            )
+            self.assertIn(
+                f"Factory-Wiki-Receipt: {v_bump['receipt_id']}",
+                _git(["log", "-1", "--format=%B", res["applied_sha"]], cwd=hub),
+            )
+            self.assertIn(
+                "] bump | Bump cert-manager to v1.22.1",
+                (hub / "RW" / "log.md").read_text(encoding="utf-8"),
+            )
+            changed = sorted(_git(["show", "--name-only", "--format=", res["applied_sha"]], cwd=hub).splitlines())
+            self.assertEqual(changed, ["RW/log.md", "RW/topics/factory-topic.md"])
 
 
 if __name__ == "__main__":

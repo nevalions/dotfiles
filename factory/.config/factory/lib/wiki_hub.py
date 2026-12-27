@@ -26,6 +26,9 @@ DEFAULT_WIKI_REMOTE_URL = "ssh://git@git.butakov.su:2222/nevalions/linroot-wiki-
 DEFAULT_WIKI_REMOTE = "origin"
 DEFAULT_WIKI_BRANCH = "main"
 VALID_WIKI_MODES = frozenset({"queue", "direct"})
+VALID_WIKI_KINDS = frozenset({"ingest", "bump", "review-fix"})
+DEFAULT_WIKI_KIND = "ingest"
+INDEX_SUMMARY_MAX_LEN = 180
 VALID_TOPIC_CATEGORIES = frozenset({"topics", "entities", "synthesis"})
 CATEGORY_TO_TYPE = {
     "topics": "topic",
@@ -39,6 +42,9 @@ CATEGORY_TO_HEADING = {
     "synthesis": "Synthesis",
 }
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,119}$")
+MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+LOG_ENTRY_HEADING_RE = re.compile(r"^## \[(\d{4}-\d{2})-\d{2}\b")
+LOG_ARCHIVE_LINK_RE = re.compile(r"^\s*[-*]\s+\[\[RW/logs/(\d{4}-\d{2})(?:\.md)?\]\]")
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"),
@@ -479,6 +485,21 @@ def _validate_rel_wiki_path(raw_path: str, field_name: str) -> str:
     return norm
 
 
+def _resolve_wiki_kind(kind_raw: Any) -> str:
+    if kind_raw is None or (isinstance(kind_raw, str) and not kind_raw.strip()):
+        return DEFAULT_WIKI_KIND
+    if not isinstance(kind_raw, str):
+        raise WikiValidationError(
+            f"Invalid kind {kind_raw!r}: must be one of {sorted(VALID_WIKI_KINDS)}"
+        )
+    kind = kind_raw.strip()
+    if kind not in VALID_WIKI_KINDS:
+        raise WikiValidationError(
+            f"Invalid kind {kind_raw!r}: must be one of {sorted(VALID_WIKI_KINDS)}"
+        )
+    return kind
+
+
 def validate_wiki_delta(
     raw: Mapping[str, Any],
     *,
@@ -493,6 +514,8 @@ def validate_wiki_delta(
     schema_ver = raw.get("schema_version", SCHEMA_VERSION)
     if schema_ver != SCHEMA_VERSION:
         raise WikiValidationError(f"Unsupported schema_version: {schema_ver!r}")
+
+    kind = _resolve_wiki_kind(raw.get("kind"))
 
     title = str(raw.get("title") or "").strip()
     summary = str(raw.get("summary") or "").strip()
@@ -603,6 +626,7 @@ def validate_wiki_delta(
 
     normalized: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "kind": kind,
         "lane_id": lane_id,
         "source_machine": source_machine,
         "repo_name": repo_name,
@@ -619,7 +643,8 @@ def validate_wiki_delta(
         if lane_id and commit_sha:
             receipt_id = f"{lane_id}:{commit_sha[:12]}"
         else:
-            canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            hash_payload = {k: v for k, v in normalized.items() if k != "kind" or kind != DEFAULT_WIKI_KIND}
+            canonical = json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
             receipt_id = "sha256:" + hashlib.sha256(canonical).hexdigest()[:16]
     normalized["receipt_id"] = receipt_id
     return normalized
@@ -1266,78 +1291,113 @@ def _count_category_pages(rw_dir: Path) -> dict[str, int]:
     return counts
 
 
-def _update_index_md(
-    rw_dir: Path,
-    entries: Sequence[tuple[str, str, str, bool]],
+def _truncate_index_summary(summary: str, max_len: int = INDEX_SUMMARY_MAX_LEN) -> str:
+    collapsed = re.sub(r"\s+", " ", summary).strip()
+    if len(collapsed) <= max_len:
+        return collapsed
+    if max_len <= 3:
+        return collapsed[:max_len]
+    budget = max(1, max_len - 3)
+    cut = collapsed[:budget]
+    if budget < len(collapsed) and not collapsed[budget].isspace():
+        sp = cut.rfind(" ")
+        if sp > 0:
+            cut = cut[:sp]
+    while True:
+        prev = cut
+        if cut.count("`") % 2 == 1:
+            last_tick = cut.rfind("`")
+            if last_tick != -1:
+                cut = cut[:last_tick]
+        last_open = cut.rfind("[[")
+        last_close = cut.rfind("]]")
+        if last_open != -1 and last_open > last_close:
+            cut = cut[:last_open]
+        cut = re.sub(r"[\s,;:—–\-/]+$", "", cut)
+        if cut == prev:
+            break
+    if not cut:
+        return "..."
+    return f"{cut}..."
+
+
+def _format_index_bullet(
+    slug: str,
+    summary: str,
     *,
     stats: dict[str, bool] | None = None,
-) -> None:
-    index_path = rw_dir / "index.md"
-    if index_path.exists():
-        text = index_path.read_text(encoding="utf-8")
-    else:
-        text = (
-            "# Wiki index\n\n"
-            "**Status: 0 sources ingested.**\n\n"
-            "## Sources (0)\n\n"
-            "## Topics (0)\n\n"
-            "## Entities (0)\n\n"
-            "## Synthesis (0)\n"
-        )
+    max_line_len: int = INDEX_SUMMARY_MAX_LEN,
+) -> str:
+    safe_summary = _sanitize_field(str(summary), stats)
+    prefix = f"- [[{slug}]] — "
+    summary_budget = max(16, max_line_len - len(prefix))
+    truncated = _truncate_index_summary(safe_summary, summary_budget)
+    return f"{prefix}{truncated}"
 
-    counts = _count_category_pages(rw_dir)
-    lines = text.splitlines()
 
+def _apply_entries_to_index_lines(
+    lines: list[str],
+    entries: Sequence[tuple[str, str, str, bool]],
+    counts: Mapping[str, int],
+    *,
+    stats: dict[str, bool] | None = None,
+) -> list[str]:
+    out = list(lines)
     for cat, slug, summary, force_update in entries:
         heading_prefix = f"## {CATEGORY_TO_HEADING[cat]}"
         bullet_prefix = f"- [[{slug}]]"
 
         sec_idx = -1
-        for i, line in enumerate(lines):
+        for i, line in enumerate(out):
             if line.startswith(heading_prefix):
                 sec_idx = i
                 break
         if sec_idx == -1:
-            safe_summary = _sanitize_field(str(summary), stats)
-            bullet_line = f"- [[{slug}]] — {safe_summary}"
-            lines.extend(["", f"{heading_prefix} ({counts[cat]})", "", bullet_line])
+            bullet_line = _format_index_bullet(slug, summary, stats=stats)
+            out.extend(["", f"{heading_prefix} ({counts[cat]})", "", bullet_line])
             continue
 
-        end_idx = len(lines)
-        for i in range(sec_idx + 1, len(lines)):
-            if lines[i].startswith("## "):
+        end_idx = len(out)
+        for i in range(sec_idx + 1, len(out)):
+            if out[i].startswith("## "):
                 end_idx = i
                 break
 
         found_idx = -1
         for i in range(sec_idx + 1, end_idx):
-            if lines[i].strip().startswith(bullet_prefix):
+            if out[i].strip().startswith(bullet_prefix):
                 found_idx = i
                 break
 
         if found_idx != -1:
             if force_update:
-                safe_summary = _sanitize_field(str(summary), stats)
-                lines[found_idx] = f"- [[{slug}]] — {safe_summary}"
+                out[found_idx] = _format_index_bullet(slug, summary, stats=stats)
         else:
-            safe_summary = _sanitize_field(str(summary), stats)
-            bullet_line = f"- [[{slug}]] — {safe_summary}"
+            bullet_line = _format_index_bullet(slug, summary, stats=stats)
             insert_at = end_idx
-            while insert_at > sec_idx + 1 and lines[insert_at - 1].strip() == "":
+            while insert_at > sec_idx + 1 and out[insert_at - 1].strip() == "":
                 insert_at -= 1
             if insert_at == sec_idx + 1:
-                lines.insert(insert_at, "")
+                out.insert(insert_at, "")
                 insert_at += 1
-            elif not lines[insert_at - 1].lstrip().startswith(("- ", "* ")):
-                lines.insert(insert_at, "")
+            elif not out[insert_at - 1].lstrip().startswith(("- ", "* ")):
+                out.insert(insert_at, "")
                 insert_at += 1
-            lines.insert(insert_at, bullet_line)
+            out.insert(insert_at, bullet_line)
+    return out
 
+
+def _update_index_counts_lines(
+    lines: Sequence[str],
+    counts: Mapping[str, int],
+    *,
+    update_status: bool = True,
+) -> list[str]:
     updated_lines: list[str] = []
     heading_map = {f"## {CATEGORY_TO_HEADING[c]}": c for c in counts}
     for line in lines:
         replaced = False
-        if line.startswith("**Status: ") and "sources ingested.**" in line:
+        if update_status and line.startswith("**Status: ") and "sources ingested.**" in line:
             rest = line.split("sources ingested.**", 1)[1]
             updated_lines.append(f"**Status: {counts['sources']} sources ingested.**{rest}")
             replaced = True
@@ -1349,8 +1409,282 @@ def _update_index_md(
                     break
         if not replaced:
             updated_lines.append(line)
+    return updated_lines
 
-    index_path.write_text(_normalize_markdown("\n".join(updated_lines)), encoding="utf-8")
+
+def _update_index_md(
+    rw_dir: Path,
+    entries: Sequence[tuple[str, str, str, bool]],
+    *,
+    stats: dict[str, bool] | None = None,
+) -> list[str]:
+    index_path = rw_dir / "index.md"
+    sources_index_path = rw_dir / "sources-index.md"
+    split_mode = sources_index_path.is_file()
+
+    if index_path.exists():
+        text = index_path.read_text(encoding="utf-8")
+    elif split_mode:
+        text = (
+            "# Wiki index\n\n"
+            "**Status: 0 sources ingested.**\n\n"
+            "## Topics (0)\n\n"
+            "## Entities (0)\n\n"
+            "## Synthesis (0)\n"
+        )
+    else:
+        text = (
+            "# Wiki index\n\n"
+            "**Status: 0 sources ingested.**\n\n"
+            "## Sources (0)\n\n"
+            "## Topics (0)\n\n"
+            "## Entities (0)\n\n"
+            "## Synthesis (0)\n"
+        )
+
+    counts = _count_category_pages(rw_dir)
+    if split_mode:
+        source_entries = [e for e in entries if e[0] == "sources"]
+        main_entries = [e for e in entries if e[0] != "sources"]
+    else:
+        source_entries = []
+        main_entries = list(entries)
+
+    main_lines = _apply_entries_to_index_lines(text.splitlines(), main_entries, counts, stats=stats)
+    main_updated = _update_index_counts_lines(main_lines, counts, update_status=True)
+    index_path.write_text(_normalize_markdown("\n".join(main_updated)), encoding="utf-8")
+    touched_files = ["RW/index.md"]
+
+    if split_mode:
+        src_text = sources_index_path.read_text(encoding="utf-8")
+        src_h_m = re.search(r"^## Sources\s*\((\d+)\)\s*$", src_text, re.MULTILINE)
+        needs_src_update = bool(source_entries) or src_h_m is None or int(src_h_m.group(1)) != counts["sources"]
+        if needs_src_update:
+            src_lines = _apply_entries_to_index_lines(src_text.splitlines(), source_entries, counts, stats=stats)
+            src_updated = _update_index_counts_lines(src_lines, counts, update_status=False)
+            sources_index_path.write_text(_normalize_markdown("\n".join(src_updated)), encoding="utf-8")
+            touched_files.append("RW/sources-index.md")
+
+    return touched_files
+
+
+def _parse_log_sections(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    preamble: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    current_heading: str | None = None
+    current_lines: list[str] = []
+    in_fence = False
+    close_re: re.Pattern[str] | None = None
+
+    for line in text.splitlines():
+        if not in_fence:
+            fm = FENCE_OPEN_RE.match(line)
+            if fm is not None:
+                marker = fm.group(2)
+                info = fm.group(3)
+                if marker[0] != "`" or "`" not in info:
+                    in_fence = True
+                    close_re = re.compile(
+                        rf"^ {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*$"
+                    )
+                    if current_heading is None:
+                        preamble.append(line)
+                    else:
+                        current_lines.append(line)
+                    continue
+            if line.startswith("## "):
+                if current_heading is not None:
+                    while current_lines and current_lines[-1] == "":
+                        current_lines.pop()
+                    sections.append((current_heading, current_lines))
+                current_heading = line
+                current_lines = [line]
+                continue
+        else:
+            if close_re is not None and close_re.match(line):
+                in_fence = False
+                close_re = None
+
+        if current_heading is None:
+            preamble.append(line)
+        else:
+            current_lines.append(line)
+
+    if current_heading is not None:
+        while current_lines and current_lines[-1] == "":
+            current_lines.pop()
+        sections.append((current_heading, current_lines))
+    while preamble and preamble[-1] == "":
+        preamble.pop()
+    return preamble, sections
+
+
+def _rotate_log_in_worktree(
+    wt: Path,
+    *,
+    before_month: str | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    if before_month is not None:
+        cutoff = str(before_month).strip()
+        if not MONTH_RE.match(cutoff):
+            raise WikiValidationError(f"Invalid before_month {before_month!r}: expected YYYY-MM")
+    else:
+        cutoff = (now or datetime.now(timezone.utc)).strftime("%Y-%m")
+
+    log_path = wt / "RW" / "log.md"
+    if not log_path.is_file():
+        return {
+            "ok": True,
+            "before_month": cutoff,
+            "dry_run": bool(dry_run),
+            "rotated": False,
+            "rotated_months": [],
+            "entries_archived": 0,
+            "entries_remaining": 0,
+            "archive_files": [],
+            "changed_files": [],
+        }
+
+    text = log_path.read_text(encoding="utf-8")
+    preamble, sections = _parse_log_sections(text)
+
+    existing_archive_months: set[str] = set()
+    archived_by_month: dict[str, list[list[str]]] = {}
+    kept_entries: list[list[str]] = []
+
+    for heading_line, block in sections:
+        if re.match(r"^##\s+Archives\s*$", heading_line):
+            for ln in block[1:]:
+                am = LOG_ARCHIVE_LINK_RE.match(ln)
+                if am is not None:
+                    existing_archive_months.add(am.group(1))
+            continue
+        em = LOG_ENTRY_HEADING_RE.match(heading_line)
+        if em is not None and em.group(1) < cutoff:
+            archived_by_month.setdefault(em.group(1), []).append(block)
+        else:
+            kept_entries.append(block)
+
+    if not archived_by_month:
+        return {
+            "ok": True,
+            "before_month": cutoff,
+            "dry_run": bool(dry_run),
+            "rotated": False,
+            "rotated_months": [],
+            "entries_archived": 0,
+            "entries_remaining": len(kept_entries),
+            "archive_files": [],
+            "changed_files": [],
+        }
+
+    rotated_months = sorted(archived_by_month)
+    archive_files = [f"RW/logs/{m}.md" for m in rotated_months]
+    entries_archived = sum(len(archived_by_month[m]) for m in rotated_months)
+
+    if not dry_run:
+        logs_dir = wt / "RW" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        for month in rotated_months:
+            arch_path = logs_dir / f"{month}.md"
+            new_chunk = "\n\n".join("\n".join(block) for block in archived_by_month[month])
+            if arch_path.exists():
+                existing_arch = arch_path.read_text(encoding="utf-8").rstrip("\r\n")
+                if existing_arch:
+                    arch_content = f"{existing_arch}\n\n{new_chunk}\n"
+                else:
+                    arch_content = f"# Wiki log archive — {month}\n\n{new_chunk}\n"
+            else:
+                arch_content = f"# Wiki log archive — {month}\n\n{new_chunk}\n"
+            arch_path.write_text(arch_content, encoding="utf-8")
+
+        all_archive_months = sorted(existing_archive_months | set(rotated_months))
+        parts: list[str] = []
+        if preamble:
+            parts.append("\n".join(preamble))
+        archive_lines = ["## Archives", ""] + [
+            f"- [[RW/logs/{m}]] — archived log entries for {m}" for m in all_archive_months
+        ]
+        parts.append("\n".join(archive_lines))
+        for block in kept_entries:
+            parts.append("\n".join(block))
+        log_path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+
+    return {
+        "ok": True,
+        "before_month": cutoff,
+        "dry_run": bool(dry_run),
+        "rotated": True,
+        "rotated_months": rotated_months,
+        "entries_archived": entries_archived,
+        "entries_remaining": len(kept_entries),
+        "archive_files": archive_files,
+        "changed_files": ["RW/log.md", *archive_files],
+    }
+
+
+def rotate_wiki_log(
+    wiki_dir: Path | None = None,
+    *,
+    cfg: WikiHubConfig | None = None,
+    before_month: str | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+    run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    target_dir = Path(wiki_dir).expanduser() if wiki_dir is not None else (cfg or load_wiki_config()).wiki_dir
+    if before_month is not None:
+        cutoff_check = str(before_month).strip()
+        if not MONTH_RE.match(cutoff_check):
+            raise WikiValidationError(f"Invalid before_month {before_month!r}: expected YYYY-MM")
+
+    logs_dir = target_dir / "RW" / "logs"
+    logs_dir_existed = logs_dir.exists()
+    snapshots: dict[Path, bytes | None] = {}
+    if not dry_run:
+        preview = _rotate_log_in_worktree(target_dir, before_month=before_month, dry_run=True, now=now)
+        for rel in preview["changed_files"]:
+            p = target_dir / rel
+            snapshots[p] = p.read_bytes() if p.exists() else None
+
+    res = _rotate_log_in_worktree(target_dir, before_month=before_month, dry_run=dry_run, now=now)
+    preexisting_warnings: list[str] = []
+    lint_checked = False
+    if not dry_run and res["changed_files"]:
+        try:
+            lint_res = _lint_wiki_targets_scoped(
+                target_dir,
+                res["changed_files"],
+                run_markdownlint=run_markdownlint,
+            )
+            lint_checked = True
+            preexisting_warnings = list(lint_res.get("preexisting_errors", []))
+            if not lint_res["ok"]:
+                raise WikiValidationError(
+                    "markdownlint-cli2 failed on log rotation: "
+                    + "\n".join(lint_res["blocking_errors"])[:800]
+                )
+        except Exception:
+            for p, old_bytes in snapshots.items():
+                if old_bytes is None:
+                    if p.exists():
+                        p.unlink()
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(old_bytes)
+            if not logs_dir_existed and logs_dir.is_dir():
+                try:
+                    logs_dir.rmdir()
+                except OSError:
+                    pass
+            raise
+
+    res["wiki_dir"] = str(target_dir)
+    res["lint_checked"] = lint_checked
+    res["preexisting_lint_warnings"] = preexisting_warnings
+    return res
 
 
 def _append_log_entry(log_path: Path, entry_lines: Sequence[str]) -> None:
@@ -1418,23 +1752,32 @@ def _apply_delta_to_worktree_with_stats(
             (cat, t_slug, str(topic["index_summary"]), bool(topic.get("update_index_summary", False)))
         )
 
-    _update_index_md(rw_dir, index_entries, stats=stats)
-    touched.append("RW/index.md")
+    for idx_rel in _update_index_md(rw_dir, index_entries, stats=stats):
+        if idx_rel not in touched:
+            touched.append(idx_rel)
 
     log_path = rw_dir / "log.md"
+    if log_path.is_file():
+        rot = _rotate_log_in_worktree(wt, before_month=ts.strftime("%Y-%m"), dry_run=False, now=ts)
+        for arch_rel in rot["archive_files"]:
+            if arch_rel not in touched:
+                touched.append(arch_rel)
+
+    kind = _resolve_wiki_kind(delta.get("kind"))
     touched_csv = ", ".join(touched + ["RW/log.md"])
     safe_title = _sanitize_field(str(delta["title"]), stats)
     safe_summary = _sanitize_field(str(delta["summary"]), stats)
     _append_log_entry(
         log_path,
         [
-            f"## [{stamp}] ingest | {safe_title}",
+            f"## [{stamp}] {kind} | {safe_title}",
             "",
             f"- touched: {touched_csv}",
             f"- notes: {safe_summary}",
         ],
     )
-    touched.append("RW/log.md")
+    if "RW/log.md" not in touched:
+        touched.append("RW/log.md")
     return touched, stats["sanitized"]
 
 
@@ -1494,15 +1837,39 @@ def _default_markdownlint_runner(wt: Path, files: Sequence[str]) -> tuple[bool, 
 
 def _changed_lines_vs_head(wt: Path, rel: str) -> set[int] | None:
     proc = _run_git(["show", f"HEAD:{rel}"], cwd=wt, timeout_s=10.0)
-    if proc.returncode != 0:
-        return None
     target = wt / rel
     if not target.exists():
         return None
-    old_lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
     new_lines = [ln.rstrip() for ln in target.read_text(encoding="utf-8").splitlines()]
+    if rel.startswith("RW/logs/"):
+        log_proc = _run_git(["show", "HEAD:RW/log.md"], cwd=wt, timeout_s=10.0)
+        log_head_lines = (
+            {ln.rstrip() for ln in log_proc.stdout.splitlines()}
+            if log_proc.returncode == 0
+            else set()
+        )
+        if proc.returncode != 0:
+            if not log_head_lines:
+                return None
+            return {
+                idx + 1
+                for idx, line in enumerate(new_lines)
+                if line not in log_head_lines
+            }
+        old_lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
+        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+        changed: set[int] = set()
+        for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+            if tag in ("insert", "replace"):
+                for ln_no in range(j1 + 1, j2 + 1):
+                    if new_lines[ln_no - 1] not in log_head_lines:
+                        changed.add(ln_no)
+        return changed
+    if proc.returncode != 0:
+        return None
+    old_lines = [ln.rstrip() for ln in proc.stdout.splitlines()]
     matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    changed: set[int] = set()
+    changed = set()
     for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
         if tag in ("insert", "replace"):
             changed.update(range(j1 + 1, j2 + 1))
@@ -1628,9 +1995,12 @@ def verify_wiki_worktree(
             if not _resolve_wikilink_target(wt, target):
                 raise WikiValidationError(f"Broken wikilink [[{target}]] in {rel}")
 
+    disk_counts = _count_category_pages(rw_dir)
     index_path = rw_dir / "index.md"
+    sources_index_path = rw_dir / "sources-index.md"
+    split_mode = sources_index_path.is_file()
+
     if index_path.exists():
-        disk_counts = _count_category_pages(rw_dir)
         idx_text = index_path.read_text(encoding="utf-8")
         status_m = re.search(r"\*\*Status:\s*(\d+)\s+sources ingested\.\*\*", idx_text)
         if status_m and int(status_m.group(1)) != disk_counts["sources"]:
@@ -1643,6 +2013,16 @@ def verify_wiki_worktree(
                 raise WikiValidationError(
                     f"index.md {heading} count {h_m.group(1)} != disk {disk_counts[cat]}"
                 )
+
+    if split_mode:
+        src_idx_text = sources_index_path.read_text(encoding="utf-8")
+        src_h_m = re.search(r"^## Sources\s*\((\d+)\)\s*$", src_idx_text, re.MULTILINE)
+        if src_h_m is None:
+            raise WikiValidationError("sources-index.md missing '## Sources (N)' heading")
+        if int(src_h_m.group(1)) != disk_counts["sources"]:
+            raise WikiValidationError(
+                f"sources-index.md Sources count {src_h_m.group(1)} != disk {disk_counts['sources']}"
+            )
 
     lint_res = _lint_wiki_targets_scoped(wt, lint_targets, run_markdownlint=run_markdownlint)
     if not lint_res["ok"]:
@@ -1663,6 +2043,7 @@ def _run_commit_cycle_in_worktree(
     *,
     run_markdownlint: Callable[[Path, Sequence[str]], tuple[bool, str]] | None = None,
 ) -> tuple[str, list[str], list[str]]:
+    del cfg
     touched = apply_delta_to_worktree(wt, delta)
     verify_res = verify_wiki_worktree(wt, changed_files=touched, run_markdownlint=run_markdownlint)
 
@@ -1670,55 +2051,23 @@ def _run_commit_cycle_in_worktree(
     if add1.returncode != 0:
         raise WikiTransientError(f"git add failed: {(add1.stderr or add1.stdout).strip()}")
 
-    commit1_args = ["commit", "-m", f"docs: ingest {delta['title']}"]
+    kind = _resolve_wiki_kind(delta.get("kind"))
+    commit1_args = ["commit", "-m", f"docs: {kind} {delta['title']}"]
     receipt_id = str(delta.get("receipt_id") or "").strip()
     if receipt_id:
         commit1_args.extend(["-m", f"Factory-Wiki-Receipt: {receipt_id}"])
     commit1 = _run_git(commit1_args, cwd=wt, timeout_s=20.0)
     if commit1.returncode != 0:
-        raise WikiTransientError(f"git commit 1 failed: {(commit1.stderr or commit1.stdout).strip()}")
-
-    sha1_proc = _run_git(["rev-parse", "--short", "HEAD"], cwd=wt, timeout_s=10.0)
-    if sha1_proc.returncode != 0:
-        raise WikiTransientError("git rev-parse HEAD failed after commit 1")
-    short_sha = sha1_proc.stdout.strip()
-
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    files_md = ", ".join(f"`{p}`" for p in touched)
-    _append_log_entry(
-        wt / "RW" / "log.md",
-        [
-            f"## [{stamp}] cleanup | commit {short_sha}",
-            "",
-            f"- branch: `{cfg.branch}`",
-            f"- files: {files_md}",
-        ],
-    )
-    cleanup_lint = _lint_wiki_targets_scoped(wt, ["RW/log.md"], run_markdownlint=run_markdownlint)
-    if not cleanup_lint["ok"]:
-        raise WikiValidationError(
-            "markdownlint-cli2 failed on cleanup log: " + "\n".join(cleanup_lint["blocking_errors"])[:800]
-        )
-
-    add2 = _run_git(["add", "--", "RW/log.md"], cwd=wt, timeout_s=15.0)
-    if add2.returncode != 0:
-        raise WikiTransientError(f"git add log.md failed: {(add2.stderr or add2.stdout).strip()}")
-    commit2 = _run_git(["commit", "-m", f"docs: record commit {short_sha}"], cwd=wt, timeout_s=20.0)
-    if commit2.returncode != 0:
-        raise WikiTransientError(f"git commit 2 failed: {(commit2.stderr or commit2.stdout).strip()}")
+        raise WikiTransientError(f"git commit failed: {(commit1.stderr or commit1.stdout).strip()}")
 
     head_proc = _run_git(["rev-parse", "HEAD"], cwd=wt, timeout_s=10.0)
     if head_proc.returncode != 0:
-        raise WikiTransientError("git rev-parse HEAD failed after commit 2")
-    combined_warnings = list(
-        dict.fromkeys(
-            [
-                *verify_res.get("preexisting_lint_warnings", []),
-                *cleanup_lint.get("preexisting_errors", []),
-            ]
-        )
+        raise WikiTransientError("git rev-parse HEAD failed after commit")
+    return (
+        head_proc.stdout.strip(),
+        list(verify_res.get("preexisting_lint_warnings", [])),
+        list(verify_res.get("lint_targets", [])),
     )
-    return head_proc.stdout.strip(), combined_warnings, list(verify_res.get("lint_targets", []))
 
 
 def _find_existing_receipt_commit(wiki_dir: Path, ref: str, receipt_id: str) -> str | None:
