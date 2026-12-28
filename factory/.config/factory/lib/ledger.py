@@ -4460,6 +4460,36 @@ class FactoryLedger:
             ).fetchone()
         return self._row_to_kube_watch_item(row) if row is not None else None
 
+    def update_kube_watch_item_meta(
+        self,
+        fingerprint: str,
+        meta_update: Mapping[str, Any],
+    ) -> KubeWatchItem | None:
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT meta_json FROM kube_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+            if existing is None:
+                return None
+            try:
+                merged_meta = json.loads(existing["meta_json"] or "{}")
+                if not isinstance(merged_meta, dict):
+                    merged_meta = {}
+            except (TypeError, ValueError):
+                merged_meta = {}
+            merged_meta.update(dict(meta_update))
+            meta_json = json.dumps(merged_meta, sort_keys=True, ensure_ascii=False)
+            conn.execute(
+                "UPDATE kube_watch_items SET meta_json = ? WHERE fingerprint = ?",
+                (meta_json, fingerprint),
+            )
+            row = conn.execute(
+                "SELECT * FROM kube_watch_items WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+        return self._row_to_kube_watch_item(row) if row is not None else None
+
     def list_kube_watch_items(
         self,
         *,

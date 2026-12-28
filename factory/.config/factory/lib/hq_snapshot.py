@@ -1152,6 +1152,10 @@ def build_config_snapshot(
             "alert_poll_interval_s": kube_watch_cfg.alert_poll_interval_s,
             "renovate_poll_interval_s": kube_watch_cfg.renovate_poll_interval_s,
             "cve_poll_interval_s": kube_watch_cfg.cve_poll_interval_s,
+            "flap_window_s": kube_watch_cfg.flap_window_s,
+            "flap_cooldown_s": kube_watch_cfg.flap_cooldown_s,
+            "flap_threshold": kube_watch_cfg.flap_threshold,
+            "flap_action": kube_watch_cfg.flap_action,
         }
 
     rel_out = (releases_cfg or ReleasesConfig()).to_dict()

@@ -53,6 +53,35 @@ DEFAULT_ALERT_POLL_S = 300.0
 DEFAULT_RENOVATE_POLL_S = 600.0
 DEFAULT_CVE_POLL_S = 21600.0
 DEFAULT_CVE_CLOSED_COOLDOWN_S = 7 * 86400.0
+DEFAULT_FLAP_WINDOW_S = 7 * 86400.0
+DEFAULT_FLAP_COOLDOWN_S = 86400.0
+DEFAULT_FLAP_THRESHOLD = 2
+VALID_FLAP_ACTIONS: tuple[str, ...] = ("suppress", "downgrade_propose")
+DEFAULT_FLAP_ACTION = "suppress"
+MAX_RECURRENCE_HISTORY_ENTRIES = 50
+_RECURRENCE_OUTCOME_PRIORITY: dict[str, int] = {
+    "operator_skipped": 6,
+    "prerequisite_parked": 5,
+    "manual_decision_snoozed": 4,
+    "cancelled": 3,
+    "auto_closed": 2,
+    "closed": 1,
+}
+_TEMPORARY_AUTO_ADMISSION_CATEGORIES: frozenset[str] = frozenset({
+    "blocked_by_dependency",
+    "duplicate_kube_alert",
+})
+_NEGATED_SKIP_RE = re.compile(
+    r"\b(?:do[\s-]+not|don't|never|no|not)[\s-]+(?:skip|dismiss|ignore|snooze|suppress)\b",
+    re.IGNORECASE,
+)
+_OPERATOR_SKIP_RE = re.compile(
+    r"\b(?:skip|skipped|dismiss|dismissed|ignore|ignored|snooze|snoozed|"
+    r"suppress|suppressed|wontfix|won['’]?t[\s-]+fix|"
+    r"(?:do[\s-]+not|don't)[\s-]+(?:spawn|fix|refile))\b",
+    re.IGNORECASE,
+)
+_KUBE_WATCH_PREFIX_RE = re.compile(r"^\s*\[kube-watch\]\s*", re.IGNORECASE)
 DEFAULT_RENOVATE_CACHE_MAX_ENTRIES = 256
 DEFAULT_RENOVATE_STATUS_PENDING_TTL_S = 120.0
 DEFAULT_RENOVATE_STATUS_TERMINAL_TTL_S = 900.0
@@ -204,6 +233,10 @@ class KubeWatchConfig:
     renovate_poll_interval_s: float = DEFAULT_RENOVATE_POLL_S
     cve_poll_interval_s: float = DEFAULT_CVE_POLL_S
     cve_closed_cooldown_s: float = DEFAULT_CVE_CLOSED_COOLDOWN_S
+    flap_window_s: float = DEFAULT_FLAP_WINDOW_S
+    flap_cooldown_s: float = DEFAULT_FLAP_COOLDOWN_S
+    flap_threshold: int = DEFAULT_FLAP_THRESHOLD
+    flap_action: str = DEFAULT_FLAP_ACTION
     watch_alerts: bool = True
     watch_renovate: bool = True
     watch_cves: bool = True
@@ -234,6 +267,10 @@ class KubeWatchConfig:
             "renovate_poll_interval_s": self.renovate_poll_interval_s,
             "cve_poll_interval_s": self.cve_poll_interval_s,
             "cve_closed_cooldown_s": self.cve_closed_cooldown_s,
+            "flap_window_s": self.flap_window_s,
+            "flap_cooldown_s": self.flap_cooldown_s,
+            "flap_threshold": self.flap_threshold,
+            "flap_action": self.flap_action,
             "watch_alerts": self.watch_alerts,
             "watch_renovate": self.watch_renovate,
             "watch_cves": self.watch_cves,
@@ -426,6 +463,14 @@ def load_kube_watch_config(
     except (TypeError, ValueError):
         max_beads = 5
 
+    try:
+        flap_threshold = max(1, int(data.get("flap_threshold", DEFAULT_FLAP_THRESHOLD)))
+    except (TypeError, ValueError):
+        flap_threshold = DEFAULT_FLAP_THRESHOLD
+
+    raw_flap_action = str(data.get("flap_action") or DEFAULT_FLAP_ACTION).strip().lower()
+    flap_action = raw_flap_action if raw_flap_action in VALID_FLAP_ACTIONS else DEFAULT_FLAP_ACTION
+
     raw_fp = data.get("flash_providers")
     flash_providers = tuple(dict(x) for x in raw_fp if isinstance(x, Mapping)) if isinstance(raw_fp, list) else ()
     clusters = _norm_str_tuple(data.get("clusters"), ("bay", "vas"))
@@ -444,6 +489,10 @@ def load_kube_watch_config(
         renovate_poll_interval_s=_flt("renovate_poll_interval_s", DEFAULT_RENOVATE_POLL_S, 60.0),
         cve_poll_interval_s=_flt("cve_poll_interval_s", DEFAULT_CVE_POLL_S, 300.0),
         cve_closed_cooldown_s=_flt("cve_closed_cooldown_s", DEFAULT_CVE_CLOSED_COOLDOWN_S, 0.0),
+        flap_window_s=_flt("flap_window_s", DEFAULT_FLAP_WINDOW_S, 0.0),
+        flap_cooldown_s=_flt("flap_cooldown_s", DEFAULT_FLAP_COOLDOWN_S, 0.0),
+        flap_threshold=flap_threshold,
+        flap_action=flap_action,
         watch_alerts=bool(data.get("watch_alerts", True)),
         watch_renovate=bool(data.get("watch_renovate", True)),
         watch_cves=bool(data.get("watch_cves", True)),
@@ -1899,6 +1948,260 @@ def _current_pin_line(signal: WatchSignal) -> str | None:
     return f"Current pin: `{pin_ref}`"
 
 
+def _strip_kube_watch_prefix(title: str) -> str:
+    return _KUBE_WATCH_PREFIX_RE.sub("", str(title or "")).strip()
+
+
+def is_operator_skip_decision(option: str = "", decision: str = "") -> bool:
+    combined = f"{option or ''} {decision or ''}".strip()
+    if not combined:
+        return False
+    scrubbed = _NEGATED_SKIP_RE.sub(" ", combined)
+    return bool(_OPERATOR_SKIP_RE.search(scrubbed))
+
+
+def _extract_recurrence_history(meta: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(meta, Mapping):
+        return []
+    raw = meta.get("recurrence_history")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            continue
+        try:
+            at_val = float(entry.get("at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if at_val <= 0.0:
+            continue
+        outcome = str(entry.get("outcome") or "closed").strip().lower()
+        if outcome not in _RECURRENCE_OUTCOME_PRIORITY:
+            outcome = "closed"
+        raw_skipped_at = entry.get("skipped_at")
+        skipped_at_val = 0.0
+        if raw_skipped_at is not None:
+            try:
+                skipped_at_val = float(raw_skipped_at)
+            except (TypeError, ValueError):
+                skipped_at_val = 0.0
+        if outcome == "operator_skipped" and skipped_at_val <= 0.0:
+            skipped_at_val = at_val
+        item_out: dict[str, Any] = {
+            "bead_id": str(entry.get("bead_id") or "").strip(),
+            "at": at_val,
+            "outcome": outcome,
+            "fingerprint": str(entry.get("fingerprint") or "").strip(),
+            "detail": str(entry.get("detail") or "").strip(),
+        }
+        if skipped_at_val > 0.0:
+            item_out["skipped_at"] = skipped_at_val
+        out.append(item_out)
+    return out
+
+
+def _merge_recurrence_entries(
+    *groups: Sequence[Mapping[str, Any]],
+    now: float,
+    retention_s: float,
+) -> list[dict[str, Any]]:
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for group in groups:
+        for entry in group:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                at_val = float(entry.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if at_val <= 0.0:
+                continue
+            if retention_s > 0.0 and (now - at_val) >= retention_s:
+                continue
+            outcome = str(entry.get("outcome") or "closed").strip().lower()
+            if outcome not in _RECURRENCE_OUTCOME_PRIORITY:
+                outcome = "closed"
+            bead_id = str(entry.get("bead_id") or "").strip()
+            fingerprint = str(entry.get("fingerprint") or "").strip()
+            detail = str(entry.get("detail") or "").strip()
+            raw_skipped_at = entry.get("skipped_at")
+            cur_skipped_at = 0.0
+            if raw_skipped_at is not None:
+                try:
+                    cur_skipped_at = float(raw_skipped_at)
+                except (TypeError, ValueError):
+                    cur_skipped_at = 0.0
+            if outcome == "operator_skipped":
+                if cur_skipped_at <= 0.0:
+                    cur_skipped_at = at_val
+            else:
+                cur_skipped_at = 0.0
+            key: tuple[Any, ...] = ("bead", bead_id) if bead_id else ("anon", detail, round(at_val))
+            prev = merged.get(key)
+            if prev is None:
+                new_entry: dict[str, Any] = {
+                    "bead_id": bead_id,
+                    "at": at_val,
+                    "outcome": outcome,
+                    "fingerprint": fingerprint,
+                    "detail": detail,
+                }
+                if cur_skipped_at > 0.0:
+                    new_entry["skipped_at"] = cur_skipped_at
+                merged[key] = new_entry
+                continue
+            prev_prio = _RECURRENCE_OUTCOME_PRIORITY.get(prev["outcome"], 0)
+            cur_prio = _RECURRENCE_OUTCOME_PRIORITY.get(outcome, 0)
+            best_outcome = outcome if cur_prio > prev_prio else prev["outcome"]
+            best_at = max(prev["at"], at_val)
+            prev_skipped_at = float(prev.get("skipped_at") or 0.0)
+            best_skipped_at = max(prev_skipped_at, cur_skipped_at)
+            if outcome == "operator_skipped" and detail:
+                best_detail = detail
+            elif prev["outcome"] == "operator_skipped" and prev["detail"]:
+                best_detail = prev["detail"]
+            else:
+                best_detail = detail or prev["detail"]
+            merged_entry: dict[str, Any] = {
+                "bead_id": bead_id or prev["bead_id"],
+                "at": best_at,
+                "outcome": best_outcome,
+                "fingerprint": fingerprint or prev["fingerprint"],
+                "detail": best_detail,
+            }
+            if best_skipped_at > 0.0:
+                merged_entry["skipped_at"] = best_skipped_at
+            merged[key] = merged_entry
+    items = list(merged.values())
+    items.sort(
+        key=lambda e: (
+            -float(e["at"]),
+            -_RECURRENCE_OUTCOME_PRIORITY.get(str(e["outcome"]), 0),
+            str(e["bead_id"]),
+        )
+    )
+    return items[:MAX_RECURRENCE_HISTORY_ENTRIES]
+
+
+def _preserve_recurrence_meta(
+    existing: KubeWatchItem | None,
+    new_meta: Mapping[str, Any],
+    *,
+    extra_entries: Sequence[Mapping[str, Any]] = (),
+    now: float,
+    retention_s: float,
+) -> dict[str, Any]:
+    out = dict(new_meta)
+    ex_meta = existing.meta if (existing is not None and isinstance(existing.meta, Mapping)) else {}
+    for key in ("operator_skipped_at", "operator_skip_decision_id", "operator_skip_bead_id"):
+        if key in ex_meta and key not in out:
+            out[key] = ex_meta[key]
+    merged = _merge_recurrence_entries(
+        _extract_recurrence_history(ex_meta),
+        _extract_recurrence_history(out),
+        extra_entries,
+        now=now,
+        retention_s=retention_s,
+    )
+    if merged or "recurrence_history" in out:
+        out["recurrence_history"] = merged
+    return out
+
+
+def _is_temporary_auto_admission_triage(rec: Any) -> bool:
+    meta = getattr(rec, "meta", None)
+    if not isinstance(meta, Mapping) or not meta.get("auto_admission"):
+        return False
+    cat = str(meta.get("admission_category") or "").strip()
+    return cat in _TEMPORARY_AUTO_ADMISSION_CATEGORIES
+
+
+def record_kube_watch_operator_skip(
+    ledger: FactoryLedger,
+    *,
+    issue_id: str = "",
+    title: str = "",
+    decision_id: str = "",
+    decided_at: float | None = None,
+    decision_text: str = "",
+    repo_name: str = "",
+    cfg: KubeWatchConfig | None = None,
+) -> dict[str, Any]:
+    eff_cfg = cfg or load_kube_watch_config()
+    ts = float(decided_at if decided_at is not None else time.time())
+    retention_s = max(eff_cfg.flap_window_s, eff_cfg.flap_cooldown_s)
+    clean_issue = str(issue_id or "").strip()
+    clean_title = _strip_kube_watch_prefix(title)
+    title_low = clean_title.lower()
+    title_norm = normalize_issue_title_key(clean_title) if clean_title else ""
+
+    matched: dict[str, KubeWatchItem] = {}
+    if clean_issue:
+        for item in ledger.get_kube_watch_items_by_bead(clean_issue):
+            matched[item.fingerprint] = item
+    if not matched and title_low:
+        for item in ledger.list_kube_watch_items(status=None, limit=500):
+            if item.fingerprint in matched or not item.fingerprint.startswith("kube-alert:"):
+                continue
+            item_clean = _strip_kube_watch_prefix(item.title)
+            if not item_clean:
+                continue
+            if item_clean.lower() == title_low or (
+                title_norm and normalize_issue_title_key(item_clean) == title_norm
+            ):
+                matched[item.fingerprint] = item
+
+    updated_fps: list[str] = []
+    eff_repo = str(repo_name or "").strip()
+    for fp, item in matched.items():
+        if not eff_repo and item.repo_name:
+            eff_repo = item.repo_name
+        skip_bead_id = clean_issue or item.bead_id
+        skip_entry = {
+            "bead_id": skip_bead_id,
+            "at": ts,
+            "skipped_at": ts,
+            "outcome": "operator_skipped",
+            "fingerprint": fp,
+            "detail": decision_id,
+        }
+        merged_hist = _merge_recurrence_entries(
+            _extract_recurrence_history(item.meta),
+            [skip_entry],
+            now=ts,
+            retention_s=retention_s,
+        )
+        res = ledger.update_kube_watch_item_meta(
+            fp,
+            {
+                "recurrence_history": merged_hist,
+                "operator_skipped_at": ts,
+                "operator_skip_decision_id": decision_id,
+                "operator_skip_bead_id": skip_bead_id,
+            },
+        )
+        if res is not None:
+            updated_fps.append(fp)
+
+    triage_updated = False
+    if clean_issue and eff_repo and eff_cfg.flap_cooldown_s > 0.0:
+        dkey = canonical_dedupe_key("", repo=eff_repo, issue_id=clean_issue)
+        ledger.upsert_proactive_triage(
+            dedupe_key=dkey,
+            issue_id=clean_issue,
+            repo=eff_repo,
+            verdict="manual_decision",
+            reason=f"operator_skipped:{decision_id}",
+            evidence=str(decision_text or "")[:240],
+            snooze_until=ts + eff_cfg.flap_cooldown_s,
+            now=ts,
+        )
+        triage_updated = True
+
+    return {"matched_fingerprints": updated_fps, "triage_updated": triage_updated}
+
+
 def _format_bead_description(
     signal: WatchSignal,
     *,
@@ -1906,6 +2209,7 @@ def _format_bead_description(
     jev_meta: Mapping[str, Any] | None,
     flash_text: str,
     flash_model: str,
+    flap_info: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Return `(description, acceptance_criteria)` for a watcher-created Bead."""
     lines = [
@@ -1923,6 +2227,16 @@ def _format_bead_description(
     current_pin = _current_pin_line(signal)
     if current_pin:
         lines.append(current_pin)
+    if flap_info:
+        rec_count = int(flap_info.get("recurrence_count") or 0)
+        window_h = round(float(flap_info.get("window_s") or 0.0) / 3600.0, 1)
+        reason = str(flap_info.get("reason") or "flapping_downgrade")
+        prior_ids = [str(bid).strip() for bid in (flap_info.get("prior_bead_ids") or []) if str(bid).strip()][:5]
+        rec_line = f"Recurrence: {rec_count} prior occurrence(s) in {window_h:g}h (reason={reason}"
+        if prior_ids:
+            rec_line += ", prior: " + ", ".join(f"`{bid}`" for bid in prior_ids)
+        rec_line += ")"
+        lines.append(rec_line)
     if signal.summary:
         lines.extend(["", signal.summary])
     if flash_text:
@@ -2599,11 +2913,13 @@ def verify_kube_alert(
                 if bead_detail is None:
                     bead_detail, _ = detail_fn(eff_repo_root, clean_issue)
                 already_closed = bead_detail is not None and str(bead_detail.status or "").strip().lower() == "closed"
+                did_close_bead = False
                 if not already_closed:
                     close_fn = close_bead_fn or close_bead
                     close_reason = f"Verified cleared on {eff_cluster} at {checked_at}: {evidence}"
                     try:
                         close_fn(eff_repo_root, clean_issue, reason=close_reason, push_dolt=not no_push)
+                        did_close_bead = True
                     except RuntimeError as exc:
                         if "already closed" not in str(exc).lower():
                             raise
@@ -2625,6 +2941,36 @@ def verify_kube_alert(
                                 resolved_fps.add(item.fingerprint)
                         if item.repo_name:
                             repo_name = item.repo_name
+                    if did_close_bead:
+                        rec_fps = set(resolved_fps)
+                        if eff_fingerprint:
+                            rec_fps.add(eff_fingerprint)
+                        for rec_fp in rec_fps:
+                            cur_item = ledger.get_kube_watch_item(rec_fp)
+                            if cur_item is None:
+                                continue
+                            merged_hist = _merge_recurrence_entries(
+                                _extract_recurrence_history(cur_item.meta),
+                                [
+                                    {
+                                        "bead_id": clean_issue,
+                                        "at": now_val,
+                                        "outcome": "auto_closed",
+                                        "fingerprint": rec_fp,
+                                        "detail": "verify_auto_close",
+                                    }
+                                ],
+                                now=now_val,
+                                retention_s=max(cfg.flap_window_s, cfg.flap_cooldown_s),
+                            )
+                            ledger.update_kube_watch_item_meta(
+                                rec_fp,
+                                {
+                                    "recurrence_history": merged_hist,
+                                    "closed_at_epoch": now_val,
+                                    "closed_bead_id": clean_issue,
+                                },
+                            )
                     ledger.resolve_alerts(
                         issue_id=clean_issue,
                         source="kube_watch",
@@ -2915,6 +3261,9 @@ class KubeWatcher:
         open_beads_errors_by_repo: dict[str, str] = {}
         bead_detail_cache: dict[tuple[str, str], BeadDetail | None] = {}
         closed_beads_by_repo: dict[str, list[BeadIssue]] = {}
+        closed_beads_window_by_repo: dict[str, float] = {}
+        closed_fetch_window_s = max(cfg.cve_closed_cooldown_s, cfg.flap_window_s, cfg.flap_cooldown_s)
+        recurrence_retention_s = max(0.0, cfg.flap_window_s, cfg.flap_cooldown_s)
         pulled_repos: set[str] = set()
         dirty_dolt_repos: set[str] = set()
 
@@ -2931,10 +3280,11 @@ class KubeWatcher:
             return result
 
         def _ensure_repo_closed_beads(repo_root: str, cooldown_s: float) -> list[BeadIssue]:
-            if repo_root in closed_beads_by_repo:
+            eff_window = max(float(cooldown_s), closed_fetch_window_s)
+            if repo_root in closed_beads_by_repo and closed_beads_window_by_repo.get(repo_root, -1.0) >= eff_window:
                 return closed_beads_by_repo[repo_root]
             closed_after = datetime.fromtimestamp(
-                max(0.0, now - cooldown_s), tz=timezone.utc
+                max(0.0, now - eff_window), tz=timezone.utc
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
                 try:
@@ -2945,6 +3295,7 @@ class KubeWatcher:
                 issues, err = [], str(exc)
             result = list(issues) if not err else []
             closed_beads_by_repo[repo_root] = result
+            closed_beads_window_by_repo[repo_root] = eff_window
             return result
 
         def _item_condition_key(item: KubeWatchItem) -> str:
@@ -2983,7 +3334,7 @@ class KubeWatcher:
 
         prior_condition_items: dict[str, list[KubeWatchItem]] = {}
         try:
-            for tracked in self.ledger.list_kube_watch_items(status=None, source_type="cve_lever", limit=1000):
+            for tracked in self.ledger.list_kube_watch_items(status=None, limit=1000):
                 tck = _item_condition_key(tracked)
                 if tck:
                     prior_condition_items.setdefault(tck, []).append(tracked)
@@ -3028,6 +3379,31 @@ class KubeWatcher:
                     triage_by_issue[rec.issue_id] = rec
         except Exception:
             triage_by_issue = {}
+
+        cancelled_lanes_by_issue: dict[str, list[LaneRecord]] = {}
+        operator_skip_events: list[Any] = []
+        skip_window_s = max(cfg.flap_window_s, cfg.flap_cooldown_s)
+        if cfg.flap_window_s > 0.0 and cfg.flap_cooldown_s > 0.0:
+            try:
+                for ln in self.ledger.list_lanes(active_only=False):
+                    if ln.status != "CANCELLED" or not ln.issue_id:
+                        continue
+                    ln_ts = float(ln.completed_at or ln.updated_at or 0.0)
+                    if ln_ts > 0.0 and (now - ln_ts) < cfg.flap_window_s:
+                        cancelled_lanes_by_issue.setdefault(ln.issue_id, []).append(ln)
+            except Exception:
+                cancelled_lanes_by_issue = {}
+            try:
+                since_ts = max(0.0, now - skip_window_s)
+                for ev in self.ledger.list_events(kind="human_decision", since=since_ts):
+                    payload = ev.payload if isinstance(ev.payload, Mapping) else {}
+                    if is_operator_skip_decision(
+                        str(payload.get("option") or ""),
+                        str(payload.get("decision") or ""),
+                    ):
+                        operator_skip_events.append(ev)
+            except Exception:
+                operator_skip_events = []
 
         created: list[dict[str, Any]] = []
         updated: list[dict[str, Any]] = []
@@ -3102,6 +3478,7 @@ class KubeWatcher:
                     meta_out = {**existing.meta, "last_summary": signal.summary}
                     if cond_key:
                         meta_out["condition_key"] = cond_key
+                    meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                     self.ledger.upsert_kube_watch_item(
                         fingerprint=signal.fingerprint,
                         source_type=signal.source_type,
@@ -3151,6 +3528,7 @@ class KubeWatcher:
                                 }
                                 if cond_key:
                                     meta_out["condition_key"] = cond_key
+                                meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                                 self.ledger.upsert_kube_watch_item(
                                     fingerprint=signal.fingerprint,
                                     source_type=signal.source_type,
@@ -3201,6 +3579,7 @@ class KubeWatcher:
                     seen_bead_ids.add(cond_bead)
                     if not dry_run:
                         meta_out = {**(existing.meta if existing is not None else {}), "last_summary": signal.summary, "condition_key": cond_key}
+                        meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                         self.ledger.upsert_kube_watch_item(
                             fingerprint=signal.fingerprint,
                             source_type=signal.source_type,
@@ -3233,6 +3612,7 @@ class KubeWatcher:
                     meta_out = {**(existing.meta if existing is not None else {}), "last_summary": signal.summary}
                     if cond_key:
                         meta_out["condition_key"] = cond_key
+                    meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                     self.ledger.upsert_kube_watch_item(
                         fingerprint=signal.fingerprint,
                         source_type=signal.source_type,
@@ -3311,6 +3691,7 @@ class KubeWatcher:
                                 }
                                 if cond_key:
                                     meta_out["condition_key"] = cond_key
+                                meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                                 self.ledger.upsert_kube_watch_item(
                                     fingerprint=signal.fingerprint,
                                     source_type=signal.source_type,
@@ -3385,7 +3766,7 @@ class KubeWatcher:
                     )
                     continue
 
-                repo_closed_beads = _ensure_repo_closed_beads(signal.repo_root, cfg.cve_closed_cooldown_s)
+                repo_closed_beads = _ensure_repo_closed_beads(signal.repo_root, closed_fetch_window_s)
                 closed_by_id = {cb.id: cb for cb in repo_closed_beads if cb.id}
                 linked_dup_id = ""
                 closed_match: tuple[str, float, str] | None = None
@@ -3466,6 +3847,7 @@ class KubeWatcher:
                         }
                         if cond_key:
                             meta_out["condition_key"] = cond_key
+                        meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                         self.ledger.upsert_kube_watch_item(
                             fingerprint=signal.fingerprint,
                             source_type=signal.source_type,
@@ -3505,6 +3887,7 @@ class KubeWatcher:
                         }
                         if cond_key:
                             meta_out["condition_key"] = cond_key
+                        meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                         self.ledger.upsert_kube_watch_item(
                             fingerprint=signal.fingerprint,
                             source_type=signal.source_type,
@@ -3532,6 +3915,459 @@ class KubeWatcher:
                         }
                     )
                     continue
+
+            flap_downgrade_info: dict[str, Any] | None = None
+            flap_history_for_persist: list[dict[str, Any]] | None = None
+            if (
+                not already_tracked_open
+                and signal.fingerprint.startswith("kube-alert:")
+                and cfg.flap_window_s > 0.0
+                and cfg.flap_cooldown_s > 0.0
+                and signal.repo_root in open_beads_ok_repos
+            ):
+                prior_alert_items: list[KubeWatchItem] = []
+                seen_alert_fps: set[str] = set()
+                if existing is not None:
+                    prior_alert_items.append(existing)
+                    seen_alert_fps.add(existing.fingerprint)
+                if cond_key:
+                    for pitem in prior_condition_items.get(cond_key, []):
+                        if pitem.fingerprint not in seen_alert_fps:
+                            prior_alert_items.append(pitem)
+                            seen_alert_fps.add(pitem.fingerprint)
+
+                persisted_hist_entries: list[dict[str, Any]] = []
+                persisted_bead_ids: set[str] = set()
+                linked_bead_ids: set[str] = set()
+                for pitem in prior_alert_items:
+                    for hentry in _extract_recurrence_history(pitem.meta):
+                        persisted_hist_entries.append(hentry)
+                        if hentry["bead_id"]:
+                            persisted_bead_ids.add(hentry["bead_id"])
+                            linked_bead_ids.add(hentry["bead_id"])
+                    if pitem.bead_id and pitem.bead_id not in repo_open_beads and pitem.bead_id not in active_issue_ids:
+                        linked_bead_ids.add(pitem.bead_id)
+
+                candidate_entries: list[dict[str, Any]] = list(persisted_hist_entries)
+                skip_entries_extended: list[dict[str, Any]] = [
+                    e
+                    for e in persisted_hist_entries
+                    if e["outcome"] == "operator_skipped"
+                    and (now - float(e.get("skipped_at") or e["at"])) < skip_window_s
+                ]
+
+                repo_closed_beads = _ensure_repo_closed_beads(signal.repo_root, closed_fetch_window_s)
+                closed_by_id = {cb.id: cb for cb in repo_closed_beads if cb.id}
+                alert_linked_dup_id = ""
+
+                for pitem in prior_alert_items:
+                    pbid = (pitem.bead_id or "").strip()
+                    if not pbid or pbid in repo_open_beads or pbid in active_issue_ids:
+                        continue
+                    c_issue = closed_by_id.get(pbid)
+                    c_detail = _get_cached_detail(signal.repo_root, pbid) if c_issue is None else None
+                    c_reason = (
+                        c_issue.close_reason
+                        if c_issue is not None
+                        else (c_detail.close_reason if c_detail is not None else "")
+                    ) or ""
+                    c_desc = (
+                        c_issue.description
+                        if c_issue is not None
+                        else (c_detail.description if c_detail is not None else "")
+                    ) or ""
+                    dup_match = _DUPLICATE_OF_RE.search(f"{c_reason} {c_desc}")
+                    if dup_match:
+                        canon_id = dup_match.group(1).strip()
+                        if canon_id and (canon_id in repo_open_beads or canon_id in active_issue_ids):
+                            alert_linked_dup_id = canon_id
+                            break
+                    c_ts_str = (
+                        (c_issue.closed_at or c_issue.updated_at)
+                        if c_issue is not None
+                        else ((c_detail.closed_at or c_detail.updated_at) if c_detail is not None else "")
+                    )
+                    c_ts = parse_iso_timestamp(c_ts_str)
+                    if c_ts is None:
+                        pmeta = pitem.meta or {}
+                        for ts_key in ("closed_at_epoch", "verified_cleared_epoch"):
+                            raw_ts = pmeta.get(ts_key)
+                            if raw_ts is not None:
+                                try:
+                                    cand_ts = float(raw_ts)
+                                    if cand_ts > 0.0:
+                                        c_ts = cand_ts
+                                        break
+                                except (TypeError, ValueError):
+                                    pass
+                    if c_ts is None and pitem.resolved_at is not None and float(pitem.resolved_at) > 0.0:
+                        c_ts = float(pitem.resolved_at)
+                    if c_ts is None and pitem.status == "open" and pbid not in persisted_bead_ids:
+                        c_ts = now
+                    if c_ts is not None and c_ts > 0.0 and (now - c_ts) < cfg.flap_window_s:
+                        outcome = "auto_closed" if "verified cleared" in c_reason.lower() else "closed"
+                        candidate_entries.append(
+                            {
+                                "bead_id": pbid,
+                                "at": c_ts,
+                                "outcome": outcome,
+                                "fingerprint": pitem.fingerprint,
+                                "detail": c_reason[:120],
+                            }
+                        )
+
+                sig_fp_low = signal.fingerprint.lower()
+                sig_title_clean = _strip_kube_watch_prefix(signal.title)
+                sig_title_low = sig_title_clean.lower()
+                sig_title_norm = normalize_issue_title_key(sig_title_clean) if sig_title_clean else ""
+
+                if not alert_linked_dup_id:
+                    for cb in repo_closed_beads:
+                        cb_desc = cb.description or ""
+                        cb_title = cb.title or ""
+                        cb_title_clean = _strip_kube_watch_prefix(cb_title)
+                        cb_ck_match = False
+                        if cond_key:
+                            fp_m = _FINGERPRINT_LINE_RE.search(cb_desc)
+                            if fp_m:
+                                parsed_cb_fp = parse_alert_fingerprint(fp_m.group(1))
+                                if parsed_cb_fp:
+                                    cb_ck = canonical_alert_condition_key(
+                                        cluster=parsed_cb_fp["cluster"],
+                                        alertname=parsed_cb_fp["alertname"],
+                                        namespace=parsed_cb_fp["namespace"],
+                                        target=parsed_cb_fp["target"],
+                                        source_type=signal.source_type,
+                                        title=cb_title,
+                                        summary=cb_desc,
+                                    )
+                                    cb_ck_match = cb_ck == cond_key
+                        matches_sig = (
+                            sig_fp_low in cb_desc.lower()
+                            or cb_ck_match
+                            or cb_title_clean.lower() == sig_title_low
+                            or (bool(sig_title_norm) and normalize_issue_title_key(cb_title_clean) == sig_title_norm)
+                        )
+                        if not matches_sig:
+                            continue
+                        dup_match = _DUPLICATE_OF_RE.search(f"{cb.close_reason or ''} {cb_desc}")
+                        if dup_match:
+                            canon_id = dup_match.group(1).strip()
+                            if canon_id and (canon_id in repo_open_beads or canon_id in active_issue_ids):
+                                alert_linked_dup_id = canon_id
+                                break
+                        cb_ts = parse_iso_timestamp(cb.closed_at or cb.updated_at)
+                        if cb_ts is not None and cb_ts > 0.0 and (now - cb_ts) < cfg.flap_window_s:
+                            linked_bead_ids.add(cb.id)
+                            cb_reason = cb.close_reason or ""
+                            outcome = "auto_closed" if "verified cleared" in cb_reason.lower() else "closed"
+                            candidate_entries.append(
+                                {
+                                    "bead_id": cb.id,
+                                    "at": cb_ts,
+                                    "outcome": outcome,
+                                    "fingerprint": signal.fingerprint,
+                                    "detail": cb_reason[:120],
+                                }
+                            )
+
+                if alert_linked_dup_id:
+                    seen_bead_ids.add(alert_linked_dup_id)
+                    if cond_key:
+                        open_condition_beads[cond_key] = alert_linked_dup_id
+                    if not dry_run:
+                        meta_out = {
+                            **(existing.meta if existing is not None else {}),
+                            "last_summary": signal.summary,
+                            "linked_duplicate_of": alert_linked_dup_id,
+                        }
+                        if cond_key:
+                            meta_out["condition_key"] = cond_key
+                        meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
+                        self.ledger.upsert_kube_watch_item(
+                            fingerprint=signal.fingerprint,
+                            source_type=signal.source_type,
+                            cluster=signal.cluster,
+                            repo_name=signal.repo_name,
+                            repo_root=signal.repo_root,
+                            title=signal.title,
+                            severity=signal.severity,
+                            bead_id=alert_linked_dup_id,
+                            pr_number=signal.pr_number,
+                            head_sha=signal.head_sha,
+                            triage_action=(
+                                existing.triage_action if existing is not None else signal.deterministic_action
+                            ),
+                            status="open",
+                            meta=meta_out,
+                            now=now,
+                        )
+                    updated.append(
+                        {
+                            "fingerprint": signal.fingerprint,
+                            "bead_id": alert_linked_dup_id,
+                            "action": "closed_duplicate_linked",
+                        }
+                    )
+                    continue
+
+                for bid in list(linked_bead_ids):
+                    for ln in cancelled_lanes_by_issue.get(bid, []):
+                        ln_ts = float(ln.completed_at or ln.updated_at or 0.0)
+                        if ln_ts > 0.0 and (now - ln_ts) < cfg.flap_window_s:
+                            ln_outcome = (
+                                "prerequisite_parked"
+                                if str(ln.failure_category or "").strip() == "prerequisite_parked"
+                                else "cancelled"
+                            )
+                            candidate_entries.append(
+                                {
+                                    "bead_id": bid,
+                                    "at": ln_ts,
+                                    "outcome": ln_outcome,
+                                    "fingerprint": signal.fingerprint,
+                                    "detail": str(ln.failure_category or ln.blocker_summary or "")[:120],
+                                }
+                            )
+
+                active_manual_snooze_until = 0.0
+                active_manual_snooze_bead = ""
+                for bid in list(linked_bead_ids):
+                    t_rec = triage_by_issue.get(bid)
+                    if t_rec is None or t_rec.verdict != "manual_decision":
+                        continue
+                    if _is_temporary_auto_admission_triage(t_rec):
+                        continue
+                    t_ts = float(t_rec.triaged_at or 0.0)
+                    t_reason = str(t_rec.reason or "")
+                    if t_reason.startswith("operator_skipped:"):
+                        t_dec_id = t_reason.split(":", 1)[1].strip()
+                        skip_entry = {
+                            "bead_id": bid,
+                            "at": t_ts,
+                            "skipped_at": t_ts,
+                            "outcome": "operator_skipped",
+                            "fingerprint": signal.fingerprint,
+                            "detail": t_dec_id,
+                        }
+                        if t_ts > 0.0 and (now - t_ts) < cfg.flap_window_s:
+                            candidate_entries.append(skip_entry)
+                        if t_ts > 0.0 and (now - t_ts) < skip_window_s:
+                            skip_entries_extended.append(skip_entry)
+                    else:
+                        if t_ts > 0.0 and (now - t_ts) < cfg.flap_window_s:
+                            candidate_entries.append(
+                                {
+                                    "bead_id": bid,
+                                    "at": t_ts,
+                                    "outcome": "manual_decision_snoozed",
+                                    "fingerprint": signal.fingerprint,
+                                    "detail": t_reason[:120],
+                                }
+                            )
+                        if float(t_rec.snooze_until or 0.0) > now and float(t_rec.snooze_until) > active_manual_snooze_until:
+                            active_manual_snooze_until = float(t_rec.snooze_until)
+                            active_manual_snooze_bead = bid
+
+                for ev in operator_skip_events:
+                    ev_payload = ev.payload if isinstance(ev.payload, Mapping) else {}
+                    ev_packet = ev_payload.get("packet") if isinstance(ev_payload.get("packet"), Mapping) else {}
+                    ev_issue_id = str(ev_payload.get("issue_id") or ev_packet.get("issue_id") or "").strip()
+                    ev_title = _strip_kube_watch_prefix(
+                        str(ev_payload.get("title") or ev_packet.get("title") or "")
+                    )
+                    ev_decision_id = str(ev_payload.get("decision_id") or ev_packet.get("decision_id") or "").strip()
+                    ev_search = " ".join(
+                        [
+                            str(ev_payload.get("decision") or ""),
+                            str(ev_payload.get("title") or ""),
+                            str(ev_packet.get("title") or ""),
+                            str(ev_packet.get("decision") or ""),
+                        ]
+                    ).lower()
+                    ev_match = (
+                        (bool(ev_issue_id) and ev_issue_id in linked_bead_ids)
+                        or (
+                            bool(ev_title)
+                            and (
+                                ev_title.lower() == sig_title_low
+                                or (bool(sig_title_norm) and normalize_issue_title_key(ev_title) == sig_title_norm)
+                            )
+                        )
+                        or (sig_fp_low in ev_search)
+                    )
+                    if not ev_match:
+                        continue
+                    ev_ts = float(ev.created_at or 0.0)
+                    if ev_ts <= 0.0:
+                        continue
+                    skip_entry = {
+                        "bead_id": ev_issue_id,
+                        "at": ev_ts,
+                        "skipped_at": ev_ts,
+                        "outcome": "operator_skipped",
+                        "fingerprint": signal.fingerprint,
+                        "detail": ev_decision_id,
+                    }
+                    if (now - ev_ts) < cfg.flap_window_s:
+                        candidate_entries.append(skip_entry)
+                    if (now - ev_ts) < skip_window_s:
+                        skip_entries_extended.append(skip_entry)
+
+                if existing is not None:
+                    ex_meta = existing.meta or {}
+                    raw_ex_skip = ex_meta.get("operator_skipped_at")
+                    if raw_ex_skip is not None:
+                        try:
+                            ex_skip_ts = float(raw_ex_skip)
+                        except (TypeError, ValueError):
+                            ex_skip_ts = 0.0
+                        if ex_skip_ts > 0.0:
+                            ex_skip_dec = str(ex_meta.get("operator_skip_decision_id") or "").strip()
+                            ex_skip_bead = str(ex_meta.get("operator_skip_bead_id") or "").strip()
+                            already_in_hist = any(
+                                e["outcome"] == "operator_skipped"
+                                and (
+                                    (ex_skip_dec and e["detail"] == ex_skip_dec)
+                                    or (
+                                        ex_skip_bead
+                                        and e["bead_id"] == ex_skip_bead
+                                        and abs(float(e.get("skipped_at") or e["at"]) - ex_skip_ts) <= 1.0
+                                    )
+                                    or (
+                                        not ex_skip_dec
+                                        and not ex_skip_bead
+                                        and abs(float(e.get("skipped_at") or e["at"]) - ex_skip_ts) <= 1.0
+                                    )
+                                )
+                                for e in persisted_hist_entries
+                            )
+                            if not already_in_hist:
+                                ex_skip_entry = {
+                                    "bead_id": ex_skip_bead,
+                                    "at": ex_skip_ts,
+                                    "skipped_at": ex_skip_ts,
+                                    "outcome": "operator_skipped",
+                                    "fingerprint": existing.fingerprint,
+                                    "detail": ex_skip_dec,
+                                }
+                                if (now - ex_skip_ts) < cfg.flap_window_s:
+                                    candidate_entries.append(ex_skip_entry)
+                                if (now - ex_skip_ts) < skip_window_s:
+                                    skip_entries_extended.append(ex_skip_entry)
+
+                merged_history = _merge_recurrence_entries(
+                    candidate_entries,
+                    now=now,
+                    retention_s=cfg.flap_window_s,
+                )
+                recurrence_count = len(merged_history)
+                latest_at = max((float(e["at"]) for e in merged_history), default=0.0)
+                latest_skip_at = max(
+                    (
+                        float(e.get("skipped_at") or e.get("at") or 0.0)
+                        for e in skip_entries_extended
+                        if e["outcome"] == "operator_skipped"
+                    ),
+                    default=0.0,
+                )
+                prior_bead_ids = [
+                    str(e["bead_id"]) for e in merged_history if str(e.get("bead_id") or "").strip()
+                ][:5]
+                flap_history_for_persist = merged_history
+
+                def _suppress_alert(action: str, reason: str, cooldown_until: float, bead_id_ref: str) -> None:
+                    if not dry_run:
+                        meta_out = {
+                            **(existing.meta if existing is not None else {}),
+                            "last_summary": signal.summary,
+                            "suppression_reason": reason,
+                            "recurrence_count": recurrence_count,
+                            "flap_cooldown_until": cooldown_until,
+                            "recurrence_history": merged_history,
+                        }
+                        if cond_key:
+                            meta_out["condition_key"] = cond_key
+                        meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
+                        self.ledger.upsert_kube_watch_item(
+                            fingerprint=signal.fingerprint,
+                            source_type=signal.source_type,
+                            cluster=signal.cluster,
+                            repo_name=signal.repo_name,
+                            repo_root=signal.repo_root,
+                            title=signal.title,
+                            severity=signal.severity,
+                            bead_id=bead_id_ref,
+                            pr_number=signal.pr_number,
+                            head_sha=signal.head_sha,
+                            triage_action=(
+                                existing.triage_action if existing is not None else signal.deterministic_action
+                            ),
+                            status="suppressed",
+                            meta=meta_out,
+                            now=now,
+                        )
+                    updated.append(
+                        {
+                            "fingerprint": signal.fingerprint,
+                            "bead_id": bead_id_ref,
+                            "action": action,
+                            "suppression_reason": reason,
+                            "recurrence_count": recurrence_count,
+                            "flap_cooldown_until": cooldown_until,
+                        }
+                    )
+
+                ref_bead_id = prior_bead_ids[0] if prior_bead_ids else (existing.bead_id if existing is not None else "")
+                if latest_skip_at > 0.0 and (now - latest_skip_at) < cfg.flap_cooldown_s:
+                    skip_cooldown_until = latest_skip_at + cfg.flap_cooldown_s
+                    if cfg.flap_action == "suppress":
+                        _suppress_alert("operator_skip_suppressed", "operator_skip_cooldown", skip_cooldown_until, ref_bead_id)
+                        continue
+                    flap_downgrade_info = {
+                        "reason": "operator_skip_downgrade",
+                        "recurrence_count": max(1, recurrence_count),
+                        "window_s": cfg.flap_window_s,
+                        "cooldown_s": cfg.flap_cooldown_s,
+                        "prior_bead_ids": prior_bead_ids,
+                    }
+                elif active_manual_snooze_until > now:
+                    if cfg.flap_action == "suppress":
+                        _suppress_alert(
+                            "triage_snoozed",
+                            "manual_decision_snooze",
+                            active_manual_snooze_until,
+                            active_manual_snooze_bead or ref_bead_id,
+                        )
+                        continue
+                    flap_downgrade_info = {
+                        "reason": "manual_decision_downgrade",
+                        "recurrence_count": max(1, recurrence_count),
+                        "window_s": cfg.flap_window_s,
+                        "cooldown_s": cfg.flap_cooldown_s,
+                        "prior_bead_ids": prior_bead_ids,
+                    }
+                elif recurrence_count >= cfg.flap_threshold and signal.severity != "critical":
+                    if latest_at > 0.0 and (now - latest_at) < cfg.flap_cooldown_s:
+                        flap_cooldown_until = latest_at + cfg.flap_cooldown_s
+                        if cfg.flap_action == "suppress":
+                            _suppress_alert("flapping_suppressed", "flapping_cooldown", flap_cooldown_until, ref_bead_id)
+                            continue
+                        flap_downgrade_info = {
+                            "reason": "flapping_downgrade",
+                            "recurrence_count": recurrence_count,
+                            "window_s": cfg.flap_window_s,
+                            "cooldown_s": cfg.flap_cooldown_s,
+                            "prior_bead_ids": prior_bead_ids,
+                        }
+                    else:
+                        flap_downgrade_info = {
+                            "reason": "flapping_post_cooldown",
+                            "recurrence_count": recurrence_count,
+                            "window_s": cfg.flap_window_s,
+                            "cooldown_s": cfg.flap_cooldown_s,
+                            "prior_bead_ids": prior_bead_ids,
+                        }
 
             if not already_tracked_open and jev is not None and cfg.use_jev and repo_open_beads:
                 sem_pool = [
@@ -3579,6 +4415,7 @@ class KubeWatcher:
                                     }
                                     if cond_key:
                                         meta_out["condition_key"] = cond_key
+                                    meta_out = _preserve_recurrence_meta(existing, meta_out, now=now, retention_s=recurrence_retention_s)
                                     self.ledger.upsert_kube_watch_item(
                                         fingerprint=signal.fingerprint,
                                         source_type=signal.source_type,
@@ -3622,6 +4459,8 @@ class KubeWatcher:
                 continue
 
             triage_action, jev_meta = self._evaluate_signal(cfg, signal, jev=jev)
+            if flap_downgrade_info is not None and triage_action != "escalate_human":
+                triage_action = "propose"
             flash_text = ""
             flash_model = ""
             flash_meta: dict[str, Any] = {}
@@ -3630,6 +4469,9 @@ class KubeWatcher:
 
             bead_labels = list(signal.labels)
             auto_labeled = triage_action in ("auto_spawn", "auto_spawn_renovate")
+            if flap_downgrade_info is not None:
+                auto_labeled = False
+                bead_labels = [lbl for lbl in bead_labels if lbl != cfg.auto_spawn_label]
             if auto_labeled and cfg.auto_spawn_label not in bead_labels:
                 bead_labels.append(cfg.auto_spawn_label)
 
@@ -3639,24 +4481,26 @@ class KubeWatcher:
                 jev_meta=jev_meta,
                 flash_text=flash_text,
                 flash_model=flash_model,
+                flap_info=flap_downgrade_info,
             )
 
             if dry_run:
-                created.append(
-                    {
-                        "fingerprint": signal.fingerprint,
-                        "source_type": signal.source_type,
-                        "repo": signal.repo_name,
-                        "title": signal.title,
-                        "priority": signal.priority,
-                        "triage_action": triage_action,
-                        "auto_labeled": auto_labeled,
-                        "labels": bead_labels,
-                        "jev": jev_meta,
-                        "flash": flash_meta,
-                        "dry_run": True,
-                    }
-                )
+                dry_entry: dict[str, Any] = {
+                    "fingerprint": signal.fingerprint,
+                    "source_type": signal.source_type,
+                    "repo": signal.repo_name,
+                    "title": signal.title,
+                    "priority": signal.priority,
+                    "triage_action": triage_action,
+                    "auto_labeled": auto_labeled,
+                    "labels": bead_labels,
+                    "jev": jev_meta,
+                    "flash": flash_meta,
+                    "dry_run": True,
+                }
+                if flap_downgrade_info is not None:
+                    dry_entry["flap_downgrade"] = flap_downgrade_info
+                created.append(dry_entry)
                 continue
 
             bead_id = existing.bead_id if already_tracked_open and existing is not None else ""
@@ -3694,6 +4538,12 @@ class KubeWatcher:
             }
             if cond_key:
                 meta_created["condition_key"] = cond_key
+            if flap_downgrade_info is not None:
+                meta_created["flap_downgrade"] = flap_downgrade_info
+                meta_created["recurrence_count"] = int(flap_downgrade_info.get("recurrence_count") or 0)
+            if flap_history_for_persist is not None:
+                meta_created["recurrence_history"] = flap_history_for_persist
+            meta_created = _preserve_recurrence_meta(existing, meta_created, now=now, retention_s=recurrence_retention_s)
             self.ledger.upsert_kube_watch_item(
                 fingerprint=signal.fingerprint,
                 source_type=signal.source_type,
@@ -3721,19 +4571,20 @@ class KubeWatcher:
                     "auto_labeled": auto_labeled,
                 },
             )
-            created.append(
-                {
-                    "fingerprint": signal.fingerprint,
-                    "source_type": signal.source_type,
-                    "repo": signal.repo_name,
-                    "bead_id": bead_id,
-                    "title": signal.title,
-                    "priority": signal.priority,
-                    "triage_action": triage_action,
-                    "auto_labeled": auto_labeled,
-                    "labels": bead_labels,
-                }
-            )
+            created_entry: dict[str, Any] = {
+                "fingerprint": signal.fingerprint,
+                "source_type": signal.source_type,
+                "repo": signal.repo_name,
+                "bead_id": bead_id,
+                "title": signal.title,
+                "priority": signal.priority,
+                "triage_action": triage_action,
+                "auto_labeled": auto_labeled,
+                "labels": bead_labels,
+            }
+            if flap_downgrade_info is not None:
+                created_entry["flap_downgrade"] = flap_downgrade_info
+            created.append(created_entry)
 
             if triage_action == "escalate_human":
                 escalated.append({"fingerprint": signal.fingerprint, "bead_id": bead_id, "title": signal.title})
@@ -3808,6 +4659,28 @@ class KubeWatcher:
                                 try:
                                     self._close_bead(item.repo_root, item.bead_id, reason=close_reason, push_dolt=False)
                                     auto_close_dirty_repos.add(item.repo_root)
+                                    merged_hist = _merge_recurrence_entries(
+                                        _extract_recurrence_history(marked.meta),
+                                        [
+                                            {
+                                                "bead_id": item.bead_id,
+                                                "at": now,
+                                                "outcome": "auto_closed",
+                                                "fingerprint": item.fingerprint,
+                                                "detail": "tick_auto_close",
+                                            }
+                                        ],
+                                        now=now,
+                                        retention_s=max(cfg.flap_window_s, cfg.flap_cooldown_s),
+                                    )
+                                    self.ledger.update_kube_watch_item_meta(
+                                        item.fingerprint,
+                                        {
+                                            "recurrence_history": merged_hist,
+                                            "closed_at_epoch": now,
+                                            "closed_bead_id": item.bead_id,
+                                        },
+                                    )
                                     repo_name = item.repo_name or Path(item.repo_root).name
                                     dkey = canonical_dedupe_key("", repo=repo_name, issue_id=item.bead_id)
                                     self.ledger.upsert_proactive_triage(

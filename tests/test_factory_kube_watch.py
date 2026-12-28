@@ -31,12 +31,17 @@ from lib.beads import BeadDetail, BeadIssue, list_closed_beads  # noqa: E402
 from lib.jev_questions import DEFAULT_ACTIVE_GATES, FactoryJevRouter, load_jevgate  # noqa: E402
 from lib.kube_watch import (  # noqa: E402
     DEFAULT_CVE_CLOSED_COOLDOWN_S,
+    DEFAULT_FLAP_ACTION,
+    DEFAULT_FLAP_COOLDOWN_S,
+    DEFAULT_FLAP_THRESHOLD,
+    DEFAULT_FLAP_WINDOW_S,
     AlertmanagerClusterAuth,
     KubeWatchConfig,
     KubeWatcher,
     RenovateRepoTarget,
     WatchSignal,
     _format_bead_description,
+    _merge_recurrence_entries,
     classify_semver_delta,
     collapse_cve_levers,
     collect_alertmanager_signals,
@@ -47,8 +52,10 @@ from lib.kube_watch import (  # noqa: E402
     cve_version_sort_key,
     evaluate_raw_statuses_strict,
     fetch_alertmanager_alerts,
+    is_operator_skip_decision,
     load_kube_watch_config,
     parse_alert_fingerprint,
+    record_kube_watch_operator_skip,
     save_kube_watch_config,
     verify_kube_alert,
 )
@@ -2843,6 +2850,1236 @@ class TestCveLeverDedupeAndSuppression(unittest.TestCase):
         res2 = watcher_closed.tick(cfg_override=self._cfg(), force=True)
         self.assertEqual(len(res2["created"]), 1)
         self.assertEqual(len(created), 1)
+
+
+class TestKubeWatchFlappingCooldown(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_dir = Path(self._tmp.name)
+        self.kube_repo = self.tmp_dir / "kube-lvl47"
+        self.kube_repo.mkdir(parents=True)
+        self.db_path = self.tmp_dir / "state.db"
+        self.ledger = FactoryLedger(self.db_path)
+
+    def _cfg(self, **overrides) -> KubeWatchConfig:
+        base = dict(
+            enabled=True,
+            mode="auto_safe",
+            kube_repo=str(self.kube_repo),
+            clusters=("bay",),
+            watch_alerts=True,
+            watch_renovate=False,
+            watch_cves=False,
+            use_jev=False,
+            use_flash=False,
+            sync_dolt=False,
+            max_beads_per_tick=10,
+            auto_close_resolved_alerts=True,
+            flap_window_s=7 * 86400.0,
+            flap_cooldown_s=86400.0,
+            flap_threshold=2,
+            flap_action="suppress",
+        )
+        base.update(overrides)
+        return KubeWatchConfig(**base)
+
+    def _alert_runner(self, alerts: list[dict]):
+        return lambda _args: subprocess.CompletedProcess(["kubectl"], 0, json.dumps(alerts), "")
+
+    def _unbound_alert(self, *, severity: str = "warning") -> dict:
+        return {
+            "labels": {
+                "alertname": "UnboundDNSProbeFlapping",
+                "namespace": "monitoring",
+                "instance": "100.64.0.16:53",
+                "severity": severity,
+            },
+            "annotations": {"summary": "Unbound DNS probe flapping"},
+        }
+
+    def _auto_spawn_watcher(
+        self,
+        *,
+        alerts: list[dict],
+        open_beads: list[BeadIssue] | None = None,
+        closed_beads: list[BeadIssue] | None = None,
+        now_box: list[float],
+        created_out: list[dict],
+        closed_out: list[str] | None = None,
+    ) -> KubeWatcher:
+        open_list = list(open_beads or [])
+        closed_list = list(closed_beads or [])
+
+        def _create(_repo: str, title: str, **kwargs) -> BeadIssue:
+            bid = f"kube-b{len(created_out) + 1}"
+            created_out.append({"id": bid, "title": title, **kwargs})
+            return BeadIssue(
+                id=bid,
+                title=title,
+                status="open",
+                description=kwargs.get("description", ""),
+            )
+
+        def _close(_repo: str, issue_id: str, **kwargs) -> dict:
+            if closed_out is not None:
+                closed_out.append(issue_id)
+            return {"closed": issue_id, "reason": kwargs.get("reason", "")}
+
+        def _auto_jev():
+            router = mock.MagicMock()
+
+            def _g8(**kwargs):
+                res = mock.MagicMock()
+                comp = kwargs.get("computed") or {}
+                action = "escalate_human" if comp.get("force_human") else "auto_spawn"
+                res.decision = {"action": action, "reason": "test_auto_spawn"}
+                res.to_dict.return_value = {"gate": "kube_alert_triage", "active": True, "decision": res.decision}
+                return res
+
+            def _g11(**_kwargs):
+                res = mock.MagicMock()
+                res.decision = {"is_duplicate": False, "canonical_id": ""}
+                return res
+
+            router.gate8_kube_alert_triage.side_effect = _g8
+            router.gate11_semantic_dedupe.side_effect = _g11
+            return router
+
+        return KubeWatcher(
+            self.ledger,
+            jev_router=_auto_jev(),
+            kubectl_runner=self._alert_runner(alerts),
+            list_open_beads_fn=lambda _r: (list(open_list), None),
+            list_closed_beads_fn=lambda _r, **_: (list(closed_list), None),
+            get_bead_detail_fn=lambda _r, _id: (None, "not_found"),
+            create_bead_fn=_create,
+            close_bead_fn=_close,
+            now_fn=lambda: now_box[0],
+        )
+
+    def _seed_cancelled_lane(self, lane_id: str, issue_id: str, *, ts: float, failure_category: str | None = None) -> None:
+        self.ledger.create_lane(
+            lane_id=lane_id,
+            issue_id=issue_id,
+            repo_root=str(self.kube_repo),
+            repo_name="kube-lvl47",
+            worktree_path=str(self.tmp_dir / lane_id),
+            branch=f"factory/{issue_id}",
+            base_branch="main",
+            base_sha="abc123",
+            delivery_mode="deliver",
+            delivery_style="pr_ci",
+            lane_count=1,
+            builder_model="gemini-helium-high",
+        )
+        self.ledger.update_lane(
+            lane_id,
+            status="CANCELLED",
+            stage="CANCELLED",
+            completed_at=ts,
+            failure_category=failure_category,
+        )
+        with self.ledger._connect() as conn:
+            conn.execute(
+                "UPDATE lanes SET updated_at = ?, completed_at = ? WHERE lane_id = ?",
+                (ts, ts, lane_id),
+            )
+
+    def test_config_defaults_clamping_and_roundtrip(self) -> None:
+        cfg_path = self.tmp_dir / "kube-watch.json"
+        default_cfg = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(default_cfg.flap_window_s, DEFAULT_FLAP_WINDOW_S)
+        self.assertEqual(default_cfg.flap_cooldown_s, DEFAULT_FLAP_COOLDOWN_S)
+        self.assertEqual(default_cfg.flap_threshold, DEFAULT_FLAP_THRESHOLD)
+        self.assertEqual(default_cfg.flap_action, DEFAULT_FLAP_ACTION)
+
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "flap_window_s": -10,
+                    "flap_cooldown_s": -5,
+                    "flap_threshold": 0,
+                    "flap_action": "bogus_action",
+                }
+            ),
+            encoding="utf-8",
+        )
+        clamped = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(clamped.flap_window_s, 0.0)
+        self.assertEqual(clamped.flap_cooldown_s, 0.0)
+        self.assertEqual(clamped.flap_threshold, 1)
+        self.assertEqual(clamped.flap_action, "suppress")
+
+        rt = KubeWatchConfig(
+            enabled=True,
+            flap_window_s=3 * 86400.0,
+            flap_cooldown_s=43200.0,
+            flap_threshold=3,
+            flap_action="downgrade_propose",
+        )
+        save_kube_watch_config(rt, config_path=cfg_path)
+        loaded = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(loaded.flap_window_s, 3 * 86400.0)
+        self.assertEqual(loaded.flap_cooldown_s, 43200.0)
+        self.assertEqual(loaded.flap_threshold, 3)
+        self.assertEqual(loaded.flap_action, "downgrade_propose")
+
+    def test_is_operator_skip_decision(self) -> None:
+        self.assertTrue(is_operator_skip_decision("skip", ""))
+        self.assertTrue(is_operator_skip_decision("2", "Option 2: Skip"))
+        self.assertTrue(is_operator_skip_decision("", "Dismiss and ignore alert"))
+        self.assertTrue(is_operator_skip_decision("", "snooze 24h"))
+        self.assertTrue(is_operator_skip_decision("", "suppress until fixed"))
+        self.assertTrue(is_operator_skip_decision("", "wontfix"))
+        self.assertTrue(is_operator_skip_decision("", "won't fix"))
+        self.assertTrue(is_operator_skip_decision("", "do-not-spawn"))
+        self.assertTrue(is_operator_skip_decision("", "do not fix"))
+        self.assertTrue(is_operator_skip_decision("", "do-not-refile"))
+
+        self.assertFalse(is_operator_skip_decision("", ""))
+        self.assertFalse(is_operator_skip_decision("1", "Option 1: Approve and spawn"))
+        self.assertFalse(is_operator_skip_decision("1", "Proceed with fix"))
+        self.assertFalse(is_operator_skip_decision("1", "Deploy release"))
+        self.assertFalse(is_operator_skip_decision("1", "Option 1: Approve (do not skip)"))
+
+    def test_update_kube_watch_item_meta_preserves_status_and_timestamps(self) -> None:
+        self.assertIsNone(self.ledger.update_kube_watch_item_meta("missing:fp", {"k": "v"}))
+        item = self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:TestA:ns:pod",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="TestA",
+            severity="warning",
+            bead_id="kube-1",
+            meta={"a": 1},
+            now=1000.0,
+        )
+        resolved = self.ledger.mark_kube_watch_resolved(item.fingerprint, now=2000.0)
+        assert resolved is not None
+        updated = self.ledger.update_kube_watch_item_meta(item.fingerprint, {"b": 2})
+        assert updated is not None
+        self.assertEqual(updated.status, "resolved")
+        self.assertEqual(updated.first_seen_at, resolved.first_seen_at)
+        self.assertEqual(updated.last_seen_at, resolved.last_seen_at)
+        self.assertEqual(updated.resolved_at, resolved.resolved_at)
+        self.assertEqual(updated.meta, {"a": 1, "b": 2})
+
+    def test_format_bead_description_includes_recurrence_line(self) -> None:
+        sig = WatchSignal(
+            fingerprint="kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            summary="flapping",
+            severity="warning",
+            priority=2,
+        )
+        desc, _ = _format_bead_description(
+            sig,
+            triage_action="propose",
+            jev_meta=None,
+            flash_text="",
+            flash_model="",
+            flap_info={
+                "recurrence_count": 3,
+                "window_s": 7 * 86400.0,
+                "reason": "flapping_post_cooldown",
+                "prior_bead_ids": ["k-1", "k-2", "k-3", "k-4", "k-5", "k-6"],
+            },
+        )
+        self.assertIn("Recurrence: 3 prior occurrence(s) in 168h (reason=flapping_post_cooldown", desc)
+        self.assertIn("`k-5`", desc)
+        self.assertNotIn("`k-6`", desc)
+
+    def test_first_fire_unchanged_and_auto_close_records_recurrence(self) -> None:
+        now_box = [1_766_500_000.0]
+        created: list[dict] = []
+        closed: list[str] = []
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+
+        watcher = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert()],
+            now_box=now_box,
+            created_out=created,
+            closed_out=closed,
+        )
+        r1 = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(len(r1["created"]), 1)
+        self.assertTrue(r1["created"][0]["auto_labeled"])
+        self.assertIn("auto-factory", r1["created"][0]["labels"])
+        bid1 = r1["created"][0]["bead_id"]
+
+        now_box[0] += 600.0
+        open_b1 = BeadIssue(id=bid1, title=r1["created"][0]["title"], status="open")
+        watcher_clear = self._auto_spawn_watcher(
+            alerts=[],
+            open_beads=[open_b1],
+            now_box=now_box,
+            created_out=created,
+            closed_out=closed,
+        )
+        r2 = watcher_clear.tick(cfg_override=self._cfg(), force=True)
+        self.assertEqual(closed, [bid1])
+        self.assertEqual(len(r2["beads_auto_closed"]), 1)
+        item = self.ledger.get_kube_watch_item(fp)
+        assert item is not None
+        hist = item.meta.get("recurrence_history") or []
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["bead_id"], bid1)
+        self.assertEqual(hist[0]["outcome"], "auto_closed")
+        self.assertEqual(hist[0]["detail"], "tick_auto_close")
+
+        item_v = self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-alert:bay:VerifyAlert:ns:app",
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] VerifyAlert (ns/app)",
+            severity="warning",
+            bead_id="kube-v1",
+            meta={
+                "recurrence_history": [
+                    {
+                        "bead_id": "kube-v0",
+                        "at": now_box[0] - 3600.0,
+                        "outcome": "closed",
+                        "fingerprint": "kube-alert:bay:VerifyAlert:ns:app",
+                        "detail": "prev",
+                    }
+                ]
+            },
+            now=now_box[0],
+        )
+        vres = verify_kube_alert(
+            ledger=self.ledger,
+            cfg_override=self._cfg(),
+            issue_id="kube-v1",
+            auto_close=True,
+            no_push=True,
+            kubectl_runner=self._alert_runner([]),
+            get_bead_detail_fn=lambda _r, _id: (BeadDetail(id="kube-v1", title="VerifyAlert", status="open"), None),
+            close_bead_fn=lambda _r, _id, **_: {"closed": _id},
+            now_fn=lambda: now_box[0] + 60.0,
+        )
+        self.assertTrue(vres["auto_closed"])
+        after_v = self.ledger.get_kube_watch_item(item_v.fingerprint)
+        assert after_v is not None
+        v_hist = after_v.meta.get("recurrence_history") or []
+        self.assertEqual(len(v_hist), 2)
+        self.assertEqual(v_hist[0]["bead_id"], "kube-v1")
+        self.assertEqual(v_hist[0]["outcome"], "auto_closed")
+        self.assertEqual(v_hist[0]["detail"], "verify_auto_close")
+
+    def test_flapping_suppression_non_sliding_and_deduped_per_bead(self) -> None:
+        base_now = 1_766_500_000.0
+        now_box = [base_now]
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        t_first = base_now - 7200.0
+        t_second = base_now - 3600.0
+
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="warning",
+            bead_id="kube-old2",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-old1", "at": t_first, "outcome": "auto_closed", "fingerprint": fp, "detail": "auto"},
+                    {"bead_id": "kube-old2", "at": t_second, "outcome": "closed", "fingerprint": fp, "detail": "manual"},
+                ]
+            },
+            now=t_second,
+        )
+        self._seed_cancelled_lane("lane-old2", "kube-old2", ts=t_second - 120.0, failure_category="prerequisite_parked")
+
+        created: list[dict] = []
+        watcher = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert()],
+            closed_beads=[
+                BeadIssue(
+                    id="kube-old2",
+                    title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+                    status="closed",
+                    description=f"Fingerprint: `{fp}`",
+                    closed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_second)),
+                    close_reason="Verified cleared on bay",
+                )
+            ],
+            now_box=now_box,
+            created_out=created,
+        )
+        r1 = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(created, [])
+        self.assertEqual(r1["updated"][0]["action"], "flapping_suppressed")
+        self.assertEqual(r1["updated"][0]["recurrence_count"], 2)
+        expected_until = t_second + 86400.0
+        self.assertAlmostEqual(r1["updated"][0]["flap_cooldown_until"], expected_until, places=2)
+
+        stored = self.ledger.get_kube_watch_item(fp)
+        assert stored is not None
+        by_bid = {e["bead_id"]: e for e in stored.meta["recurrence_history"]}
+        self.assertEqual(by_bid["kube-old2"]["outcome"], "prerequisite_parked")
+
+        now_box[0] = base_now + 1800.0
+        r2 = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(created, [])
+        self.assertEqual(r2["updated"][0]["action"], "flapping_suppressed")
+        self.assertEqual(r2["updated"][0]["recurrence_count"], 2)
+        self.assertAlmostEqual(r2["updated"][0]["flap_cooldown_until"], expected_until, places=2)
+
+        now_box[0] = expected_until + 60.0
+        r3 = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(len(r3["created"]), 1)
+        self.assertEqual(r3["created"][0]["triage_action"], "propose")
+        self.assertFalse(r3["created"][0]["auto_labeled"])
+        self.assertNotIn("auto-factory", r3["created"][0]["labels"])
+        self.assertEqual(r3["created"][0]["flap_downgrade"]["reason"], "flapping_post_cooldown")
+        self.assertIn("Recurrence: 2 prior occurrence(s)", created[0]["description"])
+
+        now_box[0] = t_second + 7 * 86400.0 + 120.0
+        created_after: list[dict] = []
+        watcher_expired = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert()],
+            closed_beads=[],
+            now_box=now_box,
+            created_out=created_after,
+        )
+        r4 = watcher_expired.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(len(r4["created"]), 1)
+        self.assertTrue(r4["created"][0]["auto_labeled"])
+        self.assertIn("auto-factory", r4["created"][0]["labels"])
+
+    def test_merge_recurrence_priority_operator_skip_over_parked_and_closed(self) -> None:
+        now = 1_766_500_000.0
+        merged = _merge_recurrence_entries(
+            [
+                {"bead_id": "kube-x", "at": now - 300, "outcome": "auto_closed", "fingerprint": "fp", "detail": "ac"},
+                {"bead_id": "kube-x", "at": now - 200, "outcome": "prerequisite_parked", "fingerprint": "fp", "detail": "pp"},
+                {"bead_id": "kube-x", "at": now - 400, "outcome": "operator_skipped", "fingerprint": "fp", "detail": "dec-99"},
+            ],
+            now=now,
+            retention_s=7 * 86400.0,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["outcome"], "operator_skipped")
+        self.assertEqual(merged[0]["at"], now - 200)
+        self.assertEqual(merged[0]["skipped_at"], now - 400)
+        self.assertEqual(merged[0]["detail"], "dec-99")
+
+    def test_skip_does_not_slide_on_auto_close_or_forge_cooldown_on_new_bead(self) -> None:
+        base_now = 1_766_500_000.0
+        now_box = [base_now]
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        title = "[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title=title,
+            severity="warning",
+            bead_id="kube-skip-orig",
+            status="open",
+            now=base_now - 3600.0,
+        )
+        t_skip = base_now
+        record_kube_watch_operator_skip(
+            self.ledger,
+            issue_id="kube-skip-orig",
+            title=title,
+            decision_id="dec-orig",
+            decided_at=t_skip,
+            decision_text="Option 2: Skip",
+            repo_name="kube-lvl47",
+            cfg=self._cfg(flap_cooldown_s=86400.0, flap_window_s=7 * 86400.0),
+        )
+        after_skip = self.ledger.get_kube_watch_item(fp)
+        assert after_skip is not None
+        self.assertEqual(after_skip.meta.get("operator_skip_bead_id"), "kube-skip-orig")
+        self.assertEqual(after_skip.meta["recurrence_history"][0]["skipped_at"], t_skip)
+
+        t_close_orig = t_skip + 80000.0
+        now_box[0] = t_close_orig
+        closed: list[str] = []
+        created_unused: list[dict] = []
+        watcher_close1 = self._auto_spawn_watcher(
+            alerts=[],
+            open_beads=[BeadIssue(id="kube-skip-orig", title=title, status="open")],
+            now_box=now_box,
+            created_out=created_unused,
+            closed_out=closed,
+        )
+        watcher_close1.tick(cfg_override=self._cfg(flap_cooldown_s=86400.0, flap_window_s=7 * 86400.0), force=True)
+        self.assertEqual(closed, ["kube-skip-orig"])
+        after_close1 = self.ledger.get_kube_watch_item(fp)
+        assert after_close1 is not None
+        orig_entry = next(e for e in after_close1.meta["recurrence_history"] if e["bead_id"] == "kube-skip-orig")
+        self.assertEqual(orig_entry["outcome"], "operator_skipped")
+        self.assertEqual(orig_entry["at"], t_close_orig)
+        self.assertEqual(orig_entry["skipped_at"], t_skip)
+
+        now_box[0] = t_skip + 86460.0
+        created: list[dict] = []
+        watcher_refile = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert(severity="warning")],
+            now_box=now_box,
+            created_out=created,
+        )
+        r_refile = watcher_refile.tick(
+            cfg_override=self._cfg(use_jev=True, flap_cooldown_s=86400.0, flap_window_s=7 * 86400.0, flap_threshold=2),
+            force=True,
+        )
+        self.assertEqual(len(r_refile["created"]), 1)
+        new_bid = r_refile["created"][0]["bead_id"]
+        self.assertNotEqual(new_bid, "kube-skip-orig")
+
+        t_close_new = now_box[0] + 600.0
+        now_box[0] = t_close_new
+        watcher_close2 = self._auto_spawn_watcher(
+            alerts=[],
+            open_beads=[BeadIssue(id=new_bid, title=title, status="open")],
+            now_box=now_box,
+            created_out=created_unused,
+            closed_out=closed,
+        )
+        watcher_close2.tick(cfg_override=self._cfg(flap_cooldown_s=86400.0, flap_window_s=7 * 86400.0), force=True)
+        self.assertIn(new_bid, closed)
+        after_close2 = self.ledger.get_kube_watch_item(fp)
+        assert after_close2 is not None
+        self.assertEqual(after_close2.meta.get("operator_skip_bead_id"), "kube-skip-orig")
+        by_bid = {e["bead_id"]: e for e in after_close2.meta["recurrence_history"]}
+        self.assertEqual(by_bid[new_bid]["outcome"], "auto_closed")
+        self.assertEqual(by_bid["kube-skip-orig"]["outcome"], "operator_skipped")
+        self.assertEqual(by_bid["kube-skip-orig"]["skipped_at"], t_skip)
+
+        now_box[0] = t_close_new + 60.0
+        created_crit: list[dict] = []
+        watcher_crit = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert(severity="critical")],
+            now_box=now_box,
+            created_out=created_crit,
+        )
+        r_crit = watcher_crit.tick(
+            cfg_override=self._cfg(use_jev=True, flap_cooldown_s=86400.0, flap_window_s=7 * 86400.0, flap_threshold=2),
+            force=True,
+        )
+        self.assertEqual(len(r_crit["created"]), 1)
+
+        fp_legacy = "kube-alert:bay:LegacySkip:monitoring:svc"
+        legacy_title = "[kube/bay] LegacySkip (monitoring/svc)"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_legacy,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title=legacy_title,
+            severity="warning",
+            bead_id="kube-new-unskipped",
+            status="resolved",
+            meta={
+                "operator_skipped_at": t_skip,
+                "operator_skip_decision_id": "dec-old-bead",
+                "operator_skip_bead_id": "kube-old-skipped",
+                "recurrence_history": [],
+                "closed_at_epoch": t_close_new,
+            },
+            now=t_close_new,
+        )
+        watcher_legacy = self._auto_spawn_watcher(
+            alerts=[
+                {
+                    "labels": {"alertname": "LegacySkip", "namespace": "monitoring", "app": "svc", "severity": "critical"},
+                    "annotations": {"summary": "Legacy skip check"},
+                }
+            ],
+            now_box=now_box,
+            created_out=[],
+        )
+        r_legacy = watcher_legacy.tick(
+            cfg_override=self._cfg(use_jev=True, flap_cooldown_s=86400.0, flap_window_s=7 * 86400.0, flap_threshold=2),
+            force=True,
+        )
+        self.assertEqual(len(r_legacy["created"]), 1)
+
+    def test_operator_skip_does_not_cross_cluster_or_hit_non_alert_items(self) -> None:
+        now = 1_766_500_000.0
+        shared_title = "SharedAlertTitle (monitoring/svc)"
+        fp_bay = "kube-alert:bay:SharedAlertTitle:monitoring:svc"
+        fp_vas = "kube-alert:vas:SharedAlertTitle:monitoring:svc"
+        fp_non_alert = "renovate:kube-lvl47#99"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_bay,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title=shared_title,
+            severity="warning",
+            bead_id="kube-bay-1",
+            now=now - 60.0,
+        )
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_vas,
+            source_type="alertmanager",
+            cluster="vas",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title=shared_title,
+            severity="warning",
+            bead_id="kube-vas-1",
+            now=now - 60.0,
+        )
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_non_alert,
+            source_type="renovate_pr",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title=shared_title,
+            severity="warning",
+            bead_id="kube-ren-1",
+            now=now - 60.0,
+        )
+        res = record_kube_watch_operator_skip(
+            self.ledger,
+            issue_id="kube-bay-1",
+            title=shared_title,
+            decision_id="dec-bay",
+            decided_at=now,
+            decision_text="Option 2: Skip",
+            repo_name="kube-lvl47",
+            cfg=self._cfg(),
+        )
+        self.assertEqual(res["matched_fingerprints"], [fp_bay])
+        bay_item = self.ledger.get_kube_watch_item(fp_bay)
+        vas_item = self.ledger.get_kube_watch_item(fp_vas)
+        ren_item = self.ledger.get_kube_watch_item(fp_non_alert)
+        assert bay_item is not None and vas_item is not None and ren_item is not None
+        self.assertEqual(bay_item.meta.get("operator_skip_decision_id"), "dec-bay")
+        self.assertNotIn("operator_skipped_at", vas_item.meta)
+        self.assertNotIn("operator_skipped_at", ren_item.meta)
+
+        res_fallback = record_kube_watch_operator_skip(
+            self.ledger,
+            issue_id="kube-unmatched",
+            title=shared_title,
+            decision_id="dec-fb",
+            decided_at=now + 10.0,
+            decision_text="Option 2: Skip",
+            repo_name="kube-lvl47",
+            cfg=self._cfg(),
+        )
+        self.assertEqual(sorted(res_fallback["matched_fingerprints"]), sorted([fp_bay, fp_vas]))
+        ren_after = self.ledger.get_kube_watch_item(fp_non_alert)
+        assert ren_after is not None
+        self.assertNotIn("operator_skipped_at", ren_after.meta)
+
+    def test_manual_decision_snooze_cold_start_closed_bead_window_zero_and_retention(self) -> None:
+        now_box = [1_766_500_000.0]
+        fp_m = "kube-alert:bay:ManualSnoozeAlert:monitoring:svc"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_m,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] ManualSnoozeAlert (monitoring/svc)",
+            severity="warning",
+            bead_id="kube-ms1",
+            status="resolved",
+            now=now_box[0] - 600.0,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-ms1",
+            issue_id="kube-ms1",
+            repo="kube-lvl47",
+            verdict="manual_decision",
+            reason="manual_or_wrong_repo",
+            snooze_until=now_box[0] + 7200.0,
+            meta={"auto_admission": True, "admission_category": "manual_or_wrong_repo"},
+            now=now_box[0] - 600.0,
+        )
+        created_m: list[dict] = []
+        watcher_m = self._auto_spawn_watcher(
+            alerts=[
+                {
+                    "labels": {"alertname": "ManualSnoozeAlert", "namespace": "monitoring", "app": "svc", "severity": "warning"},
+                    "annotations": {"summary": "Manual snooze"},
+                }
+            ],
+            now_box=now_box,
+            created_out=created_m,
+        )
+        r_m = watcher_m.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(created_m, [])
+        self.assertEqual(r_m["updated"][0]["action"], "triage_snoozed")
+        self.assertEqual(r_m["updated"][0]["suppression_reason"], "manual_decision_snooze")
+
+        fp_cold = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        t1_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_box[0] - 1200.0))
+        t2_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_box[0] - 600.0))
+        closed_cold = [
+            BeadIssue(
+                id="kube-cold1",
+                title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+                status="closed",
+                description=f"Fingerprint: `{fp_cold}`",
+                close_reason="Verified cleared on bay",
+                closed_at=t1_iso,
+            ),
+            BeadIssue(
+                id="kube-cold2",
+                title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+                status="closed",
+                description=f"Fingerprint: `{fp_cold}`",
+                close_reason="Verified cleared on bay",
+                closed_at=t2_iso,
+            ),
+        ]
+        created_cold: list[dict] = []
+        watcher_cold = KubeWatcher(
+            self.ledger,
+            kubectl_runner=self._alert_runner([self._unbound_alert()]),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, closed_after="": (closed_cold, None),
+            get_bead_detail_fn=lambda _r, _id: (None, "not_found"),
+            create_bead_fn=lambda _r, title, **kw: (
+                created_cold.append({"title": title, **kw}) or BeadIssue(id="kube-cold-new", title=title, status="open")
+            ),
+            now_fn=lambda: now_box[0],
+        )
+        r_cold = watcher_cold.tick(cfg_override=self._cfg(use_jev=False), force=True)
+        self.assertEqual(created_cold, [])
+        self.assertEqual(r_cold["updated"][0]["action"], "flapping_suppressed")
+        self.assertEqual(r_cold["updated"][0]["recurrence_count"], 2)
+
+        r_win0 = watcher_cold.tick(cfg_override=self._cfg(use_jev=False, flap_window_s=0.0), force=True)
+        self.assertEqual(len(r_win0["created"]), 1)
+
+        fp_ret = "kube-alert:bay:RetentionAlert:monitoring:svc"
+        skip_ts = now_box[0] - 5000.0
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_ret,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] RetentionAlert (monitoring/svc)",
+            severity="warning",
+            bead_id="kube-ret1",
+            status="resolved",
+            meta={
+                "operator_skipped_at": skip_ts,
+                "operator_skip_decision_id": "dec-ret",
+                "operator_skip_bead_id": "kube-ret1",
+                "recurrence_history": [
+                    {
+                        "bead_id": "kube-ret1",
+                        "at": skip_ts,
+                        "skipped_at": skip_ts,
+                        "outcome": "operator_skipped",
+                        "fingerprint": fp_ret,
+                        "detail": "dec-ret",
+                    }
+                ],
+            },
+            now=skip_ts,
+        )
+        watcher_ret = self._auto_spawn_watcher(
+            alerts=[
+                {
+                    "labels": {"alertname": "RetentionAlert", "namespace": "monitoring", "app": "svc", "severity": "warning"},
+                    "annotations": {"summary": "Retention alert"},
+                }
+            ],
+            now_box=now_box,
+            created_out=[],
+        )
+        r_ret = watcher_ret.tick(
+            cfg_override=self._cfg(use_jev=False, flap_window_s=3600.0, flap_cooldown_s=86400.0),
+            force=True,
+        )
+        self.assertEqual(r_ret["updated"][0]["action"], "operator_skip_suppressed")
+        after_ret = self.ledger.get_kube_watch_item(fp_ret)
+        assert after_ret is not None
+        self.assertEqual(len(after_ret.meta.get("recurrence_history") or []), 1)
+        self.assertEqual(after_ret.meta["recurrence_history"][0]["detail"], "dec-ret")
+
+        fp_lbl = "kube-alert:bay:StripLabelAlert:monitoring:svc"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_lbl,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] StripLabelAlert (monitoring/svc)",
+            severity="warning",
+            bead_id="kube-lbl2",
+            status="resolved",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-lbl1", "at": now_box[0] - 1200.0, "outcome": "auto_closed", "fingerprint": fp_lbl, "detail": "ac"},
+                    {"bead_id": "kube-lbl2", "at": now_box[0] - 600.0, "outcome": "auto_closed", "fingerprint": fp_lbl, "detail": "ac"},
+                ]
+            },
+            now=now_box[0] - 600.0,
+        )
+        sig_with_label = WatchSignal(
+            fingerprint=fp_lbl,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] StripLabelAlert (monitoring/svc)",
+            severity="warning",
+            priority=2,
+            summary="Strip label",
+            deterministic_action="auto_spawn",
+            labels=["auto-factory", "kube-watch"],
+            reason="test",
+        )
+        created_lbl: list[dict] = []
+        watcher_lbl = KubeWatcher(
+            self.ledger,
+            kubectl_runner=self._alert_runner([]),
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=lambda _r, closed_after="": ([], None),
+            get_bead_detail_fn=lambda _r, _id: (None, "not_found"),
+            create_bead_fn=lambda _r, title, **kw: (
+                created_lbl.append({"title": title, **kw}) or BeadIssue(id="kube-lbl-new", title=title, status="open")
+            ),
+            now_fn=lambda: now_box[0],
+        )
+        with mock.patch("lib.kube_watch.collect_alertmanager_signals", return_value=([sig_with_label], ["bay"], [])):
+            r_lbl = watcher_lbl.tick(
+                cfg_override=self._cfg(use_jev=False, flap_action="downgrade_propose"),
+                force=True,
+            )
+        self.assertEqual(len(r_lbl["created"]), 1)
+        self.assertFalse(r_lbl["created"][0]["auto_labeled"])
+        self.assertNotIn("auto-factory", r_lbl["created"][0]["labels"])
+
+    def test_operator_skip_suppresses_single_and_critical_and_dismissed_proposal_does_not(self) -> None:
+        now_box = [1_766_500_000.0]
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="critical",
+            bead_id="kube-ap1",
+            now=now_box[0] - 600.0,
+        )
+        self.ledger.upsert_proactive_proposal(
+            dedupe_key="kube-lvl47:kube-ap1",
+            issue_id="kube-ap1",
+            repo="kube-lvl47",
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+        )
+        self.ledger.resolve_proactive_proposals(issue_id="kube-ap1", status="dismissed")
+        self.ledger.record_event(
+            "human_decision",
+            {
+                "decision_id": "dec-approve",
+                "issue_id": "kube-ap1",
+                "title": "[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+                "option": "1",
+                "decision": "Option 1: Approve and spawn",
+            },
+        )
+        created: list[dict] = []
+        watcher = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert(severity="critical")],
+            now_box=now_box,
+            created_out=created,
+        )
+        r_approve = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(len(r_approve["created"]), 1)
+
+        skip_ts = now_box[0] - 300.0
+        self.ledger.record_event(
+            "human_decision",
+            {
+                "decision_id": "dec-skip1",
+                "issue_id": "kube-skip1",
+                "title": "[kube-watch] [kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+                "option": "2",
+                "decision": "Option 2: Skip",
+            },
+        )
+        with self.ledger._connect() as conn:
+            conn.execute("UPDATE events SET created_at = ? WHERE kind = 'human_decision'", (skip_ts,))
+        record_kube_watch_operator_skip(
+            self.ledger,
+            issue_id="kube-skip1",
+            title="[kube-watch] [kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            decision_id="dec-skip1",
+            decided_at=skip_ts,
+            decision_text="Option 2: Skip",
+            repo_name="kube-lvl47",
+            cfg=self._cfg(),
+        )
+        created2: list[dict] = []
+        watcher2 = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert(severity="critical")],
+            now_box=now_box,
+            created_out=created2,
+        )
+        r_skip = watcher2.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(created2, [])
+        self.assertEqual(r_skip["updated"][0]["action"], "operator_skip_suppressed")
+        self.assertAlmostEqual(r_skip["updated"][0]["flap_cooldown_until"], skip_ts + 86400.0, places=2)
+
+    def test_critical_bypasses_automatic_flap_threshold_and_temp_auto_admission_excluded(self) -> None:
+        now_box = [1_766_500_000.0]
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="critical",
+            bead_id="kube-c2",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-c1", "at": now_box[0] - 1200, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                    {"bead_id": "kube-c2", "at": now_box[0] - 600, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                ]
+            },
+            now=now_box[0] - 600,
+        )
+        created: list[dict] = []
+        watcher = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert(severity="critical")],
+            now_box=now_box,
+            created_out=created,
+        )
+        r_crit = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(len(r_crit["created"]), 1)
+
+        fp2 = "kube-alert:bay:BlockedAlert:monitoring:svc"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp2,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] BlockedAlert (monitoring/svc)",
+            severity="warning",
+            bead_id="kube-adm1",
+            status="resolved",
+            now=now_box[0] - 600,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-adm1",
+            issue_id="kube-adm1",
+            repo="kube-lvl47",
+            verdict="manual_decision",
+            reason="blocked_by_dependency:dep-1",
+            snooze_until=now_box[0] + 3600.0,
+            meta={"auto_admission": True, "admission_category": "blocked_by_dependency"},
+            now=now_box[0] - 600,
+        )
+        created_adm: list[dict] = []
+        watcher_adm = self._auto_spawn_watcher(
+            alerts=[
+                {
+                    "labels": {"alertname": "BlockedAlert", "namespace": "monitoring", "app": "svc", "severity": "warning"},
+                    "annotations": {"summary": "Blocked alert"},
+                }
+            ],
+            now_box=now_box,
+            created_out=created_adm,
+        )
+        r_adm = watcher_adm.tick(cfg_override=self._cfg(use_jev=True), force=True)
+        self.assertEqual(len(r_adm["created"]), 1)
+
+    def test_downgrade_propose_kill_switch_and_dry_run_purity(self) -> None:
+        now_box = [1_766_500_000.0]
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="warning",
+            bead_id="kube-d2",
+            status="resolved",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-d1", "at": now_box[0] - 1200, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                    {"bead_id": "kube-d2", "at": now_box[0] - 600, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                ]
+            },
+            now=now_box[0] - 600,
+        )
+        before_item = self.ledger.get_kube_watch_item(fp)
+        assert before_item is not None
+        created_dry: list[dict] = []
+        watcher = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert()],
+            now_box=now_box,
+            created_out=created_dry,
+        )
+        r_dry = watcher.tick(cfg_override=self._cfg(use_jev=True), force=True, dry_run=True)
+        self.assertEqual(created_dry, [])
+        self.assertEqual(r_dry["updated"][0]["action"], "flapping_suppressed")
+        after_dry = self.ledger.get_kube_watch_item(fp)
+        assert after_dry is not None
+        self.assertEqual(after_dry.status, "resolved")
+        self.assertEqual(after_dry.last_seen_at, before_item.last_seen_at)
+
+        created_dg: list[dict] = []
+        watcher_dg = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert()],
+            now_box=now_box,
+            created_out=created_dg,
+        )
+        r_dg = watcher_dg.tick(
+            cfg_override=self._cfg(use_jev=True, flap_action="downgrade_propose"),
+            force=True,
+        )
+        self.assertEqual(len(r_dg["created"]), 1)
+        self.assertEqual(r_dg["created"][0]["triage_action"], "propose")
+        self.assertFalse(r_dg["created"][0]["auto_labeled"])
+        self.assertNotIn("auto-factory", r_dg["created"][0]["labels"])
+        self.assertEqual(r_dg["created"][0]["flap_downgrade"]["reason"], "flapping_downgrade")
+
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="warning",
+            bead_id="kube-d2",
+            status="resolved",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-d1", "at": now_box[0] - 1200, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                    {"bead_id": "kube-d2", "at": now_box[0] - 600, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                ]
+            },
+            now=now_box[0] - 600,
+        )
+        created_ks: list[dict] = []
+        watcher_ks = self._auto_spawn_watcher(
+            alerts=[self._unbound_alert()],
+            now_box=now_box,
+            created_out=created_ks,
+        )
+        r_ks = watcher_ks.tick(cfg_override=self._cfg(use_jev=True, flap_cooldown_s=0.0), force=True)
+        self.assertEqual(len(r_ks["created"]), 1)
+        self.assertTrue(r_ks["created"][0]["auto_labeled"])
+
+    def test_controller_record_operator_decision_skip_vs_approve(self) -> None:
+        from lib.controller import FactoryController
+        from lib.herdr_client import HerdrClient
+
+        herdr = mock.MagicMock(spec=HerdrClient)
+        herdr.hc_binary = "hc"
+        herdr.agent_list.return_value = []
+        ctl = FactoryController(
+            ledger=self.ledger,
+            herdr=herdr,
+            kube_watch_config=self._cfg(),
+            dry_run=False,
+        )
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="warning",
+            bead_id="kube-dec1",
+        )
+        al_approve, _ = self.ledger.open_alert(
+            "[kube-watch] [kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            body="1) Approve and spawn\n2) Skip",
+            source="kube_watch",
+            issue_id="kube-dec1",
+            repo="kube-lvl47",
+        )
+        ctl.record_operator_decision(
+            alert_id=al_approve.alert_id,
+            option="1",
+            notify_ceo=False,
+        )
+        after_approve = self.ledger.get_kube_watch_item(fp)
+        assert after_approve is not None
+        self.assertNotIn("operator_skipped_at", after_approve.meta)
+        self.assertEqual(self.ledger.list_proactive_triage(), [])
+
+        al_skip, _ = self.ledger.open_alert(
+            "[kube-watch] [kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            body="1) Approve and spawn\n2) Skip",
+            source="kube_watch",
+            issue_id="kube-dec1",
+            repo="kube-lvl47",
+        )
+        res_skip = ctl.record_operator_decision(
+            alert_id=al_skip.alert_id,
+            option="2",
+            notify_ceo=False,
+        )
+        after_skip = self.ledger.get_kube_watch_item(fp)
+        assert after_skip is not None
+        self.assertEqual(after_skip.meta.get("operator_skip_decision_id"), res_skip["decision_id"])
+        self.assertGreater(float(after_skip.meta.get("operator_skipped_at") or 0.0), 0.0)
+        hist = after_skip.meta.get("recurrence_history") or []
+        self.assertEqual(hist[0]["outcome"], "operator_skipped")
+        triage = self.ledger.list_proactive_triage()
+        self.assertEqual(len(triage), 1)
+        self.assertEqual(triage[0].verdict, "manual_decision")
+        self.assertTrue(triage[0].reason.startswith("operator_skipped:"))
+
+    def test_cli_config_kube_watch_flap_flags_and_hq_snapshot(self) -> None:
+        from lib.fleet import FleetConfig
+        from lib.hq_snapshot import build_config_snapshot
+        from lib.proactive import ProactiveConfig
+
+        mod = _load_factory_ctl_module()
+        cfg_path = self.tmp_dir / "kube-watch.json"
+        save_kube_watch_config(self._cfg(), config_path=cfg_path)
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = mod.main(
+                [
+                    "--db",
+                    str(self.db_path),
+                    "config",
+                    "kube-watch",
+                    "--kube-config",
+                    str(cfg_path),
+                    "--flap-window",
+                    "172800",
+                    "--flap-cooldown",
+                    "43200",
+                    "--flap-threshold",
+                    "3",
+                    "--flap-action",
+                    "downgrade_propose",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        loaded = load_kube_watch_config(config_path=cfg_path)
+        self.assertEqual(loaded.flap_window_s, 172800.0)
+        self.assertEqual(loaded.flap_cooldown_s, 43200.0)
+        self.assertEqual(loaded.flap_threshold, 3)
+        self.assertEqual(loaded.flap_action, "downgrade_propose")
+
+        snap = build_config_snapshot(
+            proactive_cfg=ProactiveConfig(),
+            fleet_cfg=FleetConfig(),
+            kube_watch_cfg=loaded,
+        )
+        kw_snap = snap["kube_watch"]
+        self.assertEqual(kw_snap["flap_window_s"], 172800.0)
+        self.assertEqual(kw_snap["flap_cooldown_s"], 43200.0)
+        self.assertEqual(kw_snap["flap_threshold"], 3)
+        self.assertEqual(kw_snap["flap_action"], "downgrade_propose")
+
+    def test_scope_isolation_and_closed_beads_window_no_starvation(self) -> None:
+        now = 1_766_500_000.0
+        (self.kube_repo / "scripts").mkdir(parents=True, exist_ok=True)
+        (self.kube_repo / "scripts" / "cve-triage.py").write_text("# stub\n", encoding="utf-8")
+
+        captured_closed_after: list[str] = []
+
+        def _list_closed(_repo: str, closed_after: str = ""):
+            captured_closed_after.append(closed_after)
+            return ([], None)
+
+        def _cve_runner(argv: list[str], _cwd: Path):
+            subcmd = argv[2]
+            if subcmd == "aggregate":
+                payload = {
+                    "levers": [
+                        {
+                            "package": "openssl",
+                            "fix_version": "3.5.10-r0",
+                            "critical": 1,
+                            "high": 0,
+                            "images": ["harbor.butakov.su/lvl47/app:1.0"],
+                        }
+                    ]
+                }
+                return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({}), "")
+
+        self.ledger.upsert_kube_watch_item(
+            fingerprint="kube-cve-lever:openssl:3.5",
+            source_type="cve_lever",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[cve-lever] Bump openssl -> 3.5.10-r0",
+            severity="critical",
+            bead_id="kube-old-cve",
+            status="resolved",
+            meta={
+                "operator_skipped_at": now - 60.0,
+                "operator_skip_decision_id": "dec-old",
+                "recurrence_history": [
+                    {"bead_id": "kube-c1", "at": now - 120, "outcome": "auto_closed", "fingerprint": "kube-cve-lever:openssl:3.5", "detail": "ac"},
+                    {"bead_id": "kube-c2", "at": now - 60, "outcome": "auto_closed", "fingerprint": "kube-cve-lever:openssl:3.5", "detail": "ac"},
+                ],
+            },
+            now=now - 60.0,
+        )
+        created_cve: list[dict] = []
+        watcher = KubeWatcher(
+            self.ledger,
+            kubectl_runner=self._alert_runner([self._unbound_alert()]),
+            cve_cmd_runner=_cve_runner,
+            list_open_beads_fn=lambda _r: ([], None),
+            list_closed_beads_fn=_list_closed,
+            get_bead_detail_fn=lambda _r, _id: (None, "not_found"),
+            create_bead_fn=lambda _r, title, **kw: (
+                created_cve.append({"title": title, **kw}) or BeadIssue(id=f"kube-n{len(created_cve)}", title=title, status="open")
+            ),
+            now_fn=lambda: now,
+        )
+        cfg = self._cfg(
+            watch_alerts=True,
+            watch_cves=True,
+            cve_closed_cooldown_s=3600.0,
+            flap_window_s=10 * 86400.0,
+            flap_cooldown_s=86400.0,
+        )
+        res = watcher.tick(cfg_override=cfg, force=True)
+        self.assertEqual(len(res["created"]), 2)
+        self.assertEqual(len(captured_closed_after), 1)
+        expected_floor = now - 10 * 86400.0
+        self.assertEqual(
+            captured_closed_after[0],
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expected_floor)),
+        )
 
 
 if __name__ == "__main__":

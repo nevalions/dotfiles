@@ -532,7 +532,9 @@ from .herdr_client import HerdrClient, HerdrError
 from .kube_watch import (
     KubeWatchConfig,
     KubeWatcher,
+    is_operator_skip_decision,
     load_kube_watch_config,
+    record_kube_watch_operator_skip,
 )
 from .llm_router import FlashRouter
 from .osc7577 import (
@@ -18675,6 +18677,26 @@ class FactoryController:
             if matched_alert and matched_alert.dedupe_key:
                 self.ledger.resolve_alerts(dedupe_key=matched_alert.dedupe_key, resolved_by="operator_decision")
                 self.ledger.resolve_proactive_proposals(dedupe_key=matched_alert.dedupe_key, status="dismissed")
+
+        if not self.dry_run and is_operator_skip_decision(norm_option, full_decision):
+            try:
+                kw_cfg = self._explicit_kube_watch_config or load_kube_watch_config()
+                matched_repo_name = (
+                    ((matched_alert.repo or "").strip() if matched_alert is not None else "")
+                    or (local_lane.repo_name if local_lane is not None else "")
+                )
+                record_kube_watch_operator_skip(
+                    self.ledger,
+                    issue_id=matched_issue_id,
+                    title=matched_alert.title if matched_alert is not None else title,
+                    decision_id=decision_id,
+                    decided_at=decided_at,
+                    decision_text=full_decision,
+                    repo_name=matched_repo_name,
+                    cfg=kw_cfg,
+                )
+            except Exception:
+                pass
 
         if hasattr(self.ledger, "find_dispatch_item_by_lane"):
             try:
