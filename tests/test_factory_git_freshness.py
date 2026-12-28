@@ -2126,6 +2126,23 @@ class TestSshThrottlingMuxAndStagger(unittest.TestCase):
             self.assertIn("vidarh", names)
             self.assertNotIn("vidarh-wt1", names)
 
+    def test_discover_freshness_repos_includes_nested_container_repos_and_skips_nested_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            code_dir = home / "code"
+            statsboard = code_dir / "statsboard"
+            statsboard.mkdir(parents=True)
+            _origin, nested_primary = _init_repo_with_origin(statsboard, name="frontend-angular-signals")
+            worktrees_dir = code_dir / "worktrees"
+            worktrees_dir.mkdir(parents=True)
+            nested_wt = worktrees_dir / "fas-wt1"
+            _git(nested_primary, "worktree", "add", "-b", "fix/wt2", str(nested_wt), "HEAD")
+
+            discovered = discover_freshness_repos(home=home)
+            names = [name for name, _p in discovered]
+            self.assertIn("frontend-angular-signals", names)
+            self.assertNotIn("fas-wt1", names)
+
     def test_auto_pull_cleans_orphaned_rebase_head_and_repairs_user_owned_perm_denied(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

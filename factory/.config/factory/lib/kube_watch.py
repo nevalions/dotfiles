@@ -28,6 +28,7 @@ from .beads import (
     close_bead,
     create_bead,
     get_bead_detail,
+    iter_code_repo_candidates,
     list_closed_beads,
     list_open_beads,
     normalize_issue_title_key,
@@ -295,8 +296,13 @@ def discover_default_renovate_repos(
     resolved_kube, targets, _ = load_deploy_targets_config(kube_repo_override=kube_repo)
     base_code = (code_dir or (Path.home() / "code")).expanduser()
     candidates: list[Path] = [resolved_kube]
+    code_candidates = iter_code_repo_candidates(base_code)
     for repo_name in sorted(targets.keys()):
-        candidates.append(base_code / repo_name)
+        direct = base_code / repo_name
+        if direct.is_dir():
+            candidates.append(direct)
+        else:
+            candidates.extend(c for c in code_candidates if c.name == repo_name)
 
     found: list[RenovateRepoTarget] = []
     seen: set[str] = set()

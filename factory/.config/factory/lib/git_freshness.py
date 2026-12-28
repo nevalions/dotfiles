@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from .beads import iter_code_repo_candidates
 from .ssh_mux import ScopedSshMux, is_network_remote_url
 
 DEFAULT_FRESHNESS_MAX_WORKERS = 1
@@ -873,15 +874,9 @@ def discover_freshness_repos(
     _add("dotfiles", base_home / "dotfiles")
     _add("ansible", base_home / "ansible")
 
-    code_dir = base_home / "code"
-    if code_dir.is_dir():
-        try:
-            children = sorted(code_dir.iterdir(), key=lambda p: p.name)
-        except OSError:
-            children = []
-        for child in children:
-            if child.is_dir() and not child.name.startswith(".") and not _is_linked_worktree(child):
-                _add(child.name, child)
+    for child in iter_code_repo_candidates(base_home / "code"):
+        if not _is_linked_worktree(child):
+            _add(child.name, child)
 
     resolved_wiki: Path | None = None
     if wiki_dir is not None:

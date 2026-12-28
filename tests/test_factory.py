@@ -2129,6 +2129,34 @@ class TestLocalBeadsTracker(unittest.TestCase):
                 ],
             )
 
+    def test_discover_local_bead_repos_includes_nested_container_repos(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory-beads-nested-") as td:
+            home = Path(td)
+            code = home / "code"
+            top_repo = code / "alpha"
+            (top_repo / ".beads").mkdir(parents=True)
+            (top_repo / ".git").mkdir()
+            # Nested folder inside an actual git repo must not be descended into.
+            (top_repo / "subpkg" / ".beads").mkdir(parents=True)
+            (top_repo / "subpkg" / ".git").mkdir()
+
+            nested_repo = code / "statsboard" / "frontend-angular-signals"
+            (nested_repo / ".beads").mkdir(parents=True)
+            (nested_repo / ".git").mkdir()
+
+            nested_wt = code / "worktrees" / "fas-wt"
+            (nested_wt / ".beads").mkdir(parents=True)
+            (nested_wt / ".git").write_text("gitdir: /tmp/other\n", encoding="utf-8")
+
+            discovered = discover_local_bead_repos(home)
+            self.assertEqual(
+                discovered,
+                [
+                    top_repo.resolve(),
+                    nested_repo.resolve(),
+                ],
+            )
+
     def test_list_open_beads_envelope_legacy_and_error_handling(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-bd-stub-") as td:
             base = Path(td)

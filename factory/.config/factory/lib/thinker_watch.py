@@ -29,6 +29,7 @@ from .beads import (
     discover_local_bead_repos,
     file_bead,
     has_onboarded_beads,
+    iter_code_repo_candidates,
     list_open_beads,
 )
 from .git_freshness import ephemeral_origin_worktree
@@ -291,7 +292,9 @@ def _resolve_bead_action_repo(
             f"Invalid repository name {repo_name!r} on {host} (expected 'repo' or 'owner/repo' without path traversal); fix the repo name or switch the task to manual mode.",
         )
 
-    repo_map = {p.name: p for p in repos}
+    repo_map: dict[str, Path] = {}
+    for p in repos:
+        repo_map.setdefault(p.name, p)
     repo_path = repo_map.get(short_name)
     if repo_path is not None:
         if enforce_beads_on_discovered and not has_onboarded_beads(repo_path):
@@ -303,7 +306,12 @@ def _resolve_bead_action_repo(
     candidates: list[Path] = []
     if short_name in ("dotfiles", "ansible"):
         candidates.append(base_home / short_name)
-    candidates.append(base_home / "code" / short_name)
+    code_dir = base_home / "code"
+    direct_code = code_dir / short_name
+    candidates.append(direct_code)
+    for cand in iter_code_repo_candidates(code_dir):
+        if cand != direct_code and cand.name == short_name:
+            candidates.append(cand)
     for candidate in candidates:
         try:
             if candidate.is_dir():

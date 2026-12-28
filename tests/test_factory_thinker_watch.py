@@ -52,6 +52,7 @@ from lib.thinker_watch import (
     _format_utc_iso,
     _parse_utc_iso_ts,
     _prepare_isolated_agy_home,
+    _resolve_bead_action_repo,
     _stage2_prompt,
     gather_local_candidates,
     load_thinker_factory_token,
@@ -2349,6 +2350,44 @@ class TestThinkerProgressSyncAndHardening(unittest.TestCase):
         self.assertEqual(res["bead_actions"][0]["reason_code"], "repo_missing_beads")
         self.assertTrue(res["bead_actions"][0]["manual_override"])
         self.assertFalse(progress_hit[0])
+
+    def test_resolve_nested_bead_action_repo_and_missing_beads_diagnostic(self) -> None:
+        top_repo = self.home_dir / "code" / "alpha"
+        (top_repo / ".beads").mkdir(parents=True)
+        (top_repo / ".git").mkdir()
+
+        nested_dup = self.home_dir / "code" / "group" / "alpha"
+        (nested_dup / ".beads").mkdir(parents=True)
+        (nested_dup / ".git").mkdir()
+
+        nested_ok = self.home_dir / "code" / "statsboard" / "frontend-angular-signals"
+        (nested_ok / ".beads").mkdir(parents=True)
+        (nested_ok / ".git").mkdir()
+
+        nested_no_beads = self.home_dir / "code" / "statsboard" / "statsboards-backend"
+        (nested_no_beads / ".git").mkdir(parents=True)
+
+        repos = [top_repo, nested_dup, nested_ok]
+        resolved_top, code_top, _ = _resolve_bead_action_repo("alpha", repos, home_dir=self.home_dir)
+        self.assertEqual(resolved_top, top_repo)
+        self.assertIsNone(code_top)
+
+        resolved_nested, code_nested, _ = _resolve_bead_action_repo(
+            "nevalions/frontend-angular-signals",
+            repos,
+            home_dir=self.home_dir,
+        )
+        self.assertEqual(resolved_nested, nested_ok)
+        self.assertIsNone(code_nested)
+
+        missing_path, missing_code, missing_msg = _resolve_bead_action_repo(
+            "statsboards-backend",
+            repos,
+            home_dir=self.home_dir,
+        )
+        self.assertIsNone(missing_path)
+        self.assertEqual(missing_code, "repo_missing_beads")
+        self.assertIn(str(nested_no_beads), missing_msg or "")
 
 
 class TestThinkerStage2TimeoutHardening(unittest.TestCase):

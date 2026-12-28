@@ -1454,6 +1454,32 @@ def _resolve_bead_repo(candidate: Path) -> Path | None:
     return resolved
 
 
+def iter_code_repo_candidates(code_dir: Path) -> list[Path]:
+    """Return 1-level `code/*` dirs followed by 2-level dirs under non-repo containers."""
+    if not code_dir.is_dir():
+        return []
+    try:
+        code_children = sorted(
+            (child for child in code_dir.iterdir() if child.is_dir() and not child.name.startswith(".")),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        return []
+    nested_children: list[Path] = []
+    for child in code_children:
+        if (child / ".git").exists() or (child / ".beads").exists():
+            continue
+        try:
+            nested = sorted(
+                (sub for sub in child.iterdir() if sub.is_dir() and not sub.name.startswith(".")),
+                key=lambda p: p.name,
+            )
+        except OSError:
+            nested = []
+        nested_children.extend(nested)
+    return [*code_children, *nested_children]
+
+
 def discover_local_bead_repos(
     home: Path | None = None,
     *,
@@ -1462,16 +1488,7 @@ def discover_local_bead_repos(
     """Discover local git repositories with a non-redirected `.beads` directory."""
     base_home = Path(home).expanduser() if home is not None else Path.home()
     candidates: list[Path] = [base_home / "dotfiles", base_home / "ansible"]
-    code_dir = base_home / "code"
-    if code_dir.is_dir():
-        try:
-            code_children = sorted(
-                (child for child in code_dir.iterdir() if child.is_dir() and not child.name.startswith(".")),
-                key=lambda p: p.name,
-            )
-        except OSError:
-            code_children = []
-        candidates.extend(code_children)
+    candidates.extend(iter_code_repo_candidates(base_home / "code"))
     extra_paths = sorted((Path(repo).expanduser() for repo in extra_repos), key=lambda p: str(p))
     candidates.extend(extra_paths)
 
