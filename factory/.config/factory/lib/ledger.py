@@ -583,6 +583,22 @@ CREATE INDEX IF NOT EXISTS idx_dispatch_items_pipeline ON dispatch_items (pipeli
 CREATE INDEX IF NOT EXISTS idx_dispatch_items_issue ON dispatch_items (issue_id, repo);
 CREATE INDEX IF NOT EXISTS idx_dispatch_items_lane ON dispatch_items (lane_id);
 CREATE INDEX IF NOT EXISTS idx_dispatch_items_lease ON dispatch_items (status, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS niche_promotions (
+    idempotency_key TEXT PRIMARY KEY,
+    cluster_id INTEGER,
+    repo TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    issue_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    requested_by TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_niche_promotions_issue ON niche_promotions (repo, issue_id);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -2060,6 +2076,7 @@ class FactoryLedger:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_issue ON dispatch_items (issue_id, repo)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_lane ON dispatch_items (lane_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_lease ON dispatch_items (status, lease_expires_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_niche_promotions_issue ON niche_promotions (repo, issue_id)")
 
     @staticmethod
     def _parse_json(raw: Any, default: Any) -> Any:
@@ -7153,3 +7170,90 @@ def _attach_dispatch_methods() -> None:
 
 
 _attach_dispatch_methods()
+
+
+def _attach_niche_promotion_methods() -> None:
+    def get_niche_promotion(self: FactoryLedger, idempotency_key: str) -> dict[str, Any] | None:
+        key = str(idempotency_key or "").strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM niche_promotions WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "idempotency_key": str(row["idempotency_key"]),
+            "cluster_id": row["cluster_id"],
+            "repo": str(row["repo"] or ""),
+            "repo_path": str(row["repo_path"] or ""),
+            "issue_id": str(row["issue_id"] or ""),
+            "title": str(row["title"] or ""),
+            "requested_by": str(row["requested_by"] or ""),
+            "note": str(row["note"] or ""),
+            "payload": self._parse_json(row["payload_json"], {}),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def record_niche_promotion(
+        self: FactoryLedger,
+        *,
+        idempotency_key: str,
+        cluster_id: int | None,
+        repo: str,
+        repo_path: str,
+        issue_id: str,
+        title: str,
+        requested_by: str,
+        note: str,
+        payload: Mapping[str, Any],
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = float(now) if now is not None else time.time()
+        payload_str = json.dumps(dict(payload), sort_keys=True)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO niche_promotions (
+                    idempotency_key, cluster_id, repo, repo_path, issue_id,
+                    title, requested_by, note, payload_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                    cluster_id = excluded.cluster_id,
+                    repo = excluded.repo,
+                    repo_path = excluded.repo_path,
+                    issue_id = excluded.issue_id,
+                    title = excluded.title,
+                    requested_by = excluded.requested_by,
+                    note = excluded.note,
+                    payload_json = excluded.payload_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    idempotency_key,
+                    cluster_id,
+                    repo,
+                    repo_path,
+                    issue_id,
+                    title,
+                    requested_by,
+                    note,
+                    payload_str,
+                    ts,
+                    ts,
+                ),
+            )
+            conn.commit()
+        saved = get_niche_promotion(self, idempotency_key)
+        assert saved is not None
+        return saved
+
+    FactoryLedger.get_niche_promotion = get_niche_promotion  # type: ignore[attr-defined]
+    FactoryLedger.record_niche_promotion = record_niche_promotion  # type: ignore[attr-defined]
+
+
+_attach_niche_promotion_methods()

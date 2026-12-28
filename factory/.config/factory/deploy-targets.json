@@ -475,6 +475,21 @@
           ]
         }
       ]
+    },
+    "niche-finder": {
+      "tag_strategy": "release_tag",
+      "stages": [
+        {
+          "name": "prod-bay",
+          "overlay": "niche-finder/overlays/prod",
+          "cluster": "bay",
+          "kustomization": "niche-finder",
+          "namespace": "niche-finder",
+          "images": [
+            "niche-finder"
+          ]
+        }
+      ]
     }
   }
 }

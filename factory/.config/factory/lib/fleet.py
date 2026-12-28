@@ -3328,6 +3328,17 @@ def _ensure_factory_systemd_units(
     if role == "master":
         candidates.append("factory-schedules.timer")
         candidates.append("factory-portfolio-sync.timer")
+        env_file = home / ".config" / "factory" / ".env"
+        if env_file.is_file() and not env_file.is_symlink():
+            try:
+                env_txt = env_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                env_txt = ""
+            if any(
+                k in env_txt
+                for k in ("NICHE_FINDER_FACTORY_HEADROOM_TOKEN=", "NICHE_FINDER_FACTORY_TOKEN=")
+            ):
+                candidates.append("factory-api.service")
     elif role == "worker":
         candidates.append("factory-worker-space.service")
     units = [u for u in candidates if (unit_dir / u).exists()]

@@ -212,6 +212,7 @@ from lib.schedules import (  # noqa: E402
     tick_schedules,
 )
 from lib.graphs import render_graphs  # noqa: E402
+from lib.http_api import DEFAULT_API_PORT, serve_factory_api  # noqa: E402
 from lib.herdr_client import HerdrClient, HerdrError  # noqa: E402
 from lib.decisions_tui import run_decisions_tui  # noqa: E402
 from lib.deployments_tui import run_deployments_tui  # noqa: E402
@@ -5622,6 +5623,19 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown schedule subcommand: {action}")
 
 
+def cmd_api_serve(args: argparse.Namespace) -> int:
+    db_path = Path(args.db).expanduser() if getattr(args, "db", None) else None
+    env_path = Path(args.env_file).expanduser() if getattr(args, "env_file", None) else None
+    promote_repo = Path(args.promote_repo).expanduser() if getattr(args, "promote_repo", None) else None
+    return serve_factory_api(
+        host=args.host,
+        port=int(args.port),
+        db_path=db_path,
+        default_repo_path=promote_repo,
+        env_path=env_path,
+    )
+
+
 def _parse_interactive_decision_input(raw: str, options: list[dict[str, str]]) -> tuple[str | None, str]:
     text = raw.strip()
     if not text:
@@ -8311,6 +8325,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc_tk.add_argument("--fleet-config", default=None, help="Override path to fleet.json")
     p_sc_tk.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_sc_tk.set_defaults(func=cmd_schedule)
+
+    p_api = sub.add_parser("api-serve", help="Run internal Factory HTTP API (headroom and niche promote)")
+    p_api.add_argument("--host", default="auto", help="Bind IP/host (default: auto Tailscale IPv4 else 127.0.0.1)")
+    p_api.add_argument("--port", type=int, default=DEFAULT_API_PORT, help=f"TCP port (default: {DEFAULT_API_PORT})")
+    p_api.add_argument("--env-file", default=None, help="Override path to ~/.config/factory/.env")
+    p_api.add_argument("--promote-repo", default=None, help="Override default repo path for promoted niche Beads")
+    p_api.set_defaults(func=cmd_api_serve)
 
     p_decide = sub.add_parser("decide", help="Interactive, persistent watch TUI, or CLI operator decision UI for pending alerts and NEEDS_USER lanes")
     p_decide.add_argument("target", nargs="?", default=None, help="Optional alert ID or lane ID (omit for interactive picker)")

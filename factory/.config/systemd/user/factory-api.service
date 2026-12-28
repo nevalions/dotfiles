@@ -1,0 +1,15 @@
+[Unit]
+Description=Workday Agent Factory internal mesh HTTP API (headroom & niche promote)
+After=default.target network-online.target tailscaled.service
+ConditionPathExists=%h/.config/factory/.env
+
+[Service]
+Type=simple
+WorkingDirectory=-%h/.local/state/factory
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/.local/bin/factory-ctl api-serve --host auto --port 8780
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
