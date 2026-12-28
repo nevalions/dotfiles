@@ -478,6 +478,7 @@ from .proactive import (
     gather_proactive_host_issue_paths,
     gather_proactive_worker_repo_paths,
     load_proactive_config,
+    merge_proactive_closed_issues,
     rank_workers_for_heavy_build,
     reconcile_proactive_proposals,
     reconcile_stale_alerts,
@@ -5716,6 +5717,8 @@ class FactoryController:
             except Exception:
                 pass
         pending_proposals = self.ledger.list_proactive_proposals(status="pending")
+        open_alerts = self.ledger.list_alerts(open_only=True)
+        closed_issues = merge_proactive_closed_issues(local_beads, remote_snaps)
 
         host_caps: HostCapabilities | None = None
         repo_cap_fn: Callable[[Any], RepoCapability] | None = None
@@ -5774,6 +5777,8 @@ class FactoryController:
             worker_resources=worker_resources,
             local_resources=local_resources,
             worker_repo_paths=worker_repo_paths,
+            open_alerts=open_alerts,
+            closed_issues=closed_issues,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
@@ -5868,6 +5873,13 @@ class FactoryController:
             subagent_tier_fn=_subagent_tier,
             fast_path_fn=_fast_path if (cfg.flash_fast_path and not dry_run and not self.dry_run) else None,
             dry_run=dry_run or self.dry_run,
+            cfg=cfg,
+            local_issue_paths=local_issue_paths,
+            all_candidates=candidates,
+            active_lanes=all_lanes,
+            triage_records=triage_records,
+            open_alerts=open_alerts,
+            closed_issues=closed_issues,
             persistent_queue=self._in_process_all,
         )
         exec_res["beads_sync"] = beads_sync_meta

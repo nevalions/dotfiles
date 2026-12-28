@@ -17,6 +17,7 @@ from .beads import (
     EXCLUDED_STATUSES,
     canonical_repo_name,
     choose_authoritative_record,
+    get_fresh_bead_snapshot,
     get_fresh_bead_status,
     has_onboarded_beads,
     is_epic_issue,
@@ -57,7 +58,180 @@ DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS: dict[str, float] = {
     "repo_not_ready": 24.0,
     "desktop_hardware_required": 1.0,
     "bead_not_open": 168.0,
+    "blocked_by_dependency": 1.0,
+    "duplicate_kube_alert": 6.0,
+    "manual_or_wrong_repo": 168.0,
 }
+_NON_BLOCKING_DEP_TYPES: frozenset[str] = frozenset(
+    {
+        "parent-child",
+        "parent_child",
+        "parent",
+        "child",
+        "related",
+        "relates-to",
+        "relates_to",
+        "discovered-from",
+        "discovered_from",
+        "mentions",
+        "duplicate-of",
+        "duplicate_of",
+        "duplicates",
+        "supersedes",
+        "superseded-by",
+        "superseded_by",
+    }
+)
+_BLOCKING_DEP_TYPES: frozenset[str] = frozenset(
+    {
+        "blocks",
+        "blocked_by",
+        "blocked-by",
+        "depends_on",
+        "depends-on",
+        "prerequisite",
+        "requires",
+        "waits_for",
+        "waits-for",
+    }
+)
+_MANUAL_OR_WRONG_REPO_LABELS: dict[str, str] = {
+    "manual-only": "manual_only",
+    "manual_only": "manual_only",
+    "human-only": "manual_only",
+    "human_only": "manual_only",
+    "no-auto-factory": "manual_only",
+    "no_auto_factory": "manual_only",
+    "physical-hardware": "physical_hardware",
+    "physical_hardware": "physical_hardware",
+    "hardware-swap": "physical_hardware",
+    "hardware_swap": "physical_hardware",
+    "windows-only": "external_windows_host",
+    "windows_only": "external_windows_host",
+    "external-host": "external_windows_host",
+    "external_host": "external_windows_host",
+    "umbrella": "umbrella_repo",
+    "umbrella-repo": "umbrella_repo",
+    "umbrella_repo": "umbrella_repo",
+    "wrong-repo": "wrong_repo",
+    "wrong_repo": "wrong_repo",
+}
+_MANUAL_OR_WRONG_REPO_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "physical_hardware",
+        re.compile(
+            r"\b(?:"
+            r"physical\s+(?:ssd|nvme|hdd|disk|drive|hardware|ram|memory|nic|cable|psu|power\s+supply|swap|replacement|intervention|access|install)"
+            r"|replace\s+(?:the\s+)?physical\s+(?:ssd|nvme|hdd|disk|drive|hardware|ram|memory|nic|psu)"
+            r"|(?:ssd|nvme|hdd|drive|disk)\s+(?:swap|replacement)"
+            r"|hardware\s+swap"
+            r"|bios\s+(?:flash|update|upgrade|setting)"
+            r"|uefi\s+(?:flash|update)"
+            r"|hands-on\s+hardware"
+            r"|on-site\s+(?:hardware|access|swap|replacement|intervention)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "manual_only",
+        re.compile(
+            r"\b(?:"
+            r"manual[-_\s]only"
+            r"|human[-_\s]only"
+            r"|operator[-_\s]only"
+            r"|do\s+not\s+auto[-_\s]?spawn"
+            r"|no[-_\s]auto[-_\s]factory"
+            r"|manual\s+intervention\s+required"
+            r"|requires?\s+(?:manual|human|operator|physical)\s+(?:intervention|action|execution|step|cutover|swap|replacement)"
+            r"|cannot\s+be\s+automated"
+            r"|not\s+fixable\s+via\s+[A-Za-z0-9._/-]+\s+pr"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "external_windows_host",
+        re.compile(
+            r"\b(?:"
+            r"dual[-_\s]boot"
+            r"|windows[-_\s]only"
+            r"|windows\s+(?:runner|host|machine|desktop|workstation|vm|pc|installer\s+build|build\s+host|native\s+build|box)"
+            r"|(?:on|requires?|needs?|only\s+on)\s+(?:a\s+)?(?:native\s+)?windows(?!-(?:style|like)\b)(?:\s+(?:10|11|host|machine|runner|pc|box))?"
+            r"|external\s+(?:windows|macos|darwin)\s+(?:host|runner|machine|box)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "umbrella_repo",
+        re.compile(
+            r"\b(?:"
+            r"gitignored\s+umbrella(?:\s+(?:repo|repository))?"
+            r"|umbrella\s+(?:repo|repository)"
+            r"|meta[-_\s]repo\s+(?:only|tracking|umbrella)"
+            r"|no\s+tracked\s+(?:source|code|files)\s+in\s+this\s+repo"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "wrong_repo",
+        re.compile(
+            r"\b(?:"
+            r"wrong[-_\s]repo(?:sitory)?"
+            r"|(?:lives|belongs)\s+in\s+[~A-Za-z0-9._/-]+,\s*not\s+(?:in\s+)?(?:this\s+repo|[~A-Za-z0-9._/-]+)"
+            r"|(?:belongs|tracked|managed)\s+in\s+(?:another|a\s+different|external)\s+repo(?:sitory)?"
+            r"|not\s+fixable\s+in\s+(?:this\s+repo|[A-Za-z0-9._/-]+)"
+            r")\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_NON_ALERTMANAGER_LABELS: frozenset[str] = frozenset({"version-freshness", "cve-lever", "renovate"})
+_NON_ALERTMANAGER_NAME_RE = re.compile(
+    r"(?:outdated|lineavailable|versioncheckfailing|eolapproaching|endoflife|harbor.*vulnerabilit|criticalvulnerabilities|highvulnerabilitycount)",
+    re.IGNORECASE,
+)
+_KUBE_ALERT_FP_RE = re.compile(
+    r"\bkube-alert:([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([A-Za-z0-9._-]*):([^\s,;)\]`'\"]+)"
+)
+_KUBE_ALERT_TITLE_RE = re.compile(
+    r"\[kube/([A-Za-z0-9._-]+)\]\s+([A-Za-z0-9_.:-]+)\s*\(([^()]+)\)",
+    re.IGNORECASE,
+)
+_GENERIC_ALERT_TARGETS: frozenset[str] = frozenset({"cluster", "all", "*", "unknown", "none", ""})
+_IPV4_PORT_RE = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$")
+_IPV6_PORT_RE = re.compile(r"^\[([0-9a-fA-F:]+)\](?::\d+)?$")
+_HOST_PORT_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(\d+)$")
+_KUBE_ALERT_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "etcd_storage_latency",
+        re.compile(
+            r"^etcd(?:walfsync|backendcommit|highcommit|highfsync|highnumberoffailedgrpc|slow|commitduration|fsyncduration|disk)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "host_disk_smart",
+        re.compile(r"^(?:smart|host.*(?:disk|filesystem|inode|readonly|nvme|ioerror))", re.IGNORECASE),
+    ),
+    (
+        "host_kernel_os",
+        re.compile(r"^host(?:supersededkernelpackages|rebootrequired)$", re.IGNORECASE),
+    ),
+    (
+        "host_node_health",
+        re.compile(
+            r"^(?:nodedown|nodenotready|hostoutofmemory|hosthighcpu|hosthighmemory|hostoomkill|nodeclocknotsynchronising|kubenodenotready|kubenodeunreachable)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pvc_storage",
+        re.compile(r"(?:pvcusagehigh|persistentvolumefillingup|kubeletvolume)", re.IGNORECASE),
+    ),
+)
 _DESKTOP_HARDWARE_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pipewire", re.compile(r"\bpipewire\b", re.IGNORECASE)),
     ("pulseaudio", re.compile(r"\bpulseaudio\b", re.IGNORECASE)),
@@ -228,6 +402,9 @@ class ProactiveCandidate:
     updated_at: str = ""
     issue_type: str = "task"
     description: str = ""
+    notes: str = ""
+    blocked_by: tuple[str, ...] = ()
+    dependency_count: int = 0
 
     def dedupe_key(self) -> str:
         canon_repo = canonical_repo_name(self.repo, self.repo_path, self.machine)
@@ -251,6 +428,9 @@ class AdmissionCheckResult:
     hardware_requirements: tuple[str, ...] = ()
     target_machine: str = ""
     repo_path: str = ""
+    blocking_dependencies: tuple[str, ...] = ()
+    duplicate_of: str = ""
+    manual_markers: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2384,6 +2564,596 @@ def check_fresh_bead_status(
     )
 
 
+def _closed_ts_for_issue(
+    canon_repo: str,
+    issue_id: str,
+    closed_issues: Mapping[str, str] | None,
+) -> str | None:
+    if not closed_issues or not issue_id:
+        return None
+    if canon_repo and f"{canon_repo}:{issue_id}" in closed_issues:
+        return closed_issues[f"{canon_repo}:{issue_id}"]
+    if issue_id in closed_issues:
+        return closed_issues[issue_id]
+    return None
+
+
+def _is_issue_closed_in_map(
+    canon_repo: str,
+    issue_id: str,
+    closed_issues: Mapping[str, str] | None,
+) -> bool:
+    return _closed_ts_for_issue(canon_repo, issue_id, closed_issues) is not None
+
+
+def _parse_dep_entry(entry: Any) -> tuple[str, str, str, str]:
+    if isinstance(entry, Mapping):
+        dep_id = str(entry.get("id") or entry.get("issue_id") or entry.get("target") or "").strip()
+        dep_type = str(entry.get("dependency_type") or entry.get("type") or "").strip().lower()
+        dep_status = str(entry.get("status") or "").strip().lower()
+        dep_issue_type = str(entry.get("issue_type") or "").strip().lower()
+        if not dep_issue_type and dep_type == "epic":
+            dep_issue_type = "epic"
+        return (dep_id, dep_type, dep_status, dep_issue_type)
+    if isinstance(entry, str):
+        raw = entry.strip()
+        if not raw:
+            return ("", "", "", "")
+        if ":" in raw:
+            prefix, rest = raw.split(":", 1)
+            prefix_l = prefix.strip().lower()
+            if prefix_l in _NON_BLOCKING_DEP_TYPES or prefix_l in _BLOCKING_DEP_TYPES:
+                tail = rest.strip()
+                if " " in tail:
+                    tail = tail.split(" ", 1)[0].strip()
+                return (tail, prefix_l, "", "")
+        return (raw, "", "", "")
+    return ("", "", "", "")
+
+
+def extract_open_blocking_dependencies(
+    cand: ProactiveCandidate,
+    *,
+    raw_bead: Mapping[str, Any] | None = None,
+    known_statuses: Mapping[str, str] | None = None,
+    closed_issues: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Extract open blocking dependency IDs for `cand`, ignoring parent-child/related/dependents."""
+    canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+    parent_id = str((raw_bead or {}).get("parent") or "").strip()
+
+    def _resolve_status(dep_id: str, explicit_status: str) -> str:
+        if explicit_status:
+            return explicit_status.strip().lower()
+        if _is_issue_closed_in_map(canon_repo, dep_id, closed_issues):
+            return "closed"
+        if known_statuses:
+            if dep_id in known_statuses and str(known_statuses[dep_id] or "").strip():
+                return str(known_statuses[dep_id]).strip().lower()
+            if canon_repo:
+                ck = f"{canon_repo}:{dep_id}"
+                if ck in known_statuses and str(known_statuses[ck] or "").strip():
+                    return str(known_statuses[ck]).strip().lower()
+        return ""
+
+    blockers: list[str] = []
+    seen: set[str] = set()
+
+    def _record_blocker(dep_id: str) -> None:
+        if dep_id and dep_id != cand.issue_id and dep_id not in seen:
+            seen.add(dep_id)
+            blockers.append(dep_id)
+
+    for source_items in (cand.blocked_by or (), (raw_bead or {}).get("blocked_by") or ()):
+        if not isinstance(source_items, (list, tuple, set)):
+            continue
+        for entry in source_items:
+            dep_id, dep_type, dep_status, dep_issue_type = _parse_dep_entry(entry)
+            if not dep_id or dep_id == cand.issue_id:
+                continue
+            if dep_type in _NON_BLOCKING_DEP_TYPES:
+                continue
+            if not dep_type and dep_issue_type == "epic":
+                continue
+            if dep_type == "epic":
+                continue
+            if dep_id == parent_id and not dep_type:
+                continue
+            st = _resolve_status(dep_id, dep_status)
+            if st in TERMINAL_BEAD_STATUSES:
+                continue
+            _record_blocker(dep_id)
+
+    raw_deps = (raw_bead or {}).get("dependencies")
+    if isinstance(raw_deps, (list, tuple)):
+        for entry in raw_deps:
+            dep_id, dep_type, dep_status, dep_issue_type = _parse_dep_entry(entry)
+            if not dep_id or dep_id == cand.issue_id:
+                continue
+            if dep_type in _NON_BLOCKING_DEP_TYPES:
+                continue
+            if dep_id == parent_id and not dep_type:
+                continue
+            st = _resolve_status(dep_id, dep_status)
+            if not st or st in TERMINAL_BEAD_STATUSES:
+                continue
+            if dep_type in _BLOCKING_DEP_TYPES:
+                _record_blocker(dep_id)
+            elif not dep_type and dep_issue_type != "epic" and dep_id != parent_id:
+                _record_blocker(dep_id)
+
+    return tuple(blockers)
+
+
+def check_bead_dependencies(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    raw_bead: Mapping[str, Any] | None = None,
+    bead_detail_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
+    known_statuses: Mapping[str, str] | None = None,
+    closed_issues: Mapping[str, str] | None = None,
+) -> AdmissionCheckResult:
+    """Defer `cand` when it has open blocking dependencies (fail-open on errors/unknowns)."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+
+    detail = raw_bead
+    if detail is None and bead_detail_fn is not None:
+        try:
+            probe = bead_detail_fn(cand)
+        except Exception:
+            probe = None
+        if isinstance(probe, Mapping):
+            detail = probe
+
+    open_blockers = extract_open_blocking_dependencies(
+        cand,
+        raw_bead=detail,
+        known_statuses=known_statuses,
+        closed_issues=closed_issues,
+    )
+    if not open_blockers:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    shown = ", ".join(open_blockers[:5])
+    return AdmissionCheckResult(
+        admitted=False,
+        category="blocked_by_dependency",
+        reasons=tuple(f"open_blocking_dependency:{dep_id}" for dep_id in open_blockers[:5]),
+        detail=f"Bead {cand.issue_id} is blocked by open dependency {shown}",
+        triage_verdict="manual_decision",
+        snooze_seconds=DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["blocked_by_dependency"] * 3600.0,
+        blocking_dependencies=open_blockers,
+        target_machine=eff_machine,
+        repo_path=eff_path,
+    )
+
+
+def _kube_alert_root_cause_family(alertname: str) -> str:
+    cleaned = (alertname or "").strip()
+    for family, pattern in _KUBE_ALERT_FAMILY_PATTERNS:
+        if pattern.search(cleaned):
+            return family
+    return cleaned.lower()
+
+
+def _normalize_kube_alert_target(namespace: str, target: str) -> tuple[str, str] | None:
+    ns_norm = (namespace or "").strip().lower()
+    tgt_raw = (target or "").strip().strip("`'\"")
+    if not tgt_raw or tgt_raw.lower() in _GENERIC_ALERT_TARGETS:
+        return None
+    m_v4 = _IPV4_PORT_RE.match(tgt_raw)
+    if m_v4:
+        ip = m_v4.group(1)
+        return (ip, ip)
+    m_v6 = _IPV6_PORT_RE.match(tgt_raw)
+    if m_v6:
+        ip6 = m_v6.group(1).lower()
+        return (ip6, ip6)
+    m_hp = _HOST_PORT_RE.match(tgt_raw)
+    if m_hp:
+        host = m_hp.group(1).lower()
+        return (host, host)
+    tgt_norm = tgt_raw.lower()
+    if ns_norm and ns_norm != "cluster":
+        combined = f"{ns_norm}/{tgt_norm}"
+        return (combined, combined)
+    return (tgt_norm, tgt_norm)
+
+
+def parse_kube_alert_identity(
+    title: str = "",
+    *,
+    description: str = "",
+    labels: Sequence[str] = (),
+    repo: str = "",
+    repo_path: str = "",
+    machine: str = "",
+) -> dict[str, str] | None:
+    """Parse Alertmanager identity from kube-lvl47 bead/alert metadata, or return `None`."""
+    for lbl in labels or ():
+        if str(lbl or "").strip().lower() in _NON_ALERTMANAGER_LABELS:
+            return None
+
+    canon_repo = canonical_repo_name(repo, repo_path, machine)
+    title_s = title or ""
+    desc_s = description or ""
+    combined = f"{title_s}\n{desc_s}"
+
+    fp_match = _KUBE_ALERT_FP_RE.search(combined)
+    title_match = _KUBE_ALERT_TITLE_RE.search(title_s)
+
+    if not fp_match and not title_match:
+        return None
+
+    if canon_repo and canon_repo != "kube-lvl47" and not fp_match:
+        return None
+
+    cluster = ""
+    alertname = ""
+    namespace = ""
+    target = ""
+    fingerprint = ""
+    if fp_match:
+        cluster = fp_match.group(1).strip().lower()
+        alertname = fp_match.group(2).strip()
+        namespace = fp_match.group(3).strip().lower()
+        target = fp_match.group(4).strip().strip("`'\"")
+        fingerprint = f"kube-alert:{cluster}:{alertname}:{namespace}:{target}"
+    elif title_match:
+        cluster = title_match.group(1).strip().lower()
+        alertname = title_match.group(2).strip()
+        raw_scope = title_match.group(3).strip().strip("`'\"")
+        if "/" in raw_scope:
+            ns_part, tgt_part = raw_scope.split("/", 1)
+            namespace = ns_part.strip().lower()
+            target = tgt_part.strip().strip("`'\"")
+        else:
+            namespace = ""
+            target = raw_scope
+        if any(ch.isspace() for ch in namespace) or any(ch.isspace() for ch in target):
+            return None
+        fingerprint = f"kube-alert:{cluster}:{alertname}:{namespace}:{target}"
+
+    if not alertname or _NON_ALERTMANAGER_NAME_RE.search(alertname):
+        return None
+
+    norm = _normalize_kube_alert_target(namespace, target)
+    if norm is None:
+        return None
+    target_norm, host_key = norm
+    return {
+        "cluster": cluster,
+        "alertname": alertname,
+        "namespace": namespace,
+        "target": target_norm,
+        "host_key": host_key,
+        "root_cause_family": _kube_alert_root_cause_family(alertname),
+        "fingerprint": fingerprint,
+    }
+
+
+def _kube_alert_match_kind(ident_a: Mapping[str, str], ident_b: Mapping[str, str]) -> str:
+    if (
+        ident_a["alertname"].lower() == ident_b["alertname"].lower()
+        and ident_a["target"] == ident_b["target"]
+    ):
+        return "same_alert_same_target"
+    if (
+        ident_a["host_key"]
+        and ident_a["host_key"] == ident_b["host_key"]
+        and ident_a["root_cause_family"] == ident_b["root_cause_family"]
+    ):
+        return "same_host_root_cause_family"
+    return ""
+
+
+def _candidate_alert_rank(cand: ProactiveCandidate) -> tuple[int, float, str]:
+    created_ts = parse_iso_timestamp(cand.created_at)
+    return (
+        int(cand.priority),
+        created_ts if created_ts is not None else float("inf"),
+        cand.issue_id,
+    )
+
+
+def check_duplicate_kube_alert(
+    cand: ProactiveCandidate,
+    *,
+    all_candidates: Sequence[ProactiveCandidate] = (),
+    active_lanes: Sequence[LaneRecord] = (),
+    triage_records: Sequence[ProactiveTriageRecord] = (),
+    open_alerts: Sequence[Any] = (),
+    spawned_candidates: Sequence[ProactiveCandidate] = (),
+    closed_issues: Mapping[str, str] | None = None,
+    now: float | None = None,
+    target_machine: str = "",
+) -> AdmissionCheckResult:
+    """Defer `cand` when another active/higher-precedence Alertmanager issue covers the same host/root-cause."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+
+    ident_a = parse_kube_alert_identity(
+        cand.title,
+        description=f"{cand.description}\n{cand.notes}" if cand.notes else cand.description,
+        labels=cand.labels,
+        repo=cand.repo,
+        repo_path=cand.repo_path,
+        machine=cand.machine,
+    )
+    if ident_a is None:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    ref_now = time.time() if now is None else float(now)
+    snooze_s = DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["duplicate_kube_alert"] * 3600.0
+
+    triage_by_issue: dict[str, ProactiveTriageRecord] = {}
+    for rec in triage_records:
+        if not rec.issue_id:
+            continue
+        prev = triage_by_issue.get(rec.issue_id)
+        if prev is None or rec.triaged_at >= prev.triaged_at:
+            triage_by_issue[rec.issue_id] = rec
+
+    cand_by_id: dict[str, ProactiveCandidate] = {c.issue_id: c for c in all_candidates if c.issue_id}
+
+    def _dup_result(peer_id: str, match_kind: str) -> AdmissionCheckResult:
+        return AdmissionCheckResult(
+            admitted=False,
+            category="duplicate_kube_alert",
+            reasons=(f"duplicate_kube_alert:{peer_id}:{match_kind}",),
+            detail=(
+                f"Bead {cand.issue_id} duplicates active Alertmanager issue {peer_id} "
+                f"({match_kind}, {ident_a['host_key']}/{ident_a['root_cause_family']})"
+            ),
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            duplicate_of=peer_id,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    for ln in active_lanes:
+        if ln.status in TERMINAL_LANE_STATUSES or not ln.issue_id or ln.issue_id == cand.issue_id:
+            continue
+        ln_repo = canonical_repo_name(ln.repo_name, ln.repo_root, ln.machine)
+        peer_cand = cand_by_id.get(ln.issue_id)
+        ident_b = parse_kube_alert_identity(
+            peer_cand.title if peer_cand is not None else ln.title,
+            description=(
+                f"{peer_cand.description}\n{peer_cand.notes}"
+                if (peer_cand is not None and peer_cand.notes)
+                else (peer_cand.description if peer_cand is not None else "")
+            ),
+            labels=peer_cand.labels if peer_cand is not None else (),
+            repo=ln_repo or (peer_cand.repo if peer_cand is not None else ""),
+            repo_path=ln.repo_root,
+            machine=ln.machine,
+        )
+        if ident_b is None:
+            continue
+        mk = _kube_alert_match_kind(ident_a, ident_b)
+        if mk:
+            return _dup_result(ln.issue_id, mk)
+
+    for sp in spawned_candidates:
+        if not sp.issue_id or sp.issue_id == cand.issue_id:
+            continue
+        ident_b = parse_kube_alert_identity(
+            sp.title,
+            description=f"{sp.description}\n{sp.notes}" if sp.notes else sp.description,
+            labels=sp.labels,
+            repo=sp.repo,
+            repo_path=sp.repo_path,
+            machine=sp.machine,
+        )
+        if ident_b is None:
+            continue
+        mk = _kube_alert_match_kind(ident_a, ident_b)
+        if mk:
+            return _dup_result(sp.issue_id, mk)
+
+    rank_a = _candidate_alert_rank(cand)
+    seen_peer_ids: set[str] = set()
+    for peer in all_candidates:
+        if not peer.issue_id or peer.issue_id == cand.issue_id:
+            continue
+        if peer.status.strip().lower() in TERMINAL_BEAD_STATUSES:
+            continue
+        peer_canon_repo = canonical_repo_name(peer.repo, peer.repo_path, peer.machine)
+        peer_closed_ts = _closed_ts_for_issue(peer_canon_repo, peer.issue_id, closed_issues)
+        if peer_closed_ts is not None and _candidate_superseded_by_closed(peer, peer_closed_ts):
+            continue
+        ident_b = parse_kube_alert_identity(
+            peer.title,
+            description=f"{peer.description}\n{peer.notes}" if peer.notes else peer.description,
+            labels=peer.labels,
+            repo=peer.repo,
+            repo_path=peer.repo_path,
+            machine=peer.machine,
+        )
+        if ident_b is None:
+            continue
+        mk = _kube_alert_match_kind(ident_a, ident_b)
+        if not mk:
+            continue
+        seen_peer_ids.add(peer.issue_id)
+        peer_triage = triage_by_issue.get(peer.issue_id)
+        if (
+            peer_triage is not None
+            and peer_triage.verdict == "stale"
+            and (peer_triage.snooze_until <= 0 or ref_now < peer_triage.snooze_until)
+        ):
+            continue
+        peer_meta = (peer_triage.meta or {}) if peer_triage is not None else {}
+        if (
+            peer_triage is not None
+            and peer_triage.verdict == "manual_decision"
+            and (peer_triage.snooze_until <= 0 or ref_now < peer_triage.snooze_until)
+            and str(peer_meta.get("duplicate_of_issue_id") or "") == cand.issue_id
+        ):
+            continue
+        if peer.status.strip().lower() in ("in_progress", "blocked"):
+            return _dup_result(peer.issue_id, mk)
+        if (
+            peer_triage is not None
+            and peer_triage.verdict in ("manual_decision", "work", "easy_fix")
+            and (peer_triage.snooze_until <= 0 or ref_now < peer_triage.snooze_until)
+        ):
+            return _dup_result(peer.issue_id, mk)
+        if _candidate_alert_rank(peer) < rank_a:
+            return _dup_result(peer.issue_id, mk)
+
+    for issue_id, rec in triage_by_issue.items():
+        if issue_id == cand.issue_id or issue_id in seen_peer_ids:
+            continue
+        if rec.verdict not in ("manual_decision", "work", "easy_fix"):
+            continue
+        if rec.snooze_until > 0 and ref_now >= rec.snooze_until:
+            continue
+        rec_canon_repo = canonical_repo_name(rec.repo, "", rec.machine)
+        rec_closed_ts = _closed_ts_for_issue(rec_canon_repo, issue_id, closed_issues)
+        if rec_closed_ts is not None:
+            rec_upd_ts = parse_iso_timestamp(rec.bead_updated_at)
+            cls_ts = parse_iso_timestamp(rec_closed_ts)
+            if rec_upd_ts is None or cls_ts is None or cls_ts >= rec_upd_ts:
+                continue
+        rec_meta = rec.meta or {}
+        if str(rec_meta.get("duplicate_of_issue_id") or "") == cand.issue_id:
+            continue
+        meta_title = str(rec_meta.get("title") or "")
+        meta_fp = str(rec_meta.get("fingerprint") or "")
+        ident_b = parse_kube_alert_identity(
+            meta_title or rec.reason,
+            description="\n".join(part for part in (meta_fp, rec.evidence, rec.reason) if part),
+            repo=rec.repo,
+            machine=rec.machine,
+        )
+        if ident_b is None:
+            continue
+        mk = _kube_alert_match_kind(ident_a, ident_b)
+        if mk:
+            return _dup_result(issue_id, mk)
+
+    for alert in open_alerts:
+        al_status = str(getattr(alert, "status", "") or "").strip().lower()
+        if al_status and al_status != "open":
+            continue
+        al_source = str(getattr(alert, "source", "") or "").strip()
+        if al_source in _PROTECTED_ALERT_SOURCES:
+            continue
+        al_title = str(getattr(alert, "title", "") or "")
+        al_body = str(getattr(alert, "body", "") or "")
+        al_repo = str(getattr(alert, "repo", "") or "")
+        al_repo_path = str(getattr(alert, "repo_path", "") or "")
+        al_machine = str(getattr(alert, "machine", "") or "")
+        al_issue_id = str(getattr(alert, "issue_id", "") or "").strip()
+        if not al_issue_id:
+            refs, _ = extract_alert_bead_refs(al_body, title=al_title)
+            if refs:
+                al_issue_id = refs[0]
+        if al_issue_id and al_issue_id == cand.issue_id:
+            continue
+        al_dedupe_key = canonical_dedupe_key(
+            str(getattr(alert, "dedupe_key", "") or ""),
+            repo=al_repo,
+            issue_id=al_issue_id,
+        )
+        if al_dedupe_key and al_dedupe_key == cand.dedupe_key():
+            continue
+        ident_b = parse_kube_alert_identity(
+            al_title,
+            description=al_body,
+            repo=al_repo,
+            repo_path=al_repo_path,
+            machine=al_machine,
+        )
+        if ident_b is None:
+            continue
+        mk = _kube_alert_match_kind(ident_a, ident_b)
+        if mk:
+            peer_label = al_issue_id or f"alert:{getattr(alert, 'alert_id', 'open')}"
+            return _dup_result(peer_label, mk)
+
+    return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+
+def detect_manual_or_wrong_repo_markers(
+    cand_or_title: ProactiveCandidate | str,
+    *,
+    description: str = "",
+    notes: str = "",
+    labels: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Detect explicit physical-hardware, manual-only, external-Windows-host, umbrella, or wrong-repo markers."""
+    if isinstance(cand_or_title, ProactiveCandidate):
+        title = cand_or_title.title
+        desc = "\n".join(p for p in (cand_or_title.description, description) if p)
+        all_notes = "\n".join(p for p in (cand_or_title.notes, notes) if p)
+        all_labels = tuple(cand_or_title.labels or ()) + tuple(labels or ())
+    else:
+        title = str(cand_or_title or "")
+        desc = description or ""
+        all_notes = notes or ""
+        all_labels = tuple(labels or ())
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    for lbl in all_labels:
+        mapped = _MANUAL_OR_WRONG_REPO_LABELS.get(str(lbl or "").strip().lower())
+        if mapped and mapped not in seen:
+            seen.add(mapped)
+            found.append(mapped)
+
+    text = "\n".join(part for part in (title, desc, all_notes) if part)
+    if text:
+        for marker, pattern in _MANUAL_OR_WRONG_REPO_TEXT_PATTERNS:
+            if marker not in seen and pattern.search(text):
+                seen.add(marker)
+                found.append(marker)
+    return tuple(found)
+
+
+def check_manual_or_wrong_repo(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    extra_description: str = "",
+    extra_notes: str = "",
+    extra_labels: Sequence[str] = (),
+) -> AdmissionCheckResult:
+    """Defer `cand` to `manual_decision` when explicit non-automatable or wrong-repo markers are present."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+
+    markers = detect_manual_or_wrong_repo_markers(
+        cand,
+        description=extra_description,
+        notes=extra_notes,
+        labels=extra_labels,
+    )
+    if not markers:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    marker_csv = ",".join(markers)
+    return AdmissionCheckResult(
+        admitted=False,
+        category="manual_or_wrong_repo",
+        reasons=tuple(f"manual_or_wrong_repo:{m}" for m in markers),
+        detail=f"Bead {cand.issue_id} flagged as manual/wrong-repo ({marker_csv})",
+        triage_verdict="manual_decision",
+        snooze_seconds=DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["manual_or_wrong_repo"] * 3600.0,
+        manual_markers=markers,
+        target_machine=eff_machine,
+        repo_path=eff_path,
+    )
+
+
 def run_pre_spawn_admission_preflight(
     cand: ProactiveCandidate,
     *,
@@ -2396,13 +3166,20 @@ def run_pre_spawn_admission_preflight(
     host_desktop_capabilities: Mapping[str, bool] | None = None,
     host_capabilities: HostCapabilities | None = None,
     bead_status_fn: Callable[[ProactiveCandidate], str | Mapping[str, Any] | tuple[str | None, str | None] | None] | None = None,
+    bead_detail_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
+    all_candidates: Sequence[ProactiveCandidate] = (),
+    active_lanes: Sequence[LaneRecord] = (),
+    triage_records: Sequence[ProactiveTriageRecord] = (),
+    open_alerts: Sequence[Any] = (),
+    closed_issues: Mapping[str, str] | None = None,
+    now: float | None = None,
     require_beads: bool = True,
     require_local_exists: bool = False,
     allow_remote_probe: bool = False,
     check_bead_freshness: bool = True,
     no_desktop_worker_online: bool = False,
 ) -> AdmissionCheckResult:
-    """Run deterministic pre-spawn admission checks: repo readiness, host hardware, fresh bead status."""
+    """Run deterministic pre-spawn admission checks: repo, manual/dup, host hardware, single-probe bead snapshot."""
     repo_res = check_repo_readiness(
         cand,
         target_machine=target_machine,
@@ -2416,6 +3193,25 @@ def run_pre_spawn_admission_preflight(
     if not repo_res.admitted:
         return repo_res
 
+    manual_res = check_manual_or_wrong_repo(cand, target_machine=target_machine)
+    if not manual_res.admitted:
+        return manual_res
+
+    has_dup_context = bool(all_candidates or active_lanes or triage_records or open_alerts)
+    if has_dup_context:
+        dup_res = check_duplicate_kube_alert(
+            cand,
+            all_candidates=all_candidates,
+            active_lanes=active_lanes,
+            triage_records=triage_records,
+            open_alerts=open_alerts,
+            closed_issues=closed_issues,
+            now=now,
+            target_machine=target_machine,
+        )
+        if not dup_res.admitted:
+            return dup_res
+
     hw_res = check_host_hardware_capability(
         cand,
         target_machine=target_machine,
@@ -2428,21 +3224,155 @@ def run_pre_spawn_admission_preflight(
         return hw_res
 
     if check_bead_freshness:
-        status_res = check_fresh_bead_status(
+        parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+        eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+        eff_path = (raw_path or cand.repo_path or "").strip()
+        canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+
+        raw_bead: Mapping[str, Any] | None = None
+        live_status: str | None = None
+        if bead_detail_fn is not None:
+            try:
+                probe = bead_detail_fn(cand)
+            except Exception:
+                probe = None
+            if isinstance(probe, Mapping):
+                bead_obj = probe.get("bead") if isinstance(probe.get("bead"), Mapping) else probe
+                raw_bead = bead_obj
+                live_status = str(bead_obj.get("status") or "").strip().lower() or None
+        elif bead_status_fn is not None:
+            try:
+                probe = bead_status_fn(cand)
+            except Exception:
+                probe = None
+            if isinstance(probe, str):
+                live_status = probe.strip().lower() or None
+            elif isinstance(probe, tuple) and probe:
+                live_status = str(probe[0] or "").strip().lower() or None
+            elif isinstance(probe, Mapping):
+                bead_obj = probe.get("bead") if isinstance(probe.get("bead"), Mapping) else probe
+                raw_bead = bead_obj
+                live_status = str(bead_obj.get("status") or "").strip().lower() or None
+        elif not eff_machine:
+            if eff_path:
+                snap, _err = get_fresh_bead_snapshot(eff_path, cand.issue_id, timeout=8.0)
+                if snap is not None:
+                    raw_bead = snap
+                    live_status = str(snap.get("status") or "").strip().lower() or None
+        elif not allow_remote_probe:
+            mirror_path = (local_issue_paths or {}).get((canon_repo, cand.issue_id), "")
+            if mirror_path:
+                snap, _err = get_fresh_bead_snapshot(mirror_path, cand.issue_id, timeout=8.0)
+                if snap is not None:
+                    raw_bead = snap
+                    live_status = str(snap.get("status") or "").strip().lower() or None
+        elif eff_path:
+            try:
+                remote_res = run_remote_factory_json(
+                    eff_machine,
+                    ["bead", "inspect", "--repo", eff_path, cand.issue_id, "--commits", "1"],
+                    timeout_s=8.0,
+                )
+                if isinstance(remote_res, Mapping):
+                    bead_obj = remote_res.get("bead")
+                    if isinstance(bead_obj, Mapping):
+                        raw_bead = bead_obj
+                        live_status = str(bead_obj.get("status") or "").strip().lower() or None
+            except Exception:
+                raw_bead = None
+                live_status = None
+
+        if live_status:
+            if live_status in TERMINAL_BEAD_STATUSES:
+                return AdmissionCheckResult(
+                    admitted=False,
+                    category="bead_not_open",
+                    reasons=(f"bead_already_resolved:{live_status}",),
+                    detail=f"Bead {cand.issue_id} is already {live_status} on fresh check",
+                    triage_verdict="stale",
+                    snooze_seconds=DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["bead_not_open"] * 3600.0,
+                    fresh_status=live_status,
+                    target_machine=eff_machine,
+                    repo_path=eff_path,
+                )
+            if live_status not in ACTIONABLE_BEAD_STATUSES:
+                return AdmissionCheckResult(
+                    admitted=False,
+                    category="bead_not_open",
+                    reasons=(f"bead_not_actionable:{live_status}",),
+                    detail=f"Bead {cand.issue_id} is currently {live_status} (not open/ready)",
+                    triage_verdict="",
+                    snooze_seconds=0.0,
+                    fresh_status=live_status,
+                    target_machine=eff_machine,
+                    repo_path=eff_path,
+                )
+
+        dep_res = check_bead_dependencies(
             cand,
             target_machine=target_machine,
-            bead_status_fn=bead_status_fn,
-            allow_remote_probe=allow_remote_probe,
+            raw_bead=raw_bead,
+            closed_issues=closed_issues,
         )
-        if not status_res.admitted:
-            return status_res
+        if not dep_res.admitted:
+            return dep_res
+
+        if raw_bead is not None:
+            extra_desc = str(raw_bead.get("description") or "")
+            extra_notes = str(raw_bead.get("notes") or "")
+            raw_labels = raw_bead.get("labels")
+            extra_labels: tuple[str, ...] = (
+                tuple(str(l).strip() for l in raw_labels if str(l or "").strip())
+                if isinstance(raw_labels, (list, tuple))
+                else ()
+            )
+            if extra_desc or extra_notes or extra_labels:
+                enriched_manual = check_manual_or_wrong_repo(
+                    cand,
+                    target_machine=target_machine,
+                    extra_description=extra_desc,
+                    extra_notes=extra_notes,
+                    extra_labels=extra_labels,
+                )
+                if not enriched_manual.admitted:
+                    return enriched_manual
+            if has_dup_context and (extra_desc or extra_notes or extra_labels):
+                merged_labels = tuple(dict.fromkeys(tuple(cand.labels or ()) + extra_labels))
+                enriched_cand = replace(
+                    cand,
+                    description="\n".join(p for p in (cand.description, extra_desc) if p),
+                    notes="\n".join(p for p in (cand.notes, extra_notes) if p),
+                    labels=merged_labels,
+                )
+                enriched_dup = check_duplicate_kube_alert(
+                    enriched_cand,
+                    all_candidates=all_candidates,
+                    active_lanes=active_lanes,
+                    triage_records=triage_records,
+                    open_alerts=open_alerts,
+                    closed_issues=closed_issues,
+                    now=now,
+                    target_machine=target_machine,
+                )
+                if not enriched_dup.admitted:
+                    return enriched_dup
+
         return AdmissionCheckResult(
             admitted=True,
-            fresh_status=status_res.fresh_status,
+            fresh_status=live_status or "",
             hardware_requirements=hw_res.hardware_requirements,
             target_machine=hw_res.target_machine,
             repo_path=repo_res.repo_path,
         )
+
+    if cand.blocked_by:
+        dep_res = check_bead_dependencies(
+            cand,
+            target_machine=target_machine,
+            closed_issues=closed_issues,
+        )
+        if not dep_res.admitted:
+            return dep_res
 
     return AdmissionCheckResult(
         admitted=True,
@@ -2468,6 +3398,9 @@ def _admission_entry_dict(cand: ProactiveCandidate, res: AdmissionCheckResult, *
         "snooze_seconds": res.snooze_seconds,
         "fresh_status": res.fresh_status,
         "hardware_requirements": list(res.hardware_requirements),
+        "blocking_dependencies": list(res.blocking_dependencies),
+        "duplicate_of": res.duplicate_of,
+        "manual_markers": list(res.manual_markers),
     }
 
 
@@ -2490,6 +3423,9 @@ def _record_admission_outcome(
     verdict = str(entry.get("triage_verdict") or "").strip()
     fresh_status = str(entry.get("fresh_status") or "").strip()
     hw_reqs = [str(r) for r in (entry.get("hardware_requirements") or ()) if str(r or "").strip()]
+    blocking_deps = [str(r) for r in (entry.get("blocking_dependencies") or ()) if str(r or "").strip()]
+    duplicate_of = str(entry.get("duplicate_of") or "").strip()
+    manual_markers = [str(r) for r in (entry.get("manual_markers") or ()) if str(r or "").strip()]
     snooze_s = float(entry.get("snooze_seconds") or 0.0)
     bead_updated_at = str(entry.get("bead_updated_at") or "").strip()
 
@@ -2508,6 +3444,9 @@ def _record_admission_outcome(
             "triage_verdict": verdict,
             "fresh_status": fresh_status,
             "hardware_requirements": hw_reqs,
+            "blocking_dependencies": blocking_deps,
+            "duplicate_of": duplicate_of,
+            "manual_markers": manual_markers,
         },
     )
 
@@ -2521,6 +3460,12 @@ def _record_admission_outcome(
             meta["fresh_status"] = fresh_status
         if hw_reqs:
             meta["hardware_requirements"] = hw_reqs
+        if blocking_deps:
+            meta["blocking_dependency_ids"] = blocking_deps
+        if duplicate_of:
+            meta["duplicate_of_issue_id"] = duplicate_of
+        if manual_markers:
+            meta["manual_markers"] = manual_markers
         ledger.upsert_proactive_triage(
             dedupe_key=dkey,
             issue_id=issue_id,
@@ -2580,6 +3525,9 @@ def evaluate_proactive_tick(
     worker_resources: Mapping[str, HostResources | Mapping[str, Any]] | None = None,
     local_resources: HostResources | Mapping[str, Any] | None = None,
     worker_repo_paths: Mapping[str, Mapping[str, str]] | None = None,
+    open_alerts: Sequence[Any] = (),
+    closed_issues: Mapping[str, str] | None = None,
+    bead_detail_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
     ref_now = time.time() if now is None else float(now)
@@ -2703,7 +3651,11 @@ def evaluate_proactive_tick(
         elif ev.kind == "proactive_spawn_failed":
             recent_failed_spawn_keys.add(key)
         elif ev.kind == "proactive_admission_skipped":
-            if str(ev.payload.get("category") or "") != "desktop_hardware_required":
+            if str(ev.payload.get("category") or "") not in (
+                "desktop_hardware_required",
+                "blocked_by_dependency",
+                "duplicate_kube_alert",
+            ):
                 recent_admission_skipped_keys.add(key)
         elif ev.kind == "proactive_release_alert":
             recent_release_alert_keys.add(key)
@@ -2746,9 +3698,32 @@ def evaluate_proactive_tick(
 
     deduped_candidates = dedupe_proactive_candidates(
         candidates,
+        closed_issues=closed_issues,
         preferred_worker=cfg.preferred_worker,
         prefer_remote=prefer_remote,
     )
+    known_statuses: dict[str, str] = {}
+    auth_by_key: dict[tuple[str, str], ProactiveCandidate] = {}
+    for raw_c in candidates:
+        if not raw_c.issue_id:
+            continue
+        raw_c_repo = canonical_repo_name(raw_c.repo, raw_c.repo_path, raw_c.machine)
+        ck = (raw_c_repo, raw_c.issue_id)
+        prev_c = auth_by_key.get(ck)
+        if prev_c is None:
+            auth_by_key[ck] = raw_c
+        else:
+            auth_by_key[ck] = choose_authoritative_record(
+                prev_c,
+                raw_c,
+                preferred_machine=cfg.preferred_worker,
+                prefer_epic=True,
+                prefer_remote=prefer_remote,
+            )
+    for (raw_c_repo, raw_c_id), winner_c in auth_by_key.items():
+        winner_status = winner_c.status.strip().lower()
+        if winner_status:
+            known_statuses[f"{raw_c_repo}:{raw_c_id}"] = winner_status
     eligible: list[ProactiveCandidate] = []
     seen_keys: set[str] = set()
     for cand in deduped_candidates:
@@ -3005,13 +3980,36 @@ def evaluate_proactive_tick(
                     and _triage_is_current(triage, cand)
                     and (triage.snooze_until <= 0 or ref_now < triage.snooze_until)
                 ):
+                    t_meta = triage.meta or {}
+                    t_cat = str(t_meta.get("admission_category") or "")
+                    is_auto_adm = cfg.preflight_admission and bool(t_meta.get("auto_admission"))
                     can_unpark_desktop = (
-                        cfg.preflight_admission
-                        and bool((triage.meta or {}).get("auto_admission"))
-                        and str((triage.meta or {}).get("admission_category") or "") == "desktop_hardware_required"
+                        is_auto_adm
+                        and t_cat == "desktop_hardware_required"
                         and _has_any_desktop_host_available()
                     )
-                    if not can_unpark_desktop:
+                    dep_ids = tuple(
+                        str(x).strip()
+                        for x in (t_meta.get("blocking_dependency_ids") or ())
+                        if str(x or "").strip()
+                    )
+                    t_canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+                    can_unpark_dep = (
+                        is_auto_adm
+                        and t_cat == "blocked_by_dependency"
+                        and bool(dep_ids)
+                        and closed_issues is not None
+                        and all(_is_issue_closed_in_map(t_canon_repo, dep_id, closed_issues) for dep_id in dep_ids)
+                    )
+                    dup_id = str(t_meta.get("duplicate_of_issue_id") or "").strip()
+                    can_unpark_dup = (
+                        is_auto_adm
+                        and t_cat == "duplicate_kube_alert"
+                        and bool(dup_id)
+                        and closed_issues is not None
+                        and _is_issue_closed_in_map(t_canon_repo, dup_id, closed_issues)
+                    )
+                    if not (can_unpark_desktop or can_unpark_dep or can_unpark_dup):
                         continue
                 if cfg.mode == "propose_and_labeled":
                     if work_pass:
@@ -3027,6 +4025,38 @@ def evaluate_proactive_tick(
                 norm_t = normalize_issue_title_key(cand.title)
                 if norm_t and (canon_repo, norm_t) in spawned_norm_titles:
                     continue
+                if cfg.preflight_admission:
+                    dep_res = check_bead_dependencies(
+                        cand,
+                        target_machine=cand.machine,
+                        bead_detail_fn=bead_detail_fn,
+                        known_statuses=known_statuses,
+                        closed_issues=closed_issues,
+                    )
+                    if not dep_res.admitted:
+                        if not work_pass:
+                            _record_admission_defer(cand, dep_res, target_machine=cand.machine, dkey=dkey)
+                        continue
+                    manual_res = check_manual_or_wrong_repo(cand, target_machine=cand.machine)
+                    if not manual_res.admitted:
+                        if not work_pass:
+                            _record_admission_defer(cand, manual_res, target_machine=cand.machine, dkey=dkey)
+                        continue
+                    dup_res = check_duplicate_kube_alert(
+                        cand,
+                        all_candidates=deduped_candidates,
+                        active_lanes=active_lanes_list,
+                        triage_records=triage_records,
+                        open_alerts=open_alerts,
+                        spawned_candidates=spawn_actions,
+                        closed_issues=closed_issues,
+                        now=ref_now,
+                        target_machine=cand.machine,
+                    )
+                    if not dup_res.admitted:
+                        if not work_pass:
+                            _record_admission_defer(cand, dup_res, target_machine=cand.machine, dkey=dkey)
+                        continue
                 canon_issue_key = (canon_repo, cand.issue_id)
                 hw_reqs = detect_desktop_hardware_requirements(cand) if cfg.preflight_admission else ()
                 eligible_workers = _worker_list_for_hw(hw_reqs)
@@ -3819,6 +4849,24 @@ def gather_proactive_host_issue_paths(
     return local_map, worker_map
 
 
+def merge_proactive_closed_issues(
+    local_beads_snapshot: Mapping[str, Any],
+    remote_snapshots: Sequence[RemoteHostSnapshot] = (),
+) -> dict[str, str]:
+    """Merge closed-issue timestamp maps from local and online remote beads snapshots."""
+    merged_closed = _normalize_closed_map(local_beads_snapshot.get("closed_issues"))
+    for snap in remote_snapshots:
+        if not snap.ok:
+            continue
+        rb = snap.beads_snapshot or {}
+        for ck, cv in _normalize_closed_map(rb.get("closed_issues"), machine=snap.machine).items():
+            existing_ts = parse_iso_timestamp(merged_closed.get(ck, ""))
+            cand_ts = parse_iso_timestamp(cv)
+            if existing_ts is None or (cand_ts is not None and cand_ts > existing_ts):
+                merged_closed[ck] = cv
+    return merged_closed
+
+
 def gather_proactive_candidates(
     local_beads_snapshot: Mapping[str, Any],
     remote_snapshots: Sequence[RemoteHostSnapshot] = (),
@@ -3838,7 +4886,7 @@ def gather_proactive_candidates(
             labeled_ids_by_repo[rpath] = {b.id for b in found}
 
     out: list[ProactiveCandidate] = []
-    merged_closed = _normalize_closed_map(local_beads_snapshot.get("closed_issues"))
+    merged_closed = merge_proactive_closed_issues(local_beads_snapshot, remote_snapshots)
     for issue in local_beads_snapshot.get("issues") or []:
         if not isinstance(issue, BeadIssue):
             continue
@@ -3857,6 +4905,7 @@ def gather_proactive_candidates(
                 updated_at=issue.updated_at,
                 issue_type=issue.issue_type,
                 description=issue.description,
+                dependency_count=getattr(issue, "dependency_count", 0),
             )
         )
 
@@ -3865,11 +4914,6 @@ def gather_proactive_candidates(
             continue
         rb = snap.beads_snapshot or {}
         remote_labeled_map = (rb.get("labeled_issues") or {}).get(auto_spawn_label) or {}
-        for ck, cv in _normalize_closed_map(rb.get("closed_issues"), machine=snap.machine).items():
-            existing_ts = parse_iso_timestamp(merged_closed.get(ck, ""))
-            cand_ts = parse_iso_timestamp(cv)
-            if existing_ts is None or (cand_ts is not None and cand_ts > existing_ts):
-                merged_closed[ck] = cv
         for issue in rb.get("issues") or []:
             if not isinstance(issue, BeadIssue):
                 continue
@@ -3892,6 +4936,7 @@ def gather_proactive_candidates(
                     updated_at=issue.updated_at,
                     issue_type=issue.issue_type,
                     description=issue.description,
+                    dependency_count=getattr(issue, "dependency_count", 0),
                 )
             )
     return dedupe_proactive_candidates(
@@ -4418,6 +5463,13 @@ def execute_proactive_plan(
     host_desktop_capabilities: Mapping[str, bool] | None = None,
     host_capabilities: HostCapabilities | None = None,
     bead_status_fn: Callable[[ProactiveCandidate], str | Mapping[str, Any] | tuple[str | None, str | None] | None] | None = None,
+    bead_detail_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
+    local_issue_paths: Mapping[tuple[str, str], str] | None = None,
+    all_candidates: Sequence[ProactiveCandidate] = (),
+    active_lanes: Sequence[LaneRecord] = (),
+    triage_records: Sequence[ProactiveTriageRecord] = (),
+    open_alerts: Sequence[Any] = (),
+    closed_issues: Mapping[str, str] | None = None,
     require_repo_exists: bool = False,
     allow_remote_bead_probe: bool = False,
     preflight_admission: bool = True,
@@ -4471,14 +5523,22 @@ def execute_proactive_plan(
                 target_machine=target_machine,
                 cfg=cfg,
                 repo_catalog=repo_catalog,
+                local_issue_paths=local_issue_paths,
                 repo_readiness_fn=repo_readiness_fn,
                 host_desktop_capabilities=host_desktop_capabilities,
                 host_capabilities=host_capabilities,
                 bead_status_fn=bead_status_fn,
+                bead_detail_fn=bead_detail_fn,
+                all_candidates=all_candidates,
+                active_lanes=active_lanes,
+                triage_records=triage_records,
+                open_alerts=open_alerts,
+                closed_issues=closed_issues,
+                now=ref_now,
                 require_beads=True,
                 require_local_exists=require_repo_exists,
                 allow_remote_probe=bool(target_machine) and allow_remote_bead_probe and spawn_remote_fn is None and not dry_run,
-                check_bead_freshness=(not dry_run) or (bead_status_fn is not None),
+                check_bead_freshness=(not dry_run) or (bead_status_fn is not None) or (bead_detail_fn is not None),
             )
             if not preflight.admitted:
                 skip_entry = _admission_entry_dict(cand, preflight, target_machine=target_machine)

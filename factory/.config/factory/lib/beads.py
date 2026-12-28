@@ -239,6 +239,7 @@ class BeadIssue:
     machine: str = ""
     closed_at: str = ""
     close_reason: str = ""
+    dependency_count: int = 0
 
     def sort_key(self) -> tuple[str, int, str]:
         """Sort newest created first (falling back to updated), then priority ascending, then id ascending."""
@@ -1328,6 +1329,7 @@ def _issue_from_dict(
         repo_path=repo_path,
         closed_at=str(raw.get("closed_at") or ""),
         close_reason=str(raw.get("close_reason") or ""),
+        dependency_count=_parse_int(raw.get("dependency_count"), 0),
     )
 
 
@@ -1848,6 +1850,71 @@ def get_fresh_bead_status(
     if not status:
         return (None, "missing status in bd show output")
     return (status, None)
+
+
+def get_fresh_bead_snapshot(
+    repo_root: str | Path,
+    issue_id: str,
+    *,
+    timeout: float = 8.0,
+    run_fn: Any = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch a normalized single-call snapshot for `issue_id` via `bd --readonly show <id> --json`."""
+    clean_id = str(issue_id or "").strip()
+    if not clean_id:
+        return (None, "missing issue_id")
+
+    root_path = Path(repo_root).expanduser()
+    try:
+        resolved = root_path.resolve()
+    except OSError:
+        resolved = root_path
+
+    if run_fn is None:
+        if not resolved.is_dir():
+            return (None, "repo_not_found")
+        if not has_onboarded_beads(resolved):
+            return (None, "missing_beads")
+
+    try:
+        proc = _run_bd_readonly(
+            resolved,
+            ["show", clean_id, "--json"],
+            timeout=timeout,
+            run_fn=run_fn,
+            max_lock_retries=1,
+            sleep_fn=sleep_fn,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (None, str(exc))
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"bd show exited with code {proc.returncode}").strip()
+        return (None, err)
+
+    parsed = _extract_json(proc.stdout)
+    if parsed is None:
+        if (proc.stdout or "").strip():
+            return (None, "malformed JSON from bd show")
+        return (None, "empty output from bd show")
+
+    raw = _extract_single_issue_dict(parsed)
+    if raw is None:
+        return (None, f"issue {clean_id} not found in bd show output")
+
+    snapshot: dict[str, Any] = {
+        "id": str(raw.get("id") or clean_id).strip(),
+        "status": str(raw.get("status") or "").strip().lower(),
+        "title": str(raw.get("title") or ""),
+        "description": str(raw.get("description") or ""),
+        "notes": str(raw.get("notes") or ""),
+        "labels": list(_normalize_labels(raw.get("labels"))),
+        "parent": str(raw.get("parent") or "").strip(),
+        "dependencies": list(raw.get("dependencies")) if isinstance(raw.get("dependencies"), list) else [],
+        "blocked_by": list(raw.get("blocked_by")) if isinstance(raw.get("blocked_by"), list) else [],
+    }
+    return (snapshot, None)
 
 
 _BEADS_CACHE_VERSION = 1
