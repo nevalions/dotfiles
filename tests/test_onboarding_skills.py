@@ -493,6 +493,36 @@ class TestRepoInitBeadsWiring(unittest.TestCase):
         self.assertFalse(self.repo_init.check_repo_beads_wiring(repo_dir)["ok"])
         self.assertEqual(self.repo_init.main([str(repo_dir), "--check"]), 1)
 
+    def test_beads_dir_permissions_check_and_tightening(self) -> None:
+        repo_dir = self._init_repo("perms")
+        (repo_dir / ".beads").mkdir(mode=0o755)
+        (repo_dir / ".beads").chmod(0o755)
+
+        dry = self.repo_init.wire_beads_dolt_sync(
+            repo_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+            dry_run=True,
+        )
+        self.assertTrue(any("chmod 0700" in item for item in dry["planned"]))
+        self.assertEqual((repo_dir / ".beads").stat().st_mode & 0o777, 0o755)
+
+        live = self.repo_init.wire_beads_dolt_sync(
+            repo_dir,
+            sync_remote=SYNC_REMOTE_DEMO,
+            bd_bin=str(self.fake_bd),
+        )
+        self.assertTrue(any("chmod 0700" in item for item in live["actions"]))
+        self.assertEqual((repo_dir / ".beads").stat().st_mode & 0o777, 0o700)
+        checked_ok = self.repo_init.check_repo_beads_wiring(repo_dir)
+        self.assertTrue(checked_ok["ok"])
+        self.assertFalse(any("permissions" in w for w in checked_ok["warnings"]))
+
+        (repo_dir / ".beads").chmod(0o755)
+        checked_warn = self.repo_init.check_repo_beads_wiring(repo_dir)
+        self.assertTrue(checked_warn["ok"])
+        self.assertTrue(any("0o755" in w for w in checked_warn["warnings"]))
+
 
 class TestCreateForgejoRepo(unittest.TestCase):
     """Verify create_forgejo_repo with mocked HTTP openers."""

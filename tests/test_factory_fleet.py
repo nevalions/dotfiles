@@ -1764,11 +1764,13 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
                 return _Proc(0, "deadbeef\trefs/dolt/data\n")
             raise AssertionError(f"unexpected command during dry-run: {cmd}")
 
+        (repo_flat / ".beads").chmod(0o755)
         dry_res = sync_local_repo_dolt(repo_flat, bootstrap=True, dry_run=True, run_fn=_has_ref_dry_runner)
         self.assertTrue(dry_res["ok"])
         self.assertEqual(dry_res["status"], "would_bootstrap")
         self.assertEqual(dry_res["remote_dolt_ref"], "deadbeef")
         self.assertEqual([a["action"] for a in dry_res["actions"]], ["probe_remote_dolt_ref", "bootstrap", "pull", "push"])
+        self.assertEqual((repo_flat / ".beads").stat().st_mode & 0o777, 0o755)
 
         live_calls: list[list[str]] = []
         remote_listed_count = 0
@@ -1789,6 +1791,8 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         self.assertTrue(live_res["ok"])
         self.assertEqual(live_res["status"], "bootstrapped")
         self.assertTrue(live_res["bootstrapped"])
+        self.assertEqual((repo_flat / ".beads").stat().st_mode & 0o777, 0o700)
+        self.assertTrue(any(a.get("action") == "chmod_0700" for a in live_res["actions"]))
         self.assertEqual(
             live_calls,
             [
@@ -1990,6 +1994,29 @@ class TestMultiHostDedupeAndDoltSync(unittest.TestCase):
         self.assertIn("no_dolt_ref=1", rendered)
         self.assertIn("bay-claw:portfolio: bootstrapped", rendered)
         self.assertIn("archlinux:thinker: skipped_no_remote_dolt_ref (no refs/dolt/data)", rendered)
+
+        warn_first_text = format_fleet_sync_beads_text(
+            {
+                "dry_run": True,
+                "host": "archlinux",
+                "role": "worker",
+                "summary": {"ok": False, "failed_repos": 1},
+                "hosts": {
+                    "archlinux": {
+                        "ok": False,
+                        "failed": 1,
+                        "repos": [
+                            {
+                                "repo": "cluster-agent",
+                                "status": "error",
+                                "error": "Warning: .beads has permissions 0755\nError: no beads database found\nHint: run bd bootstrap",
+                            }
+                        ],
+                    }
+                },
+            }
+        )
+        self.assertIn("archlinux:cluster-agent: error (Error: no beads database found)", warn_first_text)
 
         ctl_mod = _load_factory_ctl_module()
         parser = ctl_mod.build_parser()

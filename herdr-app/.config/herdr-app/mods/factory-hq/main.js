@@ -107,6 +107,42 @@ function cfgNumeric(v) {
   return v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null;
 }
 
+const BD_WARN_LINE_RE = /^(?:warn(?:\[\d+\]|:|\s)|warning:)/i;
+const BD_HINT_LINE_RE = /^(?:hint:|note:)/i;
+
+export function orderBdErrorLines(raw) {
+  const buckets = { error: [], other: [], warning: [], hint: [] };
+  const seen = { error: new Set(), other: new Set(), warning: new Set(), hint: new Set() };
+  let current = "other";
+  for (const rawLine of String(raw ?? "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      current = "other";
+      continue;
+    }
+    if (trimmed.toLowerCase().startsWith("note: bd --json output format will change")) continue;
+    const isContinuation = /^\s/.test(rawLine);
+    let bucket = current;
+    if (!isContinuation) {
+      if (/^error:/i.test(trimmed)) bucket = "error";
+      else if (BD_WARN_LINE_RE.test(trimmed)) bucket = "warning";
+      else if (BD_HINT_LINE_RE.test(trimmed)) bucket = "hint";
+      else bucket = "other";
+      current = bucket;
+    }
+    if (!seen[bucket].has(trimmed)) {
+      seen[bucket].add(trimmed);
+      buckets[bucket].push(trimmed);
+    }
+  }
+  return [...buckets.error, ...buckets.other, ...buckets.warning, ...buckets.hint];
+}
+
+export function summarizeBdError(raw) {
+  const ordered = orderBdErrorLines(raw);
+  return ordered.length ? ordered[0] : "";
+}
+
 export function parseCfgNumber(raw, { min = 0, max = null, allowFloat = false } = {}) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return { ok: false, empty: true, value: null, error: "empty" };
@@ -3170,7 +3206,22 @@ export default class FactoryHq extends View {
     }
     if (a.kind === "beads") {
       const errs = Object.entries(d.beads?.errors ?? {});
-      const lines = errs.length ? errs.map(([r, e]) => `${r}: ${e}`) : splitLines(a.detail);
+      const lines = [];
+      if (errs.length) {
+        for (const [r, e] of errs) {
+          const ordered = orderBdErrorLines(e);
+          if (ordered.length) {
+            lines.push(`${r}: ${ordered[0]}`);
+            for (const extra of ordered.slice(1)) {
+              if (!lines.includes(extra)) lines.push(extra);
+            }
+          } else {
+            lines.push(`${r}: ${e}`);
+          }
+        }
+      } else {
+        pushUnique(lines, a.detail);
+      }
       return {
         title: a.label,
         lines,
@@ -4213,7 +4264,7 @@ export default class FactoryHq extends View {
             title: "Scan errors",
             accent: c.alert,
             right: cardRight(t, `${errs.length} repo${errs.length === 1 ? "" : "s"}`),
-            body: v_flex().gap(3).children(errs.map(([r, e]) => h_flex().gap(8).child(div().text_size(11).text_color(c.alert).child("✗")).child(div().w(200).flex_none().text_size(11).text_color(t.muted).truncate().child(r)).child(div().flex_1().min_w(0).text_size(11).text_color(c.alert).truncate().child(String(e))))),
+            body: v_flex().gap(3).children(errs.map(([r, e]) => h_flex().gap(8).child(div().text_size(11).text_color(c.alert).child("✗")).child(div().w(200).flex_none().text_size(11).text_color(t.muted).truncate().child(r)).child(div().flex_1().min_w(0).text_size(11).text_color(c.alert).truncate().child(summarizeBdError(e))))),
           }),
         ),
       )

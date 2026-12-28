@@ -185,7 +185,7 @@ const SNAPSHOT = {
 const TABS = ["dash", "beads", "stats", "lanes", "graphs", "releases", "skills", "decisions", "repos", "config", "agents"];
 const snapshotFile = process.env.HQ_SNAPSHOT;
 const snapshots = { synthetic: SNAPSHOT, ...(snapshotFile ? { live: JSON.parse(readFileSync(snapshotFile, "utf8")) } : {}), empty: { schema: 1 } };
-const { default: FactoryHq, parseCfgNumber } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
+const { default: FactoryHq, orderBdErrorLines, parseCfgNumber, summarizeBdError } = await import("../herdr-app/.config/herdr-app/mods/factory-hq/main.js");
 
 async function boot(snapshot, overrides) {
   const h = harness(snapshot, overrides);
@@ -3493,4 +3493,48 @@ test("config tab guards switching to auto_spawn when allow_repos is empty", asyn
   const okCall = s2.execs.find((e) => e.args.includes("config"));
   assert.ok(okCall, "non-empty allow_repos should switch in one click");
   assert.deepEqual(okCall.args, ["--on", "bay-claw", "config", "proactive", "--mode", "auto_spawn"]);
+});
+
+test("summarizeBdError and beadsView surface Error line over leading bd Warning lines", async () => {
+  const rawErr = [
+    "Warning: /home/linroot/code/cluster-agent/.beads has permissions 0755 (recommended: 0700). Run: chmod 700 /home/linroot/code/cluster-agent/.beads",
+    "Warning: /home/linroot/code/cluster-agent/.beads has permissions 0755 (recommended: 0700). Run: chmod 700 /home/linroot/code/cluster-agent/.beads",
+    "Error: no beads database found",
+    "Hint: run 'bd where' to inspect the resolved workspace",
+    "      or set BEADS_DIR to point to your .beads directory",
+  ].join("\n");
+
+  assert.equal(summarizeBdError(rawErr), "Error: no beads database found");
+  const ordered = orderBdErrorLines(rawErr);
+  assert.equal(ordered[0], "Error: no beads database found");
+  assert.equal(ordered.filter((ln) => ln.includes("permissions 0755")).length, 1);
+
+  const snap = {
+    ...SNAPSHOT,
+    beads: {
+      ...SNAPSHOT.beads,
+      errors: { "cluster-agent": rawErr },
+    },
+    attention: [
+      {
+        severity: "warn",
+        kind: "beads",
+        target_id: "",
+        tab: "beads",
+        label: "BEADS SCAN 1 repo error(s)",
+        detail: "cluster-agent",
+        sort_ts: NOW - 10,
+      },
+    ],
+  };
+
+  const { view, cx } = await boot(snap, { props: { tab: "beads" } });
+  const beadsTree = view.render(cx)[ELEMENT];
+  const beadsText = text(beadsTree);
+  assert.match(beadsText, /cluster-agent\s+Error: no beads database found/);
+  assert.doesNotMatch(beadsText, /Warning: \/home\/linroot/);
+
+  const info = view.attentionDetails(snap.attention[0], null);
+  assert.equal(info.lines[0], "cluster-agent: Error: no beads database found");
+  assert.ok(info.lines.some((ln) => ln.includes("permissions 0755")), "expanded attention keeps chmod warning context");
 });

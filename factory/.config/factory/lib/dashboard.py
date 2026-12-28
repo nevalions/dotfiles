@@ -9,7 +9,7 @@ import textwrap
 import time
 from typing import Any, Mapping, Sequence
 
-from .beads import BeadIssue, _invert_timestamp, canonical_repo_name, format_epoch_timestamp, format_iso_timestamp
+from .beads import BeadIssue, _invert_timestamp, canonical_repo_name, format_epoch_timestamp, format_iso_timestamp, order_bd_error_lines
 from .graphs import _fmt_cost, _fmt_dur, _fmt_tokens, _sparkline
 from .ledger import AlertRecord, EventRecord, LaneRecord, ProactiveProposalRecord, ReleaseRecord
 from .progress import ProgressSnapshot
@@ -769,7 +769,12 @@ def _attention_detail_lines(
                 meta_bits.append(f"model={prop.recommended_model}")
     elif item.kind == "beads":
         for repo_key, err_msg in sorted((beads_errors or {}).items()):
-            raw_lines.append(f"{repo_key}: {err_msg}")
+            ordered = order_bd_error_lines(err_msg)
+            if not ordered:
+                raw_lines.append(f"{repo_key}: {err_msg}")
+            else:
+                raw_lines.append(f"{repo_key}: {ordered[0]}")
+                raw_lines.extend(ordered[1:])
     elif item.kind == "git_freshness":
         if isinstance(git_freshness, Mapping):
             seen_repos: set[str] = set()

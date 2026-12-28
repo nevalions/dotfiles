@@ -29,6 +29,7 @@ from .beads import (
     discover_local_bead_repos,
     list_labeled_ready_beads,
     parse_iso_timestamp,
+    summarize_bd_error,
     sync_local_beads_repos,
 )
 from .herdr_backends import HerdrError, run_cli
@@ -3177,7 +3178,8 @@ def format_fleet_sync_beads_text(report: Mapping[str, Any]) -> str:
             r_status = str(repo_res.get("status") or "")
             if r_status not in ("bootstrapped", "would_bootstrap", "skipped_no_remote_dolt_ref", "error"):
                 continue
-            detail = str(repo_res.get("error") or repo_res.get("note") or repo_res.get("hint") or "").strip()
+            raw_detail = str(repo_res.get("error") or repo_res.get("note") or repo_res.get("hint") or "").strip()
+            detail = summarize_bd_error(raw_detail) if repo_res.get("error") else raw_detail
             detail_suffix = f" ({detail})" if detail else ""
             lines.append(f"    {h_name}:{repo_res.get('repo', '?')}: {r_status}{detail_suffix}")
     return "\n".join(lines)

@@ -33,6 +33,7 @@ from .beads import (
     format_iso_timestamp,
     format_updated_date,
     get_bead_detail,
+    summarize_bd_error,
 )
 from .dashboard import (
     LANE_FILTER_MODES,
@@ -860,7 +861,7 @@ def render_beads_view(
     toolbar_idx = len(lines)
     lines.append(_dl(toolbar(chips, w), "muted"))
     if errors and h >= 6:
-        err_summary = "; ".join(f"{repo}: {msg.splitlines()[0]}" for repo, msg in sorted(errors.items()))
+        err_summary = "; ".join(f"{repo}: {summarize_bd_error(msg)}" for repo, msg in sorted(errors.items()))
         lines.append(RenderedLine(clamp_text(f"  ✗ {len(errors)} repo error(s): {err_summary}", w), "error"))
 
     cells = [

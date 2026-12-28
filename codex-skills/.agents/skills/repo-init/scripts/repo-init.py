@@ -552,6 +552,12 @@ def wire_beads_dolt_sync(
     beads_dir = repo_path / ".beads"
     if run_bd_init and not beads_dir.exists():
         planned.append(f"{bd_bin} init in {repo_path}")
+    elif beads_dir.is_dir() and not beads_dir.is_symlink():
+        try:
+            if stat.S_IMODE(beads_dir.lstat().st_mode) != 0o700:
+                planned.append(f"chmod 0700 {beads_dir}")
+        except OSError:
+            pass
 
     config_path = beads_dir / "config.yaml"
     config_before = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
@@ -684,6 +690,15 @@ def wire_beads_dolt_sync(
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config_path.write_text(config_after, encoding="utf-8")
         actions.append(f"updated {config_path}")
+
+    if beads_dir.is_dir() and not beads_dir.is_symlink():
+        try:
+            st = beads_dir.lstat()
+            if st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != 0o700:
+                os.chmod(beads_dir, 0o700)
+                actions.append(f"chmod 0700 {beads_dir}")
+        except OSError:
+            pass
 
     if beads_gi_missing or not beads_gitignore_path.is_file():
         beads_gitignore_path.parent.mkdir(parents=True, exist_ok=True)
@@ -886,7 +901,17 @@ def check_repo_beads_wiring(repo_dir: Path) -> dict[str, Any]:
             errors.append("legacy git config merge.beads.driver is still set")
     checks["git_local_config"] = git_cfg_ok
 
-    # Warnings for orphaned hook directories / backup files
+    # Warnings for .beads permissions and orphaned hook directories / backup files
+    beads_dir = repo_path / ".beads"
+    if beads_dir.is_dir() and not beads_dir.is_symlink():
+        try:
+            mode = stat.S_IMODE(beads_dir.lstat().st_mode)
+            if (mode & 0o077) != 0:
+                warnings.append(
+                    f".beads has permissions {oct(mode)} (recommended: 0700; run chmod 700 .beads)"
+                )
+        except OSError:
+            pass
     for orphan_dir in (repo_path / ".beads" / "hooks", repo_path / ".husky"):
         if orphan_dir.exists():
             warnings.append(f"orphaned hook directory present: {orphan_dir.relative_to(repo_path)}")

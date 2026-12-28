@@ -51,8 +51,10 @@ from lib.beads import (  # noqa: E402
     format_updated_date,
     get_bead_detail,
     list_open_beads,
+    order_bd_error_lines,
     pick_item,
     render_beads_board,
+    summarize_bd_error,
 )
 from lib.controller import FactoryController, _agent_name, _make_lane_id  # noqa: E402
 from lib.dashboard import (  # noqa: E402
@@ -2235,6 +2237,48 @@ class TestLocalBeadsTracker(unittest.TestCase):
                 self.assertIn("... +3 more (use --limit 0 to show all)", once_proc.stdout)
             finally:
                 os.environ["PATH"] = old_path
+
+    def test_bd_error_summary_skips_leading_warnings_and_hints(self) -> None:
+        raw_stderr = "\n".join(
+            [
+                "Warning: /home/linroot/code/cluster-agent/.beads has permissions 0755 (recommended: 0700). Run: chmod 700 /home/linroot/code/cluster-agent/.beads",
+                "Warning: /home/linroot/code/cluster-agent/.beads has permissions 0755 (recommended: 0700). Run: chmod 700 /home/linroot/code/cluster-agent/.beads",
+                "Error: no beads database found",
+                "Hint: run 'bd where' to inspect the resolved workspace, or 'bd init' to create a new database",
+                "      or set BEADS_DIR to point to your .beads directory",
+            ]
+        )
+        self.assertEqual(summarize_bd_error(raw_stderr), "Error: no beads database found")
+        ordered = order_bd_error_lines(raw_stderr)
+        self.assertEqual(ordered[0], "Error: no beads database found")
+        self.assertEqual(len([ln for ln in ordered if "permissions 0755" in ln]), 1)
+        self.assertEqual(ordered[-1], "or set BEADS_DIR to point to your .beads directory")
+        self.assertEqual(summarize_bd_error("Warning: only warn\nHint: try chmod"), "Warning: only warn")
+
+        snap = {
+            "repos_scanned": 2,
+            "repos_with_beads": 1,
+            "issues": [],
+            "status_counts": {},
+            "errors": {"cluster-agent": raw_stderr},
+        }
+        board = render_beads_board(snap, width=120, tz=timezone.utc, refreshed_at=datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc))
+        self.assertIn("Errors (1): cluster-agent: Error: no beads database found", board)
+        self.assertNotIn("Warning: /home/linroot", board)
+
+        tui_state = HqTuiState(active_tab="beads", beads_snapshot=snap)
+        tui_text = "\n".join(ln.text for ln in render_hq_tui_frame(tui_state, 120, 20, tz=timezone.utc))
+        self.assertIn("✗ 1 repo error(s): cluster-agent: Error: no beads database found", tui_text)
+        self.assertNotIn("Warning: /home/linroot", tui_text)
+
+        dash_state = HqTuiState(
+            active_tab="dash",
+            beads_snapshot=snap,
+            expanded_attention=frozenset({"beads:"}),
+        )
+        dash_text = "\n".join(ln.text for ln in render_hq_tui_frame(dash_state, 120, 30, tz=timezone.utc))
+        self.assertIn("cluster-agent: Error: no beads database found", dash_text)
+        self.assertLess(dash_text.index("Error: no beads database found"), dash_text.index("permissions 0755"))
 
     def test_hq_up_backfills_beads_pane_on_existing_two_pane_hq(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factory-hq-backfill-") as td:

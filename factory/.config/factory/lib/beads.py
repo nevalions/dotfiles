@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -417,6 +418,10 @@ def _non_json_stdout_text(stdout: str) -> str:
     return f"{stdout[:start]}\n{stdout[end:]}"
 
 
+_BD_WARN_PREFIX_RE = re.compile(r"^(?:warn(?:\[\d+\]|:|\s)|warning:)", re.IGNORECASE)
+_BD_HINT_PREFIX_RE = re.compile(r"^(?:hint:|note:)", re.IGNORECASE)
+
+
 def extract_bd_warnings(stdout: str, stderr: str) -> list[str]:
     """Extract deduplicated `bd` / `embeddeddolt` warning lines while ignoring JSON bodies and `--json` notes."""
     warnings: list[str] = []
@@ -430,7 +435,7 @@ def extract_bd_warnings(stdout: str, stderr: str) -> list[str]:
             low = line.lower()
             if "note: bd --json output format will change" in low:
                 continue
-            has_warn_prefix = bool(re.match(r"^(?:warn(?:\[\d+\]|:|\s)|warning:)", low))
+            has_warn_prefix = bool(_BD_WARN_PREFIX_RE.match(line))
             has_structured_marker = (
                 "incomplete database directory" in low
                 or "workspace gate acquisition failed" in low
@@ -444,6 +449,65 @@ def extract_bd_warnings(stdout: str, stderr: str) -> list[str]:
                     if len(warnings) >= 20:
                         return warnings
     return warnings
+
+
+def order_bd_error_lines(raw: str) -> list[str]:
+    """Order and deduplicate `bd` error output lines so `Error:` precedes leading `Warning:`/`Hint:` lines."""
+    buckets: dict[str, list[str]] = {"error": [], "other": [], "warning": [], "hint": []}
+    seen: dict[str, set[str]] = {k: set() for k in buckets}
+    current = "other"
+    for raw_line in (raw or "").splitlines():
+        trimmed = raw_line.strip()
+        if not trimmed:
+            current = "other"
+            continue
+        low = trimmed.lower()
+        if low.startswith("note: bd --json output format will change"):
+            continue
+        if not raw_line[:1].isspace():
+            if low.startswith("error:"):
+                current = "error"
+            elif _BD_WARN_PREFIX_RE.match(trimmed):
+                current = "warning"
+            elif _BD_HINT_PREFIX_RE.match(trimmed):
+                current = "hint"
+            else:
+                current = "other"
+        if trimmed not in seen[current]:
+            seen[current].add(trimmed)
+            buckets[current].append(trimmed)
+    return buckets["error"] + buckets["other"] + buckets["warning"] + buckets["hint"]
+
+
+def summarize_bd_error(raw: str) -> str:
+    """Return the primary diagnostic line from `bd` output, preferring `Error:` over `Warning:`/`Hint:`."""
+    ordered = order_bd_error_lines(raw)
+    return ordered[0] if ordered else ""
+
+
+def _ensure_beads_dir_mode(beads_dir: Path, *, mode: int = 0o700) -> bool:
+    """Tighten a user-owned non-symlink `.beads/` directory to `0700` when needed."""
+    try:
+        if beads_dir.is_symlink() or not beads_dir.is_dir():
+            return False
+        st = beads_dir.lstat()
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) == mode:
+            return False
+        os.chmod(beads_dir, mode)
+        return True
+    except OSError:
+        return False
+
+
+def _tighten_repo_beads_dirs(
+    repo_root: Path,
+    actions: list[dict[str, Any]],
+    *extra_dirs: Path,
+) -> None:
+    """Tighten deduplicated repository `.beads/` directories to `0700` and record any changes."""
+    for candidate in dict.fromkeys((repo_root / ".beads", *extra_dirs)):
+        if _ensure_beads_dir_mode(candidate):
+            actions.append({"action": "chmod_0700", "path": str(candidate), "ok": True})
 
 
 def is_embeddeddolt_conflict_error(text: str) -> bool:
@@ -2321,7 +2385,7 @@ def render_beads_board(
         ),
     ]
     if errors:
-        err_summary = "; ".join(f"{repo}: {msg.splitlines()[0]}" for repo, msg in sorted(errors.items()))
+        err_summary = "; ".join(f"{repo}: {summarize_bd_error(msg)}" for repo, msg in sorted(errors.items()))
         lines.append(_clamp_line(f"Errors ({len(errors)}): {err_summary}", term_width))
 
     if term_width >= 105:
@@ -3246,6 +3310,7 @@ def sync_local_repo_dolt(
                 pushed = False
                 try:
                     with _repo_bd_lock(resolved, timeout=timeout):
+                        _tighten_repo_beads_dirs(resolved, actions, Path(layout["beads_dir"]))
                         try:
                             boot_proc = _run_with_extra_env(
                                 runner,
@@ -3460,6 +3525,8 @@ def sync_local_repo_dolt(
 
     try:
         with _repo_bd_lock(resolved, timeout=timeout):
+            resolved_beads_dir, _ = _resolve_beads_dir(resolved)
+            _tighten_repo_beads_dirs(resolved, actions, resolved_beads_dir)
             saved_state = _load_dolt_sync_state(resolved) if skip_noop_push else None
             state_matches_remote = bool(
                 saved_state and saved_state.get("remote_sig") == remote_sig

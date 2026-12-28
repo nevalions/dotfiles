@@ -50,6 +50,7 @@ This skill is a checklist, not authorization. Confirm the user asked to create t
 5. **Per-clone setup (for every other machine or worktree clone).**
    ```bash
    bd bootstrap --yes
+   chmod 700 .beads
    git config beads.role maintainer
    git config core.hooksPath .githooks
    ```
