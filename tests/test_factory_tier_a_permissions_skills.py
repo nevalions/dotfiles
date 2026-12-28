@@ -363,6 +363,97 @@ class TierAPermissionsTests(unittest.TestCase):
                     for cmd in rejected:
                         self.assertNotEqual(_eval_cmd(cfg, cmd, use_search=use_search), "allow", f"{name}: {cmd}")
 
+    def test_ceo_readonly_watch_and_schedule_commands_allowlisted(self) -> None:
+        perms = json.loads((FACTORY_DIR / "permissions.json").read_text(encoding="utf-8"))
+        ceo_allow = perms["ceo"]["allow"]
+        on_regex_rules = [r for r in ceo_allow if r.startswith("command(regex:^factory-ctl(")]
+        self.assertEqual(len(on_regex_rules), 1)
+        on_pattern = on_regex_rules[0][len("command(regex:") : -1]
+        for expected in (
+            "command(factory-ctl schedule list)",
+            "command(factory-ctl schedule status)",
+            "command(factory-ctl agy-watch status)",
+            "command(factory-ctl agy-watch errors)",
+            "command(factory-ctl agy-smoke)",
+            "command(factory-ctl jev-watch status)",
+        ):
+            self.assertIn(expected, ceo_allow)
+        for forbidden in (
+            "command(factory-ctl schedule)",
+            "command(factory-ctl agy-watch)",
+            "command(factory-ctl jev-watch)",
+        ):
+            self.assertNotIn(forbidden, ceo_allow)
+
+        flagged_allowed = [
+            "factory-ctl --on bay-claw schedule list --json",
+            "factory-ctl --db /tmp/state.db schedule status",
+            "factory-ctl --max-lanes 4 agy-watch status",
+            "factory-ctl --backend tui agy-watch errors --json",
+            "factory-ctl --on archlinux agy-smoke --skip-network",
+            "factory-ctl --db /tmp/state.db jev-watch status --json",
+        ]
+        flagged_rejected = [
+            "factory-ctl --on bay-claw schedule add --id foo",
+            "factory-ctl --on bay-claw schedule remove foo",
+            "factory-ctl --on bay-claw schedule enable foo",
+            "factory-ctl --on bay-claw schedule disable foo",
+            "factory-ctl --on bay-claw schedule init",
+            "factory-ctl --on bay-claw schedule tick",
+            "factory-ctl --on bay-claw agy-watch init",
+            "factory-ctl --on bay-claw agy-watch tick",
+            "factory-ctl --on bay-claw agy-watch pause",
+            "factory-ctl --on bay-claw agy-watch resume",
+            "factory-ctl --on bay-claw jev-watch init",
+            "factory-ctl --on bay-claw jev-watch tick",
+            "factory-ctl --on bay-claw jev-watch pause",
+            "factory-ctl --on bay-claw jev-watch resume",
+            "factory-ctl --on bay-claw schedule list; id",
+        ]
+        for good in flagged_allowed:
+            self.assertIsNotNone(re.fullmatch(on_pattern, good), good)
+        for bad in flagged_rejected:
+            self.assertIsNone(re.fullmatch(on_pattern, bad), bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ctl = self._make_ctl(base)
+            ceo_cfg = json.loads(ctl._write_ceo_settings(base).read_text(encoding="utf-8"))
+            proactive_cfg = json.loads(ctl._write_proactive_settings(base).read_text(encoding="utf-8"))
+
+            allowed = [
+                "factory-ctl schedule list",
+                "factory-ctl schedule status --json",
+                "factory-ctl agy-watch status --json",
+                "factory-ctl agy-watch errors --since-hours 0 --json",
+                "factory-ctl agy-smoke --skip-network --json",
+                "factory-ctl jev-watch status --json",
+                *flagged_allowed,
+            ]
+            unflagged_rejected = [
+                "factory-ctl schedule init",
+                "factory-ctl schedule add --id foo",
+                "factory-ctl schedule remove foo",
+                "factory-ctl schedule enable foo",
+                "factory-ctl schedule disable foo",
+                "factory-ctl schedule tick",
+                "factory-ctl agy-watch init",
+                "factory-ctl agy-watch tick",
+                "factory-ctl agy-watch pause",
+                "factory-ctl agy-watch resume",
+                "factory-ctl jev-watch init",
+                "factory-ctl jev-watch tick",
+                "factory-ctl jev-watch pause",
+                "factory-ctl jev-watch resume",
+                "factory-ctl --on bay-claw schedule list; id",
+            ]
+            for name, cfg in (("ceo", ceo_cfg), ("proactive", proactive_cfg)):
+                for use_search in (False, True):
+                    for cmd in allowed:
+                        self.assertEqual(_eval_cmd(cfg, cmd, use_search=use_search), "allow", f"{name}: {cmd}")
+                    for cmd in unflagged_rejected:
+                        self.assertNotEqual(_eval_cmd(cfg, cmd, use_search=use_search), "allow", f"{name}: {cmd}")
+
 
 class SkillsHygieneAndValidateTests(unittest.TestCase):
     def test_hermes_profile_skills_pass_tier1_static_with_zero_findings(self) -> None:

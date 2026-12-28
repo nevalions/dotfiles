@@ -4768,12 +4768,20 @@ def cmd_agy_smoke(args: argparse.Namespace) -> int:
     cfg = load_agy_watch_config()
     model = (args.model or cfg.smoke_model).strip()
     timeout_s = float(args.timeout) if args.timeout is not None else cfg.smoke_timeout_s
+    ledger = None
+    if not args.skip_network:
+        try:
+            db_path = Path(args.db) if getattr(args, "db", None) else None
+            ledger = FactoryLedger(db_path=db_path)
+        except Exception:
+            ledger = None
     res = run_agy_smoke(
         agy_bin=args.agy_bin or "agy",
         model=model,
         timeout_s=timeout_s,
         skip_network=bool(args.skip_network),
         dotfiles_repo=Path(args.dotfiles_repo).expanduser() if getattr(args, "dotfiles_repo", None) else cfg.resolved_dotfiles_repo(),
+        ledger=ledger,
     )
     if args.json:
         print(json.dumps(res, indent=2))

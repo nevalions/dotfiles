@@ -52,6 +52,7 @@ _REL_REF_RE = re.compile(
 _HELPER_CMD_RE = re.compile(r"\b([a-z0-9_-]+\.(?:py|sh|mjs|js))\b")
 _URL_SPAN_RE = re.compile(r"(?:https?://|www\.)\S+")
 _PLACEHOLDER_HOME_USERS = frozenset({"alice", "bob", "example"})
+_PLACEHOLDER_HELPER_RE = re.compile(r"^example(?:[-_][a-z0-9_-]+)?\.(?:py|sh|mjs|js)$")
 
 
 def _fenced_code_spans(text: str) -> list[tuple[int, int]]:
@@ -435,7 +436,10 @@ def run_tier1_static(
             continue
         if start > 0 and text[start - 1] == "/":
             continue
-        helpers.add(match.group(1))
+        candidate = match.group(1)
+        if _PLACEHOLDER_HELPER_RE.fullmatch(candidate):
+            continue
+        helpers.add(candidate)
     which_path = os.defpath if clean_home is not None else None
     for helper in sorted(helpers):
         if not (skill_dir / helper).exists() and not (skill_dir / "scripts" / helper).exists():

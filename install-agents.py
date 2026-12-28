@@ -75,10 +75,24 @@ def main(argv=None):
         if skills.is_symlink():
             parser.error(f'profile skills must be a real directory: {skills}')
         if skills.exists():
-            for skill in sorted(skills.iterdir()):
-                if skill.is_symlink() or not skill.is_dir() or not (skill / 'SKILL.md').is_file():
-                    parser.error(f'profile skill requires a directory with SKILL.md: {skill}')
-                links.append((skill, dest / 'skills' / skill.name))
+            if not skills.is_dir():
+                parser.error(f'profile skills must be a real directory: {skills}')
+            for entry in sorted(skills.iterdir()):
+                if entry.is_symlink() or not entry.is_dir():
+                    parser.error(f'profile skill requires a directory with SKILL.md: {entry}')
+                if (entry / 'SKILL.md').is_file():
+                    links.append((entry, dest / 'skills' / entry.name))
+                else:
+                    dest_cat = dest / 'skills' / entry.name
+                    if dest_cat.is_symlink() or (dest_cat.exists() and not dest_cat.is_dir()):
+                        parser.error(f'profile directory conflict: {dest_cat}')
+                    children = sorted(entry.iterdir())
+                    if not children:
+                        parser.error(f'profile skill requires a directory with SKILL.md: {entry}')
+                    for skill in children:
+                        if skill.is_symlink() or not skill.is_dir() or not (skill / 'SKILL.md').is_file():
+                            parser.error(f'profile skill requires a directory with SKILL.md: {skill}')
+                        links.append((skill, dest_cat / skill.name))
     for source, dest in links:
         if dest.is_symlink():
             if dest.resolve() != source.resolve():

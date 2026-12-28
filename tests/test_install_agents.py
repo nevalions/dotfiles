@@ -313,6 +313,58 @@ class UnifiedTests(unittest.TestCase):
         self.assertFalse((self.home / '.gemini/config/plugins').is_symlink())
         self.assertFalse((self.home / '.gemini/antigravity-cli').is_symlink())
 
+    def test_nested_category_skills_and_validation_errors(self):
+        nested_skill = self.profile / 'skills/category-a/nested-one'
+        nested_skill.mkdir(parents=True)
+        (nested_skill / 'SKILL.md').write_text('Nested skill\n')
+        args = ['--tools', 'hermes', '--profiles', 'example', '--target', str(self.home)]
+
+        check_res = self.run_install(*args, '--check')
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+        self.assertFalse(self.home.exists())
+
+        apply_res = self.run_install(*args)
+        self.assertEqual(apply_res.returncode, 0, apply_res.stdout + apply_res.stderr)
+        dest_cat = self.home / '.hermes/profiles/example/skills/category-a'
+        self.assertFalse(dest_cat.is_symlink())
+        self.assertTrue((dest_cat / 'nested-one').is_symlink())
+        self.assertEqual((dest_cat / 'nested-one').resolve(), nested_skill)
+        self.assertEqual((self.home / '.hermes/profiles/example/skills/demo').resolve(), self.profile / 'skills/demo')
+
+        empty_cat = self.profile / 'skills/empty-cat'
+        empty_cat.mkdir()
+        res_empty = self.run_install(*args, '--check')
+        self.assertNotEqual(res_empty.returncode, 0)
+        empty_cat.rmdir()
+
+        bad_child = self.profile / 'skills/category-a/bad-child'
+        bad_child.mkdir()
+        res_bad = self.run_install(*args, '--check')
+        self.assertNotEqual(res_bad.returncode, 0)
+        bad_child.rmdir()
+
+        conflict_target = self.base / 'conflict-home'
+        conflict_cat = conflict_target / '.hermes/profiles/example/skills/category-a'
+        conflict_cat.parent.mkdir(parents=True)
+        conflict_cat.symlink_to(self.base / 'elsewhere', target_is_directory=True)
+        res_conflict = self.run_install('--tools', 'hermes', '--profiles', 'example', '--target', str(conflict_target), '--check')
+        self.assertNotEqual(res_conflict.returncode, 0)
+
+    def test_real_nested_hermes_profiles_check(self):
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as tmp:
+            target = Path(tmp) / 'home'
+            env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
+            res = subprocess.run(
+                [sys.executable, str(ROOT / 'install-agents.py'), '--tools', 'hermes', '--profiles', 'skill-creator', 'wiki-skill', '--target', str(target), '--check'],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('skills/autonomous-ai-agents/', res.stdout)
+            self.assertIn('skills/note-taking/', res.stdout)
+            self.assertFalse(target.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

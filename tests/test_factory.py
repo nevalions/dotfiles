@@ -10586,6 +10586,27 @@ class TestSkillTier1StaticFalsePositives(unittest.TestCase):
             )
             self.assertIn("machine_absolute_path", [f["code"] for f in res_mixed["findings"]])
 
+    def test_example_placeholder_helper_filenames_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = self._run_static(
+                root,
+                "### Multi-Language Dilution\n"
+                "example-js.js, example-py.py, example-go.go\n"
+                "Also example.py and example_tool.sh are placeholders.\n",
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["findings"], [])
+
+            res_real = self._run_static(
+                root,
+                "Run nonexistent_helper.py or watcher.py or skills.sh directly.\n",
+                name="fixture-real-helpers",
+            )
+            self.assertEqual(res_real["verdict"], "fail")
+            details = [f["detail"] for f in res_real["findings"] if f["code"] == "missing_helper"]
+            self.assertEqual(len(details), 3)
+
 
 class TestSkillInventoryBuiltinVariants(unittest.TestCase):
     def _write_builtin(self, builtin_root: Path, dirname: str, name: str, body: str) -> Path:
@@ -18315,6 +18336,7 @@ class TestStartupBlockedRecovery(unittest.TestCase):
                     side_effect=lambda p, **k: bool(pane_states[p]["ready"]),
                 ),
                 mock.patch.object(ctl, "_publish_sidebar_stats", return_value=None),
+                mock.patch.object(ctl, "_current_agy_version", return_value="1.6.4"),
                 mock.patch.object(time, "sleep", side_effect=lambda s: sleep_calls.append(s)),
             ):
                 rotated_lane, ready = ctl._ensure_pane_bootstrap_ready_for_prompt(lane, "build")

@@ -78,14 +78,16 @@ setup; choose the package matching the desktop instead of applying both.
 | **Atuin** | Shell history management | `atuin/` |
 | **Tmuxinator** | Project templating system | `tmuxinator/` |
 | **Herdr** | Terminal workspace manager for AI coding agents, with declarative project layouts, `agent-detection/agy.toml` override, and `$factory_*` sidebar tokens | `herdr/` |
-| **Herdr App** | Native `herdr-app` desktop config (`settings.json`, `Ctrl+A` prefix `keys.json`, Catppuccin Mocha theme, `spaces-plus` mod, `factory-hq` visual HQ mod on `Ctrl+A f` / palette, `main-plus` layout), stowed with `--no-folding` | `herdr-app/` |
-| **Factory** | Workday Herdr Agent Factory (`factory-ctl` 2x2 HQ, `deliver-pr` Forgejo PR CI/merge workflow, post-merge `release` watcher + `kube-lvl47` deploy trigger & rollout verifier, `[5] Releases` HQ TUI tab, `hq-snapshot` JSON feed for the herdr-app `factory-hq` mod, stats/graphs/experiments/advisor, role prompts, and `jevgate` router); apply with `stow --no-folding factory` | `factory/` |
+| **Herdr App** | Native `herdr-app` desktop config (`settings.json`, `Ctrl+A` prefix `keys.json`, Catppuccin Mocha theme, `agents-plus`, `spaces-plus`, `factory-hq` (`Ctrl+A f` / palette), `factory-decisions` (`Ctrl+A d`), `factory-deployments` (`Ctrl+A r`), `toast-plus`, `main-plus` layout), stowed with `--no-folding` | `herdr-app/` |
+| **Factory** | Workday Herdr Agent Factory (`factory-ctl` 2x2 HQ, `[0] Dash` default through `[6] Skills` HQ TUI tabs, `fleet`, `proactive`, `kube-watch`, `agy-watch`/`agy-smoke`, `thinker-watch`, `deliver-pr` Forgejo PR CI/merge workflow, post-merge `release` watcher + `kube-lvl47` deploy trigger & rollout verifier, `wiki` hub/queue, `hq-snapshot` JSON feed for the herdr-app `factory-hq` mod, stats/graphs/experiments/advisor, role prompts, and `jevgate` router); apply with `stow -R --no-folding factory` | `factory/` |
 | **Claude skills** | Agent skills stowed into `~/.claude/skills/` | `claude-skills/` |
 | **Claude mods** | Claude Code mods (status line under the prompt: dir, model, context, 5h/7d usage, peak hours), loaded in place — not stowed | `claude-mods/` |
-| **Antigravity CLI** | Antigravity CLI (`agy`) status line, `osc7577.py`, `agy_proxy.py`, and global `honcho`/`workflow` plugins (mandatory subagents + user-out-of-loop closeout); [installation](agy/README.md) | `agy/` |
+| **Antigravity CLI** | Antigravity CLI (`agy`) status line, `osc7577.py`, `agy_proxy.py`, and global `honcho`/`workflow` plugins (mandatory subagents + user-out-of-loop closeout); apply with `stow -R --no-folding agy`; [installation](agy/README.md) | `agy/` |
 | **Codex** | Codex instructions, agents and MCP defaults; [installation](codex/README.md) | `codex/` |
-| **Codex skills** | Adapted task workflows and skills at `~/.agents/skills/` | `codex-skills/` |
-| **Kimi Code** | Kimi Code CLI global instructions at `~/.kimi-code/AGENTS.md`; [installation](kimi/README.md) | `kimi/` |
+| **Codex skills** | Adapted task workflows and skills symlinked into `~/.agents/skills/` | `codex-skills/` |
+| **Kimi Code** | Kimi Code CLI global instructions symlinked to `~/.kimi-code/AGENTS.md`; [installation](kimi/README.md) | `kimi/` |
+| **Pi** | Pi coding agent config, extensions, launchers, team docs, Honcho CLI, and skills at `~/.pi/agent/`; apply with `stow -R --no-folding pi` | `pi/` |
+| **rbw** | Bitwarden CLI (`rbw`) config; apply with `stow -R --no-folding rbw` | `rbw/` |
 | **Hermes** | Hermes Agent identity, portable settings, skills and local plugins at `~/.hermes`; [installation](hermes/README.md) | `hermes/` |
 | **Git** | Global git ignore (`.claude/worktrees/`, `settings.local.json`) | `git/` |
 
@@ -120,7 +122,11 @@ repos, so the tool has to exist first or the config has nothing to drive:
 ```
 dotfiles/
 ├── README.md          # This file
+├── AGENTS.md          # Repository agent instructions
+├── AGENT-INSTALL.md   # Agent harness installation guide
 ├── CLAUDE.md          # AI assistant guidance
+├── install-agents.py  # Unified agent dotfiles installer
+├── validate.py        # Local validation runner
 ├── .git/              # Git configuration
 ├── zshrc/             # Zsh shell configuration
 ├── nvim/              # Neovim configuration
@@ -129,12 +135,25 @@ dotfiles/
 ├── kitty/             # Terminal emulator config
 ├── p10k/              # Powerlevel10k prompt config
 ├── tmuxinator/        # Project templates
+├── agy/               # Antigravity CLI config and global plugins
+├── codex/             # Codex instructions, agents, MCP defaults
+├── codex-skills/      # Shared Codex/agent skills (~/.agents/skills)
+├── factory/           # Workday Herdr Agent Factory (factory-ctl)
 ├── herdr/             # AI agent workspace manager
+├── herdr-app/         # Native herdr-app desktop config and mods
 ├── hermes/            # Hermes Agent identity, settings, skills
+├── kimi/              # Kimi Code global instructions
+├── openclaude/        # Claude Code config
+├── claude-mods/       # Claude Code mods (loaded in place)
 ├── claude-skills/     # Claude Code agent skills
+├── pi/                # Pi coding agent config, extensions, skills
+├── rbw/               # Bitwarden CLI (rbw) config
+├── git/               # Global git ignore
 ├── k9s/               # Kubernetes tool config
 ├── atuin/             # Shell history tool
 ├── bat/               # Bat configuration
+├── docs/              # Reference documentation
+├── tests/             # Python and Node test suites
 └── [other tools]/     # Additional application configs
 ```
 
@@ -188,10 +207,11 @@ reloading services. Run a subset with `python3 validate.py stow herdr`.
 
 | Check | Requires | Validates |
 |-------|----------|-----------|
-| `stow` | GNU Stow | Dry-runs `openclaude`, `claude-skills`, `git`, and `zshrc` together against a temporary target. This does not check for conflicts in your home directory. |
+| `stow` | GNU Stow | Dry-runs folding packages (`openclaude`, `claude-skills`, `codex-skills`, `git`, `kimi`, `zshrc`) and `--no-folding` packages (`agy`, `factory`, `herdr-app`, `pi`, `rbw`) against a temporary target. This does not check for conflicts in your home directory. |
 | `lua` | StyLua | Checks Lua formatting in the checkout. |
 | `claude` | Claude Code | Validates each Claude mod and runs its tests. |
 | `herdr` | Herdr | Checks the checkout’s `herdr/.config/herdr/config.toml`, not the installed config. |
+| `skills` | Python 3 | Validates `codex-skills/.agents/skills/` and `claude-skills/.claude/skills/` symlinks and runs Tier 1 static checks (`lib.skills_eval.run_tier1_static`). |
 
 Missing tools and failed checks produce a nonzero exit status; other requested
 checks still run. This repository intentionally has no CI.

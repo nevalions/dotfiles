@@ -750,6 +750,96 @@ class TestSystemdUnitsAndCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["removed"], "weekly-docs")
 
+    def test_legacy_flash_note_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "schedules.json"
+            state_path = root / "schedules-state.json"
+            legacy_note = "Weekly audit delegates collection (flash / flash_lite) and preserves report."
+            unrelated_note = "Keep this custom note untouched."
+            raw_payload = {
+                "schema_version": 1,
+                "enabled": True,
+                "schedules": [
+                    {
+                        "id": "weekly-factory-audit",
+                        "enabled": True,
+                        "cron": "0 8 * * 1",
+                        "tz": "UTC",
+                        "repo": str(DOTFILES_ROOT),
+                        "title": "Weekly audit {iso_week}",
+                        "body": "Run audit",
+                        "note": legacy_note,
+                        "mode": "local-only",
+                        "lanes": 2,
+                        "priority": 2,
+                        "labels": ["audit"],
+                        "target_machine": "",
+                        "skip_if_active": True,
+                        "created_at": _utc_ts(2026, 12, 20),
+                    },
+                    {
+                        "id": "other-job",
+                        "enabled": True,
+                        "cron": "0 9 * * 2",
+                        "tz": "UTC",
+                        "repo": str(DOTFILES_ROOT),
+                        "title": "Other {iso_week}",
+                        "body": "",
+                        "note": unrelated_note,
+                        "mode": "local-only",
+                        "lanes": 2,
+                        "priority": 2,
+                        "labels": [],
+                        "target_machine": "",
+                        "skip_if_active": True,
+                        "created_at": _utc_ts(2026, 12, 20),
+                    },
+                ],
+            }
+            cfg_path.write_text(json.dumps(raw_payload, indent=2) + "\n", encoding="utf-8")
+
+            loaded = load_schedules_config(config_path=cfg_path)
+            migrated_note = loaded.schedules[0].note
+            self.assertIn("'Gemini Helium (Medium)' / 'Gemini Helium (Low)'", migrated_note)
+            self.assertNotIn("flash", migrated_note.lower())
+            self.assertNotIn("hydrogen", migrated_note.lower())
+            self.assertEqual(loaded.schedules[1].note, unrelated_note)
+            disk_after_load = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_load["schedules"][0]["note"], legacy_note)
+
+            dry_res = tick_schedules(
+                config_path=cfg_path,
+                state_path=state_path,
+                dry_run=True,
+                now_ts=_utc_ts(2026, 12, 21, 7, 0),
+                spawn_fn=lambda *_a: {"ok": True},
+            )
+            self.assertTrue(dry_res["ok"])
+            disk_after_dry = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_dry["schedules"][0]["note"], legacy_note)
+
+            tick_res = tick_schedules(
+                config_path=cfg_path,
+                state_path=state_path,
+                dry_run=False,
+                now_ts=_utc_ts(2026, 12, 21, 7, 0),
+                spawn_fn=lambda *_a: {"ok": True},
+            )
+            self.assertTrue(tick_res["ok"])
+            disk_after_tick = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_tick["schedules"][0]["note"], migrated_note)
+            self.assertEqual(disk_after_tick["schedules"][1]["note"], unrelated_note)
+
+            cfg_path.write_text(json.dumps(raw_payload, indent=2) + "\n", encoding="utf-8")
+            path, created, init_cfg = init_schedules_config(config_path=cfg_path)
+            self.assertEqual(path, cfg_path)
+            self.assertFalse(created)
+            self.assertEqual(init_cfg.schedules[0].note, migrated_note)
+            disk_after_init = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_init["schedules"][0]["note"], migrated_note)
+            self.assertEqual(disk_after_init["schedules"][1]["note"], unrelated_note)
+
 
 if __name__ == "__main__":
     unittest.main()

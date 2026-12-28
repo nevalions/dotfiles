@@ -1794,6 +1794,172 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(len(created_calls), 2)
             self.assertEqual(r_unrec["beads_created"][0]["unrecovered_count"], 1)
 
+    def test_run_agy_smoke_and_watcher_record_token_usage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-tokens-") as td:
+            root = Path(td)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            attempts = [0]
+
+            def runner(cmd, **kwargs):
+                args = list(cmd)
+                if "--version" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout="1.6.0\n", stderr="")
+                if "--help" in args:
+                    return subprocess.CompletedProcess(args, 0, stdout=SAMPLE_AGY_HELP, stderr="")
+                if len(args) >= 2 and args[1] == "models":
+                    return subprocess.CompletedProcess(args, 0, stdout=SAMPLE_MODELS_STDOUT, stderr="")
+                if "--print" in args:
+                    attempts[0] += 1
+                    if "--log-file" in args:
+                        log_path = Path(args[args.index("--log-file") + 1])
+                        log_path.write_text(
+                            f"I1218 19:00:00.000 1 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label=\"Gemini Helium (Low)\"\n"
+                            f"I1218 19:00:01.000 1 experiment_manager.go:94] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n",
+                            encoding="utf-8",
+                        )
+                    cwd = Path(kwargs.get("cwd") or ".")
+                    hooks_file = cwd / ".agents" / "hooks.json"
+                    if hooks_file.is_file():
+                        hooks_doc = json.loads(hooks_file.read_text(encoding="utf-8"))
+                        hook_cmd = hooks_doc["agy-smoke-hook"]["PreInvocation"][0]["command"]
+                        subprocess.run(
+                            hook_cmd,
+                            shell=True,
+                            input=json.dumps({"invocationNum": 0, "conversationId": f"smoke-tok-{attempts[0]}"}),
+                            text=True,
+                            capture_output=True,
+                            check=True,
+                        )
+                    if attempts[0] == 1:
+                        stream = "\n".join(
+                            [
+                                json.dumps({"event": "init", "conversation_id": "smoke-tok-1", "init": {"model": "gemini-helium-low"}}),
+                                json.dumps({"event": "result", "result": {"status": "ERROR", "usage": {"input_tokens": 11, "output_tokens": 3}}}),
+                            ]
+                        )
+                        return subprocess.CompletedProcess(args, 1, stdout=stream + "\n", stderr="tls handshake timeout")
+                    stream = "\n".join(
+                        [
+                            json.dumps({"event": "init", "conversation_id": "smoke-tok-2", "init": {"model": "gemini-helium-low"}}),
+                            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "OK"}}),
+                            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK\n", "usage": {"input_tokens": 20, "cache_read_tokens": 5, "output_tokens": 7, "reasoning_tokens": 2}}}),
+                        ]
+                    )
+                    return subprocess.CompletedProcess(args, 0, stdout=stream + "\n", stderr="")
+                raise AssertionError(f"Unexpected cmd: {args}")
+
+            res = aw_mod.run_agy_smoke(
+                agy_bin="agy",
+                model="gemini-helium-low",
+                host_name="bay-claw",
+                dotfiles_repo=REPO_ROOT,
+                which_fn=lambda _n: "/usr/bin/agy",
+                run_fn=runner,
+                ledger=ledger,
+            )
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["checks"]["print_stream_and_hook"]["usage"]["input_tokens"], 20)
+            self.assertEqual(res["checks"]["print_stream_and_hook"]["api_calls"], 1)
+            rows = ledger.list_token_usage(scope="agy_smoke")
+            self.assertEqual(len(rows), 2)
+            by_sid = {r.session_id: r for r in rows}
+            self.assertEqual(by_sid["smoke-tok-1"].input_tokens, 11)
+            self.assertEqual(by_sid["smoke-tok-1"].role, "agy_smoke")
+            self.assertEqual(by_sid["smoke-tok-1"].source, "agy_stream_json")
+            self.assertEqual(by_sid["smoke-tok-2"].input_tokens, 20)
+            self.assertEqual(by_sid["smoke-tok-2"].cache_read_tokens, 5)
+            self.assertEqual(by_sid["smoke-tok-2"].output_tokens, 7)
+            self.assertEqual(by_sid["smoke-tok-2"].reasoning_tokens, 2)
+
+            ro_ledger = FactoryLedger(db_path=root / "state.db", read_only=True)
+            self.assertFalse(
+                aw_mod._record_agy_smoke_token_usage(
+                    ro_ledger,
+                    model="gemini-helium-low",
+                    host="bay-claw",
+                    parsed_stream={"conversation_id": "ro-1", "usage": {"input_tokens": 5}},
+                )
+            )
+            self.assertFalse(
+                aw_mod._record_agy_smoke_token_usage(
+                    ledger,
+                    model="gemini-helium-low",
+                    host="bay-claw",
+                    parsed_stream={"conversation_id": "zero-1", "usage": {"input_tokens": 0, "output_tokens": 0}},
+                )
+            )
+
+            repo = root / "dotfiles"
+            repo.mkdir()
+            now_val = [1_700_000_000.0]
+
+            def fake_local_smoke_no_ledger(*, model, timeout_s, skip_network, host_name, dotfiles_repo):
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "host": host_name,
+                    "version": "1.6.0",
+                    "summary": "ok",
+                    "checks": {
+                        "print_stream_and_hook": {
+                            "status": "ok",
+                            "model": model,
+                            "conversation_id": "fake-local-1",
+                            "attempts": 1,
+                            "api_calls": 1,
+                            "usage": {"input_tokens": 13, "output_tokens": 4},
+                        }
+                    },
+                    "failed_checks": [],
+                    "warn_checks": [],
+                }
+
+            watcher = aw_mod.AgyWatcher(
+                ledger=ledger,
+                host_name="bay-claw",
+                local_version_fn=lambda: "1.6.0",
+                local_smoke_fn=fake_local_smoke_no_ledger,
+                remote_hosts_fn=lambda: [("archlinux", "1.6.0")],
+                remote_smoke_fn=lambda h: {
+                    "ok": True,
+                    "status": "ok",
+                    "host": h,
+                    "version": "1.6.0",
+                    "summary": "ok",
+                    "checks": {
+                        "print": {
+                            "status": "ok",
+                            "model": "unknown",
+                            "conversation_id": "fake-remote-1",
+                            "attempts": 1,
+                            "api_calls": 1,
+                            "usage": {"input_tokens": 9, "output_tokens": 2},
+                        }
+                    },
+                    "failed_checks": [],
+                    "warn_checks": [],
+                },
+                list_open_beads_fn=lambda _r: ([], None),
+                now_fn=lambda: now_val[0],
+            )
+            cfg = aw_mod.AgyWatchConfig(
+                enabled=True,
+                dotfiles_repo=str(repo),
+                check_upstream=False,
+                check_fleet=True,
+            )
+            watcher.tick(cfg_override=cfg, force=True, dry_run=True)
+            self.assertEqual(len(ledger.list_token_usage(scope="agy_smoke")), 2)
+
+            now_val[0] += 400.0
+            watcher.tick(cfg_override=cfg, force=True, dry_run=False)
+            after_rows = {r.session_id: r for r in ledger.list_token_usage(scope="agy_smoke")}
+            self.assertIn("fake-local-1", after_rows)
+            self.assertIn("fake-remote-1", after_rows)
+            self.assertEqual(after_rows["fake-local-1"].input_tokens, 13)
+            self.assertEqual(after_rows["fake-remote-1"].input_tokens, 9)
+            self.assertEqual(after_rows["fake-remote-1"].model, cfg.smoke_model)
+
 
 if __name__ == "__main__":
     unittest.main()

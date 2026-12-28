@@ -25,6 +25,36 @@ from .ledger import FactoryLedger, LaneRecord
 SCHEMA_VERSION = 1
 SCHEDULE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
+_LEGACY_FLASH_NOTE_RE = re.compile(r"\(\s*flash\s*/\s*flash_lite\s*\)", re.IGNORECASE)
+_MIGRATED_FLASH_NOTE = "('Gemini Helium (Medium)' / 'Gemini Helium (Low)')"
+
+
+def _migrate_legacy_schedule_note(note: str) -> str:
+    if not note:
+        return ""
+    return _LEGACY_FLASH_NOTE_RE.sub(_MIGRATED_FLASH_NOTE, note)
+
+
+def _raw_notes_need_migration(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(loaded, dict):
+        return False
+    raw_items = loaded.get("schedules")
+    if not isinstance(raw_items, list):
+        return False
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            raw_note = str(item.get("note") or "")
+            if raw_note != _migrate_legacy_schedule_note(raw_note):
+                return True
+    return False
+
+
 VALID_SCHEDULE_MODES: tuple[str, ...] = (
     "local-only",
     "squash",
@@ -515,7 +545,7 @@ class ScheduledSpawn:
             repo=str(raw.get("repo") or "").strip(),
             title=str(raw.get("title") or "").strip(),
             body=str(raw.get("body") or ""),
-            note=str(raw.get("note") or ""),
+            note=_migrate_legacy_schedule_note(str(raw.get("note") or "")),
             mode=str(raw.get("mode") or "local-only").strip(),
             lanes=int(raw.get("lanes", 2)) if not isinstance(raw.get("lanes", 2), bool) else -1,
             priority=int(raw.get("priority", 2)) if not isinstance(raw.get("priority", 2), bool) else -1,
@@ -709,7 +739,13 @@ def init_schedules_config(
     """Ensure schedules.json exists without overwriting an existing file."""
     path = Path(config_path).expanduser() if config_path is not None else default_schedules_config_path(env)
     if path.is_file():
+        needs_migration = _raw_notes_need_migration(path)
         cfg = load_schedules_config(config_path=path, env=env)
+        if needs_migration:
+            try:
+                save_schedules_config(cfg, config_path=path, env=env)
+            except OSError:
+                pass
         return (path, False, cfg)
     cfg = SchedulesConfig()
     save_schedules_config(cfg, config_path=path, env=env)
@@ -1040,6 +1076,11 @@ def tick_schedules(
     cfg_path = Path(config_path).expanduser() if config_path is not None else default_schedules_config_path(active_env)
     st_path = Path(state_path).expanduser() if state_path is not None else default_schedules_state_path(active_env)
     cfg = load_schedules_config(config_path=cfg_path, env=active_env)
+    if not dry_run and _raw_notes_need_migration(cfg_path):
+        try:
+            save_schedules_config(cfg, config_path=cfg_path, env=active_env)
+        except OSError:
+            pass
     state = load_schedules_state(state_path=st_path, env=active_env)
 
     if not cfg.enabled and not force_id:

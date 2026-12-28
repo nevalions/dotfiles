@@ -548,6 +548,58 @@ def _is_network_transient_startup_error(rec: AgyStartupErrorRecord) -> bool:
     return False
 
 
+def _record_agy_smoke_token_usage(
+    ledger: FactoryLedger | None,
+    *,
+    model: str,
+    host: str,
+    parsed_stream: Mapping[str, Any],
+    attempt: int = 1,
+) -> bool:
+    if ledger is None or getattr(ledger, "read_only", False):
+        return False
+    usage = parsed_stream.get("usage")
+    if not isinstance(usage, Mapping) or not usage:
+        return False
+    try:
+        input_tokens = int(usage.get("input_tokens") or 0)
+        cache_read_tokens = int(usage.get("cache_read_tokens") or 0)
+        cache_write_tokens = int(usage.get("cache_write_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        reasoning_tokens = int(usage.get("reasoning_tokens") or 0)
+        if not (input_tokens or cache_read_tokens or cache_write_tokens or output_tokens or reasoning_tokens):
+            return False
+        conv_id = str(parsed_stream.get("conversation_id") or "").strip()
+        session_id = conv_id or f"agy_smoke:{host or 'local'}:{int(time.time())}:{attempt}"
+        api_calls = max(1, int(parsed_stream.get("api_calls") or 1))
+        parsed_model = str(parsed_stream.get("model") or "").strip()
+        resolved_model = (
+            parsed_model
+            if parsed_model and parsed_model.lower() != "unknown"
+            else (str(model or "").strip() or "unknown")
+        )
+        ledger.record_token_usage(
+            lane_id="",
+            scope="agy_smoke",
+            runtime="agy",
+            role="agy_smoke",
+            model=resolved_model,
+            session_id=session_id,
+            status="observed",
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            api_calls=api_calls,
+            cost_usd=None,
+            source="agy_stream_json",
+        )
+        return True
+    except Exception:
+        return False
+
+
 def run_agy_smoke(
     *,
     agy_bin: str = "agy",
@@ -558,6 +610,7 @@ def run_agy_smoke(
     dotfiles_repo: Path | None = None,
     which_fn: Callable[[str], str | None] | None = None,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ledger: FactoryLedger | None = None,
 ) -> dict[str, Any]:
     """Run deterministic AGY CLI compatibility checks against an isolated workspace."""
     finder = which_fn or shutil.which
@@ -793,6 +846,14 @@ def run_agy_smoke(
                     last_stdout = proc.stdout or ""
                     last_stderr = proc.stderr or ""
                     parsed = parse_agy_stream_json(last_stdout.splitlines(), {})
+                    if ledger is not None:
+                        _record_agy_smoke_token_usage(
+                            ledger,
+                            model=model,
+                            host=resolved_host,
+                            parsed_stream=parsed,
+                            attempt=attempt,
+                        )
                     warnings = [
                         line.strip()
                         for line in last_stderr.splitlines()
@@ -815,6 +876,8 @@ def run_agy_smoke(
                         "hook_fired": hook_fired,
                         "warnings": warnings[:10],
                         "attempts": attempt,
+                        "usage": parsed.get("usage"),
+                        "api_calls": int(parsed.get("api_calls") or 0),
                     }
                 except subprocess.TimeoutExpired as exc:
                     print_timed_out = True
@@ -1302,13 +1365,23 @@ class AgyWatcher:
 
                 try:
                     if is_local:
-                        smoke = self.local_smoke_fn(
-                            model=cfg.smoke_model,
-                            timeout_s=cfg.smoke_timeout_s,
-                            skip_network=skip_network,
-                            host_name=host,
-                            dotfiles_repo=dotfiles_repo,
-                        )
+                        if self.local_smoke_fn is run_agy_smoke:
+                            smoke = self.local_smoke_fn(
+                                model=cfg.smoke_model,
+                                timeout_s=cfg.smoke_timeout_s,
+                                skip_network=skip_network,
+                                host_name=host,
+                                dotfiles_repo=dotfiles_repo,
+                                ledger=None if dry_run else self.ledger,
+                            )
+                        else:
+                            smoke = self.local_smoke_fn(
+                                model=cfg.smoke_model,
+                                timeout_s=cfg.smoke_timeout_s,
+                                skip_network=skip_network,
+                                host_name=host,
+                                dotfiles_repo=dotfiles_repo,
+                            )
                     elif self.remote_smoke_fn is not None:
                         smoke = self.remote_smoke_fn(host)
                     else:
@@ -1316,6 +1389,19 @@ class AgyWatcher:
                 except Exception as exc:
                     errors.append(f"smoke:{host}:{exc}")
                     continue
+
+                if not dry_run and not (is_local and self.local_smoke_fn is run_agy_smoke):
+                    smoke_checks = smoke.get("checks")
+                    if isinstance(smoke_checks, Mapping):
+                        print_check = smoke_checks.get("print_stream_and_hook") or smoke_checks.get("print")
+                        if isinstance(print_check, Mapping) and print_check.get("usage"):
+                            _record_agy_smoke_token_usage(
+                                self.ledger,
+                                model=cfg.smoke_model,
+                                host=host,
+                                parsed_stream=print_check,
+                                attempt=int(print_check.get("attempts") or 1),
+                            )
 
                 smoke_status = str(smoke.get("status") or "fail")
                 smoke_version = str(smoke.get("version") or version)
