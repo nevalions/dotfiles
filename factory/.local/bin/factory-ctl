@@ -118,6 +118,14 @@ from lib.controller import (  # noqa: E402
     release_watch_lock,
 )
 from lib.dashboard import LANE_FILTER_MODES, LANE_SORT_MODES, summarize_blocked_pane_output  # noqa: E402
+from lib.dispatcher import (  # noqa: E402
+    AutoDispatcher,
+    DispatcherConfig,
+    load_dispatcher_config,
+    save_dispatcher_config,
+    summarize_dispatcher_state,
+    update_dispatcher_config,
+)
 from lib.experiments import assign_experiments, compute_experiment_stats, load_experiments_config  # noqa: E402
 from lib.fleet import (  # noqa: E402
     FleetConfig,
@@ -5955,6 +5963,125 @@ def _parse_cli_bool_str(raw: str | None) -> bool | None:
     raise ValueError(f"Expected boolean value (true/false/on/off), got: {raw!r}")
 
 
+def cmd_dispatcher(args: argparse.Namespace) -> int:
+    action = str(args.dispatcher_cmd)
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    db_path = Path(args.db) if getattr(args, "db", None) else None
+    if action == "init":
+        cur = load_dispatcher_config(cfg_path)
+        updates: dict[str, Any] = {}
+        if getattr(args, "enable", False):
+            updates["enabled"] = True
+        elif getattr(args, "disabled", False):
+            updates["enabled"] = False
+        b_en = _parse_cli_bool_str(getattr(args, "enabled", None))
+        if b_en is not None:
+            updates["enabled"] = b_en
+        if getattr(args, "paused", False):
+            updates["paused"] = True
+        if getattr(args, "max_concurrent_lanes", None) is not None:
+            updates["max_concurrent_lanes"] = max(0, int(args.max_concurrent_lanes))
+        if getattr(args, "poll_interval", None) is not None:
+            updates["poll_interval_s"] = max(0.0, float(args.poll_interval))
+        if getattr(args, "max_attempts", None) is not None:
+            updates["max_attempts"] = max(1, int(args.max_attempts))
+        b_fresh = _parse_cli_bool_str(getattr(args, "require_origin_fresh", None))
+        if b_fresh is not None:
+            updates["require_origin_fresh"] = b_fresh
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_dispatcher_config(updated, cfg_path)
+        print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        return 0
+    if action == "pause":
+        updated = update_dispatcher_config({"paused": True}, config_path=cfg_path)
+        print(json.dumps({"paused": True, "config": updated.to_dict()}, indent=2))
+        return 0
+    if action == "resume":
+        item_key = getattr(args, "item_key", None)
+        if item_key:
+            ledger = FactoryLedger(db_path=db_path)
+            disp = AutoDispatcher(ledger, config_path=cfg_path)
+            resumed = disp.resume_item(str(item_key).strip(), reason="cli_resume")
+            if resumed is None:
+                print(json.dumps({"ok": False, "error": f"dispatch item not found: {item_key}"}))
+                return 1
+            print(json.dumps({"ok": True, "item": resumed.to_dict()}, indent=2))
+            return 0
+        updated = update_dispatcher_config({"paused": False}, config_path=cfg_path)
+        print(json.dumps({"paused": False, "config": updated.to_dict()}, indent=2))
+        return 0
+    ledger = FactoryLedger(db_path=db_path)
+    if action == "status":
+        cfg = load_dispatcher_config(cfg_path)
+        payload = {
+            "config": cfg.to_dict(),
+            "summary": summarize_dispatcher_state(ledger, cfg),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    if action == "list":
+        statuses = [s.strip() for s in str(getattr(args, "status", "") or "").split(",") if s.strip()] or None
+        pipeline_id = getattr(args, "pipeline", None)
+        items = ledger.list_dispatch_items(statuses=statuses, pipeline_id=pipeline_id)
+        pipelines = ledger.list_dispatch_pipelines()
+        print(
+            json.dumps(
+                {
+                    "pipelines": [p.to_dict() for p in pipelines],
+                    "items": [it.to_dict() for it in items],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if action == "enqueue":
+        disp = AutoDispatcher(ledger, config_path=cfg_path)
+        deps = [d.strip() for d in (getattr(args, "depends_on", None) or []) if str(d).strip()]
+        labels = [lb.strip() for lb in (getattr(args, "label", None) or []) if str(lb).strip()]
+        item = disp.enqueue_item(
+            repo=str(args.repo),
+            issue_id=str(args.issue),
+            repo_path=str(args.repo_path or ""),
+            pipeline_id=str(args.pipeline or ""),
+            stage_name=str(args.stage or ""),
+            stage_order=int(args.stage_order or 0),
+            title=str(args.title or ""),
+            labels=labels,
+            depends_on=deps,
+            priority=int(args.priority if args.priority is not None else 2),
+            human_decision_gate=bool(getattr(args, "human_gate", False)),
+            deploy_mode=str(args.deploy_mode or ""),
+            max_attempts=int(args.max_attempts) if getattr(args, "max_attempts", None) is not None else None,
+        )
+        print(json.dumps({"ok": True, "item": item.to_dict()}, indent=2))
+        return 0
+    if action == "requeue":
+        disp = AutoDispatcher(ledger, config_path=cfg_path)
+        updated = disp.requeue_item(
+            str(args.item_key),
+            reset_attempts=not bool(getattr(args, "keep_attempts", False)),
+            reason="cli_requeue",
+        )
+        if updated is None:
+            print(json.dumps({"ok": False, "error": f"dispatch item not found: {args.item_key}"}))
+            return 1
+        print(json.dumps({"ok": True, "item": updated.to_dict()}, indent=2))
+        return 0
+    if action == "tick":
+        ctrl = _make_controller(args)
+        if cfg_path is not None:
+            ctrl._explicit_dispatcher_config = load_dispatcher_config(cfg_path)
+            ctrl.auto_dispatcher._config_path = cfg_path
+            ctrl.auto_dispatcher._explicit_config = ctrl._explicit_dispatcher_config
+        res = ctrl.tick_dispatcher(
+            force=bool(getattr(args, "force", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok", True) else 1
+    return 1
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     action = args.config_cmd
     proactive_path = Path(args.proactive_config).expanduser() if getattr(args, "proactive_config", None) else None
@@ -5967,12 +6094,18 @@ def cmd_config(args: argparse.Namespace) -> int:
     )
     releases_path = Path(args.releases_config).expanduser() if getattr(args, "releases_config", None) else None
     gates_path = Path(args.gates_config).expanduser() if getattr(args, "gates_config", None) else None
+    dispatcher_path = (
+        Path(args.dispatcher_config).expanduser()
+        if getattr(args, "dispatcher_config", None)
+        else (Path(args.config).expanduser() if getattr(args, "config", None) else None)
+    )
 
     if action == "show":
         fleet_cfg = load_fleet_config(config_path=fleet_path)
         pcfg = load_proactive_config(config_path=proactive_path)
         kw_cfg = load_kube_watch_config(config_path=kube_path)
         tw_cfg = load_thinker_watch_config(config_path=thinker_path)
+        dp_cfg = load_dispatcher_config(config_path=dispatcher_path)
         rel_cfg = load_releases_config(config_path=releases_path)
         gates = load_gate_modes(config_path=gates_path)
         db_path = Path(args.db) if getattr(args, "db", None) else None
@@ -6000,6 +6133,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             fleet_cfg=fleet_cfg,
             kube_watch_cfg=kw_cfg,
             thinker_watch_cfg=tw_cfg,
+            dispatcher_cfg=dp_cfg,
             releases_cfg=rel_cfg,
             gates=gates,
             fleet_hosts=fleet_hosts,
@@ -6337,6 +6471,46 @@ def cmd_config(args: argparse.Namespace) -> int:
             print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
         else:
             print(f"updated thinker-watch ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+        return 0
+
+    if action == "dispatcher":
+        cur = load_dispatcher_config(config_path=dispatcher_path)
+        updates = {}
+        for attr, field_name in (
+            ("enabled", "enabled"),
+            ("paused", "paused"),
+            ("require_origin_fresh", "require_origin_fresh"),
+            ("auto_advance_lanes", "auto_advance_lanes"),
+            ("sync_thinker_progress", "sync_thinker_progress"),
+            ("inherit_proactive_disabled_repos", "inherit_proactive_disabled_repos"),
+        ):
+            bval = _parse_cli_bool_str(getattr(args, attr, None))
+            if bval is not None:
+                updates[field_name] = bval
+        for attr, field_name in (
+            ("poll_interval", "poll_interval_s"),
+            ("lease_seconds", "lease_seconds"),
+            ("base_backoff", "base_backoff_s"),
+            ("max_backoff", "max_backoff_s"),
+            ("circuit_cooldown", "circuit_breaker_cooldown_s"),
+        ):
+            fval = getattr(args, attr, None)
+            if fval is not None:
+                updates[field_name] = float(fval)
+        for attr, field_name in (
+            ("max_concurrent_lanes", "max_concurrent_lanes"),
+            ("max_attempts", "max_attempts"),
+            ("circuit_threshold", "circuit_breaker_threshold"),
+        ):
+            ival = getattr(args, attr, None)
+            if ival is not None:
+                updates[field_name] = int(ival)
+        updated = replace(cur, **updates) if updates else cur
+        saved = save_dispatcher_config(updated, config_path=dispatcher_path)
+        if getattr(args, "json", False):
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+        else:
+            print(f"updated dispatcher ({', '.join(sorted(updates.keys())) or 'unchanged'})")
         return 0
 
     if action == "releases":
@@ -7983,6 +8157,77 @@ def build_parser() -> argparse.ArgumentParser:
     p_tw_tk.add_argument("--config", default=None, help="Override path to thinker-watch.json")
     p_tw_tk.set_defaults(func=cmd_thinker_watch)
 
+    p_dp = sub.add_parser("dispatcher", help="Durable SQLite-backed autonomous dispatcher and multi-stage pipeline advancer")
+    dp_sub = p_dp.add_subparsers(dest="dispatcher_cmd", required=True)
+    p_dp_init = dp_sub.add_parser("init", help="Configure ~/.config/factory/dispatcher.json")
+    dp_en_grp = p_dp_init.add_mutually_exclusive_group()
+    dp_en_grp.add_argument("--enable", action="store_true", default=False)
+    dp_en_grp.add_argument("--enabled", default=None)
+    dp_en_grp.add_argument("--disabled", action="store_true", default=False)
+    p_dp_init.add_argument("--paused", action="store_true")
+    p_dp_init.add_argument("--max-concurrent-lanes", type=int, default=None)
+    p_dp_init.add_argument("--poll-interval", type=float, default=None)
+    p_dp_init.add_argument("--max-attempts", type=int, default=None)
+    p_dp_init.add_argument("--require-origin-fresh", default=None)
+    p_dp_init.add_argument("--config", default=None)
+    p_dp_init.add_argument("--json", action="store_true")
+    p_dp_init.set_defaults(func=cmd_dispatcher)
+
+    p_dp_st = dp_sub.add_parser("status", help="Show dispatcher configuration and queue summary")
+    p_dp_st.add_argument("--config", default=None)
+    p_dp_st.add_argument("--json", action="store_true")
+    p_dp_st.set_defaults(func=cmd_dispatcher)
+
+    p_dp_tk = dp_sub.add_parser("tick", help="Run one dispatcher tick now")
+    p_dp_tk.add_argument("--force", action="store_true", default=False)
+    p_dp_tk.add_argument("--dry-run", action="store_true", default=False)
+    p_dp_tk.add_argument("--config", default=None)
+    p_dp_tk.add_argument("--json", action="store_true")
+    p_dp_tk.set_defaults(func=cmd_dispatcher)
+
+    p_dp_pa = dp_sub.add_parser("pause", help="Pause auto-dispatcher ticks")
+    p_dp_pa.add_argument("--config", default=None)
+    p_dp_pa.add_argument("--json", action="store_true")
+    p_dp_pa.set_defaults(func=cmd_dispatcher)
+
+    p_dp_rs = dp_sub.add_parser("resume", help="Resume auto-dispatcher or a paused dispatch item")
+    p_dp_rs.add_argument("item_key", nargs="?", default=None)
+    p_dp_rs.add_argument("--config", default=None)
+    p_dp_rs.add_argument("--json", action="store_true")
+    p_dp_rs.set_defaults(func=cmd_dispatcher)
+
+    p_dp_ls = dp_sub.add_parser("list", help="List tracked pipelines and dispatch items")
+    p_dp_ls.add_argument("--status", default=None)
+    p_dp_ls.add_argument("--pipeline", default=None)
+    p_dp_ls.add_argument("--config", default=None)
+    p_dp_ls.add_argument("--json", action="store_true")
+    p_dp_ls.set_defaults(func=cmd_dispatcher)
+
+    p_dp_enq = dp_sub.add_parser("enqueue", help="Enqueue a bead/stage into dispatch_items")
+    p_dp_enq.add_argument("--repo", required=True)
+    p_dp_enq.add_argument("--issue", required=True)
+    p_dp_enq.add_argument("--repo-path", default="")
+    p_dp_enq.add_argument("--pipeline", default="")
+    p_dp_enq.add_argument("--stage", default="")
+    p_dp_enq.add_argument("--stage-order", type=int, default=0)
+    p_dp_enq.add_argument("--title", default="")
+    p_dp_enq.add_argument("--label", action="append", default=[])
+    p_dp_enq.add_argument("--depends-on", action="append", default=[])
+    p_dp_enq.add_argument("--priority", type=int, default=2)
+    p_dp_enq.add_argument("--human-gate", action="store_true", default=False)
+    p_dp_enq.add_argument("--deploy-mode", choices=("", "auto", "manual"), default="")
+    p_dp_enq.add_argument("--max-attempts", type=int, default=None)
+    p_dp_enq.add_argument("--config", default=None)
+    p_dp_enq.add_argument("--json", action="store_true")
+    p_dp_enq.set_defaults(func=cmd_dispatcher)
+
+    p_dp_rq = dp_sub.add_parser("requeue", help="Requeue a dead-lettered or failed dispatch item")
+    p_dp_rq.add_argument("item_key")
+    p_dp_rq.add_argument("--keep-attempts", action="store_true", default=False)
+    p_dp_rq.add_argument("--config", default=None)
+    p_dp_rq.add_argument("--json", action="store_true")
+    p_dp_rq.set_defaults(func=cmd_dispatcher)
+
     p_sc = sub.add_parser("schedule", help="Manage persistent, reboot-proof scheduled Factory pipeline spawns")
     sc_sub = p_sc.add_subparsers(dest="schedule_cmd", required=True)
 
@@ -8093,6 +8338,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_show.add_argument("--fleet-config", default=None)
     p_cfg_show.add_argument("--kube-config", default=None)
     p_cfg_show.add_argument("--thinker-config", default=None)
+    p_cfg_show.add_argument("--dispatcher-config", default=None)
     p_cfg_show.add_argument("--releases-config", default=None)
     p_cfg_show.add_argument("--gates-config", default=None)
     p_cfg_show.set_defaults(func=cmd_config)
@@ -8194,6 +8440,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_tw.add_argument("--max-thinker-candidates", type=int, default=None)
     p_cfg_tw.add_argument("--json", action="store_true")
     p_cfg_tw.set_defaults(func=cmd_config)
+
+    p_cfg_dp = cfg_sub.add_parser("dispatcher", help="Update dispatcher.json settings (partial patch)")
+    p_cfg_dp.add_argument("--config", default=None)
+    p_cfg_dp.add_argument("--dispatcher-config", default=None)
+    p_cfg_dp.add_argument("--enabled", default=None)
+    p_cfg_dp.add_argument("--paused", default=None)
+    p_cfg_dp.add_argument("--poll-interval", type=float, default=None)
+    p_cfg_dp.add_argument("--max-concurrent-lanes", type=int, default=None)
+    p_cfg_dp.add_argument("--lease-seconds", type=float, default=None)
+    p_cfg_dp.add_argument("--max-attempts", type=int, default=None)
+    p_cfg_dp.add_argument("--base-backoff", type=float, default=None)
+    p_cfg_dp.add_argument("--max-backoff", type=float, default=None)
+    p_cfg_dp.add_argument("--circuit-threshold", type=int, default=None)
+    p_cfg_dp.add_argument("--circuit-cooldown", type=float, default=None)
+    p_cfg_dp.add_argument("--require-origin-fresh", default=None)
+    p_cfg_dp.add_argument("--auto-advance-lanes", default=None)
+    p_cfg_dp.add_argument("--sync-thinker-progress", default=None)
+    p_cfg_dp.add_argument("--inherit-proactive-disabled-repos", default=None)
+    p_cfg_dp.add_argument("--json", action="store_true")
+    p_cfg_dp.set_defaults(func=cmd_config)
 
     p_cfg_rel = cfg_sub.add_parser("releases", help="Update releases.json auto-deploy settings (partial patch)")
     p_cfg_rel.add_argument("--dev", default=None, help="true/false — auto-deploy dev/staging overlays")

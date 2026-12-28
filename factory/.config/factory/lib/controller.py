@@ -36,6 +36,13 @@ from .thinker_watch import (
     ThinkerWatcher,
     load_thinker_watch_config,
 )
+from .dispatcher import (
+    ACTIVE_DISPATCH_STATUSES,
+    AutoDispatcher,
+    DispatcherConfig,
+    PAUSED_DISPATCH_STATUSES,
+    load_dispatcher_config,
+)
 from .artifacts import (
     FACTORY_DIR_NAME,
     assess_honcho_closeout,
@@ -2182,6 +2189,8 @@ class FactoryController:
         jev_watcher: JevWatcher | None = None,
         thinker_watch_config: ThinkerWatchConfig | None = None,
         thinker_watcher: ThinkerWatcher | None = None,
+        dispatcher_config: DispatcherConfig | None = None,
+        auto_dispatcher: AutoDispatcher | None = None,
         flash_router: FlashRouter | None = None,
         async_slow_watchers: bool = False,
     ) -> None:
@@ -2245,6 +2254,37 @@ class FactoryController:
             fleet_snapshots_fn=self._get_fleet_snapshots_for_thinker,
         )
         self._thinker_watch_thread: threading.Thread | None = None
+        self._explicit_dispatcher_config = dispatcher_config
+        self.dispatcher_config = dispatcher_config or load_dispatcher_config()
+        self.auto_dispatcher = auto_dispatcher or AutoDispatcher(
+            self.ledger,
+            config=dispatcher_config,
+            proactive_config=proactive_config,
+            fleet_snapshots_fn=lambda: list(self._fleet_snapshots),
+            resolve_base_fn=_resolve_spawn_base_with_retry,
+            spawn_fn=lambda repo_root, issue_id, title="", body="", labels=(): self.spawn(
+                repo_root,
+                issue_id,
+                title=title,
+                body=body,
+                labels=labels,
+                focus=False,
+                attach_herdr_if_reachable=True,
+            ),
+            remote_spawn_fn=self._spawn_remote_for_dispatcher,
+            advance_lane_fn=self.advance_lane,
+            notify_fn=lambda title, body="", sound="error": self.herdr.notification_show(
+                title,
+                body=body,
+                sound=sound,
+            ),
+            thinker_sync_fn=self.thinker_watcher.sync_dispatch_progress,
+            max_host_lanes=self.max_lanes,
+            max_held_lanes=self.max_held_lanes,
+            dry_run=dry_run,
+        )
+        self._dispatcher_thread: threading.Thread | None = None
+        self._dispatcher_last_tick: float = 0.0
         self.async_slow_watchers: bool = bool(async_slow_watchers)
         self._wiki_hub_thread: threading.Thread | None = None
         self._git_freshness_thread: threading.Thread | None = None
@@ -5216,6 +5256,95 @@ class FactoryController:
         t.start()
         return True
 
+    def _spawn_remote_for_dispatcher(
+        self,
+        *,
+        machine: str,
+        repo_path: str,
+        repo: str = "",
+        issue_id: str,
+        title: str = "",
+        body: str = "",
+        labels: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        rem_machine, raw_path = split_machine_key(repo_path)
+        target_machine = (machine or rem_machine or "").strip()
+        eff_path = raw_path or repo_path
+        if not target_machine:
+            raise RuntimeError(f"remote_spawn_missing_machine:{repo}:{issue_id}")
+        if not eff_path:
+            raise RuntimeError(f"remote_spawn_missing_repo_path:{target_machine}:{repo}:{issue_id}")
+        argv = ["spawn", "--repo", eff_path, issue_id, "--no-focus"]
+        if title:
+            argv.extend(["--title", title])
+        if body:
+            argv.extend(["--body", body])
+        return run_remote_factory_json(
+            target_machine,
+            argv,
+            hc_binary=self.herdr.hc_binary,
+            timeout_s=150.0,
+        )
+
+    def tick_dispatcher(
+        self,
+        *,
+        force: bool = False,
+        dry_run: bool | None = None,
+    ) -> dict[str, Any]:
+        cfg = self._explicit_dispatcher_config or load_dispatcher_config()
+        self.dispatcher_config = cfg
+        if not force and (not cfg.enabled or cfg.paused):
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "disabled" if not cfg.enabled else "paused",
+                "spawned": [],
+                "advanced": [],
+                "completed": [],
+                "paused": [],
+                "dead_lettered": [],
+                "recovered": [],
+            }
+        mono_now = time.monotonic()
+        if not force and self._dispatcher_last_tick > 0.0 and (mono_now - self._dispatcher_last_tick) < cfg.poll_interval_s:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "cooldown",
+                "spawned": [],
+                "advanced": [],
+                "completed": [],
+                "paused": [],
+                "dead_lettered": [],
+                "recovered": [],
+            }
+        self._dispatcher_last_tick = mono_now
+        return self.auto_dispatcher.tick(force=force, dry_run=dry_run)
+
+    def _maybe_kick_dispatcher_async(self) -> bool:
+        cfg = self._explicit_dispatcher_config or load_dispatcher_config()
+        if not cfg.enabled or cfg.paused:
+            return False
+        if self._dispatcher_thread is not None and self._dispatcher_thread.is_alive():
+            return False
+        mono_now = time.monotonic()
+        if self._dispatcher_last_tick > 0.0 and (mono_now - self._dispatcher_last_tick) < cfg.poll_interval_s:
+            return False
+
+        def _runner() -> None:
+            try:
+                res = self.tick_dispatcher()
+                if isinstance(res, Mapping) and res.get("ok") is False:
+                    self._record_async_watcher_error("dispatcher", str(res.get("error") or "tick_failed"))
+            except Exception as exc:
+                self._record_async_watcher_error("dispatcher", f"{type(exc).__name__}: {exc}")
+
+        t = threading.Thread(target=_runner, name="factory-auto-dispatcher", daemon=True)
+        self._dispatcher_thread = t
+        t.start()
+        return True
+
     def tick_thinker_watch(
         self,
         *,
@@ -5808,6 +5937,17 @@ class FactoryController:
             except Exception:
                 local_resources = None
 
+        active_dispatch_keys: set[str] = set()
+        if hasattr(self.ledger, "list_dispatch_items"):
+            try:
+                owned_statuses = tuple(ACTIVE_DISPATCH_STATUSES | PAUSED_DISPATCH_STATUSES | {"dead_letter"})
+                for dit in self.ledger.list_dispatch_items(statuses=owned_statuses, limit=1000):
+                    active_dispatch_keys.add(dit.item_key)
+                    if dit.issue_id:
+                        active_dispatch_keys.add(dit.issue_id)
+            except Exception:
+                pass
+
         plan = evaluate_proactive_tick(
             cfg,
             candidates=candidates,
@@ -5829,6 +5969,7 @@ class FactoryController:
             worker_repo_paths=worker_repo_paths,
             open_alerts=open_alerts,
             closed_issues=closed_issues,
+            active_dispatch_keys=active_dispatch_keys,
         )
 
         def _spawn_local(repo_path: str, issue_id: str) -> dict[str, Any]:
@@ -17081,6 +17222,14 @@ class FactoryController:
                         proactive_tick_ran = not bool(tick_res.get("skipped"))
                 except Exception:
                     pass
+            if not self.dry_run and (self._explicit_dispatcher_config or load_dispatcher_config()).enabled:
+                try:
+                    if self.async_slow_watchers:
+                        self._maybe_kick_dispatcher_async()
+                    else:
+                        self.tick_dispatcher()
+                except Exception as exc:
+                    self._record_async_watcher_error("dispatcher", f"{type(exc).__name__}: {exc}")
             if not self.dry_run and not proactive_tick_ran:
                 try:
                     all_lanes_reconcile = list(self.ledger.list_lanes(active_only=False))
@@ -18480,6 +18629,10 @@ class FactoryController:
             lane_id=local_lane.lane_id if local_lane is not None else (norm_lane_id or None),
         )
 
+        matched_issue_id = (
+            ((matched_alert.issue_id or "").strip() if matched_alert is not None else "")
+            or (local_lane.issue_id if local_lane is not None else "")
+        )
         alert_acked = False
         if ack_alert and norm_alert_id:
             rem_alert_machine, raw_alert_id = split_machine_key(norm_alert_id)
@@ -18497,11 +18650,6 @@ class FactoryController:
             count = self.ledger.resolve_alerts(alert_id=norm_alert_id, resolved_by="operator_decision")
             if count > 0:
                 alert_acked = True
-            matched_issue_id = (
-                (matched_alert.issue_id or "").strip()
-                if matched_alert is not None
-                else (local_lane.issue_id if local_lane is not None else "")
-            )
             if matched_issue_id:
                 sib_count = self.ledger.resolve_alerts(issue_id=matched_issue_id, resolved_by="operator_decision")
                 if sib_count > 0:
@@ -18527,6 +18675,29 @@ class FactoryController:
             if matched_alert and matched_alert.dedupe_key:
                 self.ledger.resolve_alerts(dedupe_key=matched_alert.dedupe_key, resolved_by="operator_decision")
                 self.ledger.resolve_proactive_proposals(dedupe_key=matched_alert.dedupe_key, status="dismissed")
+
+        if hasattr(self.ledger, "find_dispatch_item_by_lane"):
+            try:
+                disp_item = None
+                if local_lane is not None:
+                    disp_item = self.ledger.find_dispatch_item_by_lane(local_lane.lane_id)
+                elif norm_lane_id:
+                    disp_item = self.ledger.find_dispatch_item_by_lane(norm_lane_id)
+                if disp_item is None and matched_issue_id:
+                    disp_item = self.ledger.find_dispatch_item_by_issue(matched_issue_id)
+                if disp_item is None and not matched_issue_id and norm_lane_id:
+                    disp_item = self.ledger.find_dispatch_item_by_issue(norm_lane_id)
+                if disp_item is not None and disp_item.status == "paused_human_decision":
+                    self.ledger.update_dispatch_item(
+                        disp_item.item_key,
+                        meta_update={
+                            "human_decision_approved": True,
+                            "human_decision_id": decision_id,
+                            "human_decision_at": time.time(),
+                        },
+                    )
+            except Exception:
+                pass
 
         delivery = "not_requested"
         delivery_detail = ""

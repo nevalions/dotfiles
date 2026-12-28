@@ -1033,6 +1033,7 @@ def build_config_snapshot(
     fleet_cfg: FleetConfig,
     kube_watch_cfg: KubeWatchConfig | None = None,
     thinker_watch_cfg: Any = None,
+    dispatcher_cfg: Any = None,
     releases_cfg: ReleasesConfig | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] = (),
@@ -1168,6 +1169,11 @@ def build_config_snapshot(
         if isinstance(tw_out, dict):
             tw_out = {k: v for k, v in tw_out.items() if "token" not in str(k).lower() or k == "token_configured"}
         out["thinker_watch"] = tw_out
+    if dispatcher_cfg is not None:
+        dp_out = dispatcher_cfg.to_dict() if hasattr(dispatcher_cfg, "to_dict") else dict(dispatcher_cfg)
+        if isinstance(dp_out, dict):
+            dp_out = {k: v for k, v in dp_out.items() if "token" not in str(k).lower()}
+        out["dispatcher"] = dp_out
     return out
 
 
@@ -1237,6 +1243,7 @@ def build_hq_snapshot(
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     proactive_summary: Mapping[str, Any] | None = None,
+    dispatcher_summary: Mapping[str, Any] | None = None,
     config_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
@@ -1482,6 +1489,7 @@ def build_hq_snapshot(
             ),
         },
         "proactive": proactive_out,
+        "dispatcher": _jsonable(dispatcher_summary) if dispatcher_summary is not None else None,
         "autospawn_repos": autospawn_repos,
         "config": _jsonable(config_summary) if config_summary is not None else None,
         "errors": dict(errors or {}),
@@ -1710,6 +1718,14 @@ def collect_hq_snapshot(
         skills_report = _try("skills", lambda: skills_fn(since_ts), None) if skills_fn is not None else None
     proactive_summary = _try("proactive", lambda: proactive_fn(fleet_snaps), None) if proactive_fn is not None else None
     config_summary = _try("config", lambda: config_fn(fleet_snaps, lanes, gates), None) if config_fn is not None else None
+    dispatcher_summary = None
+    if hasattr(ledger, "list_dispatch_items"):
+        try:
+            from .dispatcher import summarize_dispatcher_state
+
+            dispatcher_summary = summarize_dispatcher_state(ledger)
+        except Exception as exc:
+            errors["dispatcher"] = f"{type(exc).__name__}: {exc}"
 
     effective_max_lanes = resolve_fleet_max_lanes(
         max_lanes,
@@ -1736,6 +1752,7 @@ def collect_hq_snapshot(
         gates=gates,
         fleet_hosts=fleet_hosts,
         proactive_summary=proactive_summary,
+        dispatcher_summary=dispatcher_summary,
         config_summary=config_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,

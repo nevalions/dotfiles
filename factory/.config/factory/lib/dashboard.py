@@ -1306,6 +1306,32 @@ def summarize_event(ev: EventRecord) -> tuple[str, str]:
         rid = str(p.get("release_id") or "")
         style = "error" if "fail" in kind else "normal"
         return (f"{kind.replace('release_', 'release ').replace('_', ' ')} {rid}".strip(), style)
+    if kind == "dispatcher_spawned":
+        return (f"dispatch spawned {p.get('issue_id') or ''}".strip()[:48], "header")
+    if kind == "dispatcher_stage_advanced":
+        action = _clean(p.get("action") or "advanced")
+        return (f"dispatch {action}: {p.get('issue_id') or ''}".strip()[:48], "accent")
+    if kind == "dispatcher_pipeline_completed":
+        return (f"pipeline done: {p.get('pipeline_id') or ''}".strip()[:48], "accent")
+    if kind == "dispatcher_paused_human_decision":
+        return (f"dispatch human gate: {p.get('issue_id') or ''}".strip()[:48], "warn")
+    if kind == "dispatcher_paused_manual_deploy":
+        return (f"dispatch manual deploy: {p.get('issue_id') or ''}".strip()[:48], "warn")
+    if kind == "dispatcher_resumed":
+        return (f"dispatch resumed: {p.get('issue_id') or ''}".strip()[:48], "accent")
+    if kind == "dispatcher_lease_recovered":
+        return (f"dispatch lease recovered: {p.get('issue_id') or ''}".strip()[:48], "warn")
+    if kind == "dispatcher_spawn_failed":
+        return (f"dispatch spawn failed: {p.get('issue_id') or ''}".strip()[:48], "warn")
+    if kind == "dispatcher_circuit_opened":
+        return (f"dispatch circuit open: {p.get('issue_id') or ''}".strip()[:48], "error")
+    if kind == "dispatcher_dead_letter":
+        return (f"dispatch dead-letter: {p.get('issue_id') or ''}".strip()[:48], "error")
+    if kind == "dispatcher_tick":
+        return (
+            f"dispatch tick s={p.get('spawned', 0)} a={p.get('advanced', 0)} c={p.get('completed', 0)}"[:48],
+            "muted",
+        )
     return (kind.replace("_", " "), "muted")
 
 

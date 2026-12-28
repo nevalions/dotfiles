@@ -2730,6 +2730,18 @@ class ThinkerWatcher:
             lanes_list = list(lanes)
             releases_list = list(releases)
 
+        dispatch_by_issue: dict[str, Any] = {}
+        dispatch_by_action: dict[str, Any] = {}
+        if hasattr(self.ledger, "list_dispatch_items"):
+            try:
+                for dit in self.ledger.list_dispatch_items(limit=500):
+                    if dit.issue_id:
+                        dispatch_by_issue.setdefault(dit.issue_id, dit)
+                    if dit.action_id:
+                        dispatch_by_action[dit.action_id] = dit
+            except Exception:
+                pass
+
         lanes_by_issue: dict[str, Any] = {}
         lanes_by_id: dict[str, Any] = {}
         for lane in lanes_list:
@@ -2811,7 +2823,47 @@ class ThinkerWatcher:
             heartbeat_due = heartbeat_s > 0 and (last_sync_ts is None or (now - last_sync_ts) >= heartbeat_s)
 
             mapped: dict[str, Any] | None = None
-            if lane is None and release is None:
+            dispatch_item = dispatch_by_action.get(item.action_id) or (
+                dispatch_by_issue.get(item.bead_id) if item.bead_id else None
+            )
+            if dispatch_item is not None and dispatch_item.status in (
+                "paused_human_decision",
+                "paused_manual_deploy",
+                "retry_backoff",
+                "dead_letter",
+            ):
+                d_status_map = {
+                    "paused_human_decision": "blocked",
+                    "paused_manual_deploy": "deploying",
+                    "retry_backoff": "blocked",
+                    "dead_letter": "failed",
+                }
+                d_reason = (
+                    dispatch_item.pause_reason
+                    or dispatch_item.dead_letter_reason
+                    or dispatch_item.last_error
+                    or dispatch_item.status
+                )
+                mapped = {
+                    "impl_status": d_status_map[dispatch_item.status],
+                    "lane_id": dispatch_item.lane_id or (lane.lane_id if lane is not None else None),
+                    "pr_url": None,
+                    "commit_sha": None,
+                    "blocker_reason": d_reason,
+                    "notes": f"dispatcher:{dispatch_item.status} ({d_reason[:220]})",
+                    "detail": {
+                        "dispatcher": {
+                            "item_key": dispatch_item.item_key,
+                            "pipeline_id": dispatch_item.pipeline_id,
+                            "stage_name": dispatch_item.stage_name,
+                            "status": dispatch_item.status,
+                            "attempts": dispatch_item.attempts,
+                            "base_ref": dispatch_item.base_ref,
+                            "base_sha": dispatch_item.base_sha,
+                        }
+                    },
+                }
+            elif lane is None and release is None:
                 # No Factory lane/release yet (or bead closed without a lane).
                 prev_status = str(prev_sync.get("last_impl_status") or "").strip()
                 if not is_forced and prev_status in TERMINAL_BEAD_IMPL_STATUSES:
@@ -2904,6 +2956,7 @@ class ThinkerWatcher:
 
             obs_ts = _next_monotonic_observed_at(now, prev_sync, min_ts=req_ts_map.get(item.action_id))
             try:
+                detail_arg = mapped.get("detail") if isinstance(mapped.get("detail"), Mapping) else None
                 resp = client.report_bead_action_progress(
                     item.action_id,
                     worker_id=worker_id,
@@ -2915,6 +2968,7 @@ class ThinkerWatcher:
                     commit_sha=mapped["commit_sha"] if mapped["commit_sha"] is not None else _UNSET,
                     blocker_reason=blocker_arg,
                     notes=mapped["notes"] if mapped["notes"] is not None else _UNSET,
+                    detail=detail_arg,
                 )
             except ThinkerApiError as exc:
                 if _is_progress_endpoint_unsupported(exc):
@@ -3014,6 +3068,106 @@ class ThinkerWatcher:
                 errors.append(f"sync_ack_error:{action_id}:{exc}")
 
         return synced
+
+    def sync_dispatch_progress(
+        self,
+        *,
+        action_id: str = "",
+        bead_id: str = "",
+        impl_status: str,
+        lane_id: str | None = None,
+        blocker_reason: str | None = None,
+        notes: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if self.ledger is None or getattr(self.ledger, "read_only", False):
+            return {"applied": False, "reason": "ledger_unavailable"}
+        if impl_status not in VALID_BEAD_IMPL_STATUSES:
+            return {"applied": False, "reason": f"invalid_impl_status:{impl_status}"}
+        cfg = load_thinker_watch_config(self.config_path)
+        token = load_thinker_factory_token(env=self._env, env_path=self._env_path)
+        if not token or not cfg.base_url:
+            return {"applied": False, "reason": "thinker_unconfigured"}
+
+        items = self.ledger.list_thinker_watch_items(item_type="bead_action", limit=200)
+        target_item = None
+        for it in items:
+            if action_id and it.action_id == action_id:
+                target_item = it
+                break
+            if bead_id and it.bead_id == bead_id and it.action_id:
+                target_item = it
+        if target_item is None or not target_item.action_id:
+            return {"applied": False, "reason": "bead_action_not_tracked"}
+
+        prev_sync = _read_progress_sync_meta(target_item)
+        if prev_sync.get("stopped") or prev_sync.get("manual_override"):
+            return {
+                "applied": False,
+                "action_id": target_item.action_id,
+                "ignored_reason": str(prev_sync.get("stop_reason") or "stopped"),
+            }
+
+        ref_now = self.now_fn() if now is None else float(now)
+        obs_ts = _next_monotonic_observed_at(ref_now, prev_sync)
+        worker_id = cfg.resolved_worker_id()
+        client = self._explicit_api_client or ThinkerApiClient(cfg.base_url, token)
+        blocker_arg: Any = blocker_reason if blocker_reason is not None else (None if prev_sync.get("has_blocker") else _UNSET)
+        try:
+            resp = client.report_bead_action_progress(
+                target_item.action_id,
+                worker_id=worker_id,
+                impl_status=impl_status,
+                observed_at=obs_ts,
+                bead_id=target_item.bead_id if target_item.bead_id else _UNSET,
+                lane_id=lane_id if lane_id is not None else _UNSET,
+                blocker_reason=blocker_arg,
+                notes=notes if notes is not None else _UNSET,
+                detail=detail,
+            )
+        except ThinkerApiError as exc:
+            return {"applied": False, "action_id": target_item.action_id, "error": str(exc)}
+
+        if _is_manual_override_response(resp):
+            stopped_sync = dict(prev_sync)
+            stopped_sync.update(
+                {
+                    "manual_override": True,
+                    "stopped": True,
+                    "stop_reason": "manual_override_active",
+                    "last_ignored_reason": "manual_override_active",
+                    "last_checked_at": ref_now,
+                }
+            )
+            self._persist_progress_sync(target_item, stopped_sync)
+            return {
+                "applied": False,
+                "action_id": target_item.action_id,
+                "ignored_reason": "manual_override_active",
+            }
+
+        server_synced = _extract_action_last_synced_at(resp) or prev_sync.get("server_last_synced_at")
+        new_sync = dict(prev_sync)
+        new_sync.update(
+            {
+                "last_impl_status": impl_status,
+                "last_pushed_at": obs_ts,
+                "has_blocker": blocker_reason is not None,
+                "last_ignored_reason": "",
+                "manual_override": False,
+            }
+        )
+        if server_synced:
+            new_sync["server_last_synced_at"] = str(server_synced)
+        self._persist_progress_sync(target_item, new_sync)
+        return {
+            "applied": True,
+            "action_id": target_item.action_id,
+            "bead_id": target_item.bead_id,
+            "impl_status": impl_status,
+            "observed_at": _format_utc_iso(obs_ts),
+        }
 
     def _process_bead_action(
         self,

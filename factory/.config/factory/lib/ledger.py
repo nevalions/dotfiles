@@ -489,6 +489,62 @@ CREATE TABLE IF NOT EXISTS portfolio_sync_runs (
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS dispatch_pipelines (
+    pipeline_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    repo TEXT NOT NULL DEFAULT '',
+    repo_path TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'bead',
+    status TEXT NOT NULL DEFAULT 'pending',
+    epic_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    completed_at REAL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS dispatch_items (
+    item_key TEXT PRIMARY KEY,
+    pipeline_id TEXT NOT NULL DEFAULT '',
+    stage_name TEXT NOT NULL DEFAULT '',
+    stage_order INTEGER NOT NULL DEFAULT 0,
+    issue_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    repo_path TEXT NOT NULL DEFAULT '',
+    machine TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'bead',
+    action_id TEXT NOT NULL DEFAULT '',
+    lane_id TEXT NOT NULL DEFAULT '',
+    release_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 2,
+    human_decision_gate INTEGER NOT NULL DEFAULT 0,
+    deploy_mode TEXT NOT NULL DEFAULT '',
+    base_ref TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
+    git_freshness_json TEXT NOT NULL DEFAULT '{}',
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at REAL NOT NULL DEFAULT 0.0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    next_attempt_at REAL NOT NULL DEFAULT 0.0,
+    circuit_open_until REAL NOT NULL DEFAULT 0.0,
+    pause_reason TEXT NOT NULL DEFAULT '',
+    paused_at REAL,
+    last_error TEXT NOT NULL DEFAULT '',
+    dead_letter_reason TEXT NOT NULL DEFAULT '',
+    dead_lettered_at REAL,
+    completed_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_lane_created ON events (lane_id, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events (kind, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_agent_tasks_lane ON agent_tasks (lane_id, started_at, id);
@@ -521,6 +577,12 @@ CREATE INDEX IF NOT EXISTS idx_perm_req_status ON permission_requests (status, r
 CREATE INDEX IF NOT EXISTS idx_perm_req_pane ON permission_requests (pane_id, status);
 CREATE INDEX IF NOT EXISTS idx_perm_req_pattern ON permission_requests (role, repo_name, normalized_pattern);
 CREATE INDEX IF NOT EXISTS idx_portfolio_sync_runs_started ON portfolio_sync_runs (started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dispatch_pipelines_status ON dispatch_pipelines (status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_dispatch_items_status ON dispatch_items (status, next_attempt_at, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_dispatch_items_pipeline ON dispatch_items (pipeline_id, stage_order, created_at);
+CREATE INDEX IF NOT EXISTS idx_dispatch_items_issue ON dispatch_items (issue_id, repo);
+CREATE INDEX IF NOT EXISTS idx_dispatch_items_lane ON dispatch_items (lane_id);
+CREATE INDEX IF NOT EXISTS idx_dispatch_items_lease ON dispatch_items (status, lease_expires_at);
 """
 
 _LANE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -545,6 +607,54 @@ _ALERT_MIGRATIONS: tuple[tuple[str, str], ...] = (
 _WIKI_QUEUE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("error_kind", "TEXT NOT NULL DEFAULT ''"),
     ("next_retry_at", "REAL"),
+)
+
+_DISPATCH_PIPELINE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("repo", "TEXT NOT NULL DEFAULT ''"),
+    ("repo_path", "TEXT NOT NULL DEFAULT ''"),
+    ("source", "TEXT NOT NULL DEFAULT 'bead'"),
+    ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("epic_id", "TEXT NOT NULL DEFAULT ''"),
+    ("completed_at", "REAL"),
+    ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
+_DISPATCH_ITEM_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("pipeline_id", "TEXT NOT NULL DEFAULT ''"),
+    ("stage_name", "TEXT NOT NULL DEFAULT ''"),
+    ("stage_order", "INTEGER NOT NULL DEFAULT 0"),
+    ("repo_path", "TEXT NOT NULL DEFAULT ''"),
+    ("machine", "TEXT NOT NULL DEFAULT ''"),
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("body", "TEXT NOT NULL DEFAULT ''"),
+    ("labels_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("source", "TEXT NOT NULL DEFAULT 'bead'"),
+    ("action_id", "TEXT NOT NULL DEFAULT ''"),
+    ("lane_id", "TEXT NOT NULL DEFAULT ''"),
+    ("release_id", "TEXT NOT NULL DEFAULT ''"),
+    ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+    ("priority", "INTEGER NOT NULL DEFAULT 2"),
+    ("human_decision_gate", "INTEGER NOT NULL DEFAULT 0"),
+    ("deploy_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("base_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("base_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("git_freshness_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("lease_owner", "TEXT NOT NULL DEFAULT ''"),
+    ("lease_expires_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+    ("max_attempts", "INTEGER NOT NULL DEFAULT 3"),
+    ("next_attempt_at", "REAL NOT NULL DEFAULT 0.0"),
+    ("circuit_open_until", "REAL NOT NULL DEFAULT 0.0"),
+    ("pause_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("paused_at", "REAL"),
+    ("last_error", "TEXT NOT NULL DEFAULT ''"),
+    ("dead_letter_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("dead_lettered_at", "REAL"),
+    ("completed_at", "REAL"),
+    ("meta_json", "TEXT NOT NULL DEFAULT '{}'"),
 )
 
 _TRANSIENT_WIKI_ERROR_MARKERS: tuple[str, ...] = (
@@ -1030,6 +1140,122 @@ class PortfolioSyncRun:
             "pr_url": self.pr_url,
             "digest_path": self.digest_path,
             "error": self.error,
+            "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class DispatchPipelineRecord:
+    pipeline_id: str
+    title: str
+    repo: str
+    repo_path: str
+    source: str
+    status: str
+    epic_id: str
+    created_at: float
+    updated_at: float
+    completed_at: float | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pipeline_id": self.pipeline_id,
+            "title": self.title,
+            "repo": self.repo,
+            "repo_path": self.repo_path,
+            "source": self.source,
+            "status": self.status,
+            "epic_id": self.epic_id,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "completed_at": self.completed_at,
+            "meta": self.meta,
+        }
+
+
+@dataclass(frozen=True)
+class DispatchItemRecord:
+    item_key: str
+    pipeline_id: str
+    stage_name: str
+    stage_order: int
+    issue_id: str
+    repo: str
+    repo_path: str
+    machine: str
+    title: str
+    body: str
+    labels: tuple[str, ...]
+    depends_on: tuple[str, ...]
+    source: str
+    action_id: str
+    lane_id: str
+    release_id: str
+    status: str
+    priority: int
+    human_decision_gate: bool
+    deploy_mode: str
+    base_ref: str
+    base_sha: str
+    git_freshness: dict[str, Any]
+    lease_owner: str
+    lease_expires_at: float
+    attempts: int
+    consecutive_failures: int
+    max_attempts: int
+    next_attempt_at: float
+    circuit_open_until: float
+    pause_reason: str
+    paused_at: float | None
+    last_error: str
+    dead_letter_reason: str
+    dead_lettered_at: float | None
+    completed_at: float | None
+    created_at: float
+    updated_at: float
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_key": self.item_key,
+            "pipeline_id": self.pipeline_id,
+            "stage_name": self.stage_name,
+            "stage_order": self.stage_order,
+            "issue_id": self.issue_id,
+            "repo": self.repo,
+            "repo_path": self.repo_path,
+            "machine": self.machine,
+            "title": self.title,
+            "body": self.body,
+            "labels": list(self.labels),
+            "depends_on": list(self.depends_on),
+            "source": self.source,
+            "action_id": self.action_id,
+            "lane_id": self.lane_id,
+            "release_id": self.release_id,
+            "status": self.status,
+            "priority": self.priority,
+            "human_decision_gate": self.human_decision_gate,
+            "deploy_mode": self.deploy_mode,
+            "base_ref": self.base_ref,
+            "base_sha": self.base_sha,
+            "git_freshness": self.git_freshness,
+            "lease_owner": self.lease_owner,
+            "lease_expires_at": self.lease_expires_at,
+            "attempts": self.attempts,
+            "consecutive_failures": self.consecutive_failures,
+            "max_attempts": self.max_attempts,
+            "next_attempt_at": self.next_attempt_at,
+            "circuit_open_until": self.circuit_open_until,
+            "pause_reason": self.pause_reason,
+            "paused_at": self.paused_at,
+            "last_error": self.last_error,
+            "dead_letter_reason": self.dead_letter_reason,
+            "dead_lettered_at": self.dead_lettered_at,
+            "completed_at": self.completed_at,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
             "meta": self.meta,
         }
 
@@ -1818,8 +2044,22 @@ class FactoryLedger:
         for col_name, col_def in _WIKI_QUEUE_MIGRATIONS:
             if col_name not in wiki_cols:
                 conn.execute(f"ALTER TABLE wiki_queue ADD COLUMN {col_name} {col_def}")
+        dp_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(dispatch_pipelines)").fetchall()}
+        for col_name, col_def in _DISPATCH_PIPELINE_MIGRATIONS:
+            if col_name not in dp_cols:
+                conn.execute(f"ALTER TABLE dispatch_pipelines ADD COLUMN {col_name} {col_def}")
+        di_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(dispatch_items)").fetchall()}
+        for col_name, col_def in _DISPATCH_ITEM_MIGRATIONS:
+            if col_name not in di_cols:
+                conn.execute(f"ALTER TABLE dispatch_items ADD COLUMN {col_name} {col_def}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_issue_status ON alerts (issue_id, status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_dedupe_status ON alerts (dedupe_key, status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_pipelines_status ON dispatch_pipelines (status, updated_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_status ON dispatch_items (status, next_attempt_at, priority, created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_pipeline ON dispatch_items (pipeline_id, stage_order, created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_issue ON dispatch_items (issue_id, repo)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_lane ON dispatch_items (lane_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_dispatch_items_lease ON dispatch_items (status, lease_expires_at)")
 
     @staticmethod
     def _parse_json(raw: Any, default: Any) -> Any:
@@ -3313,14 +3553,20 @@ class FactoryLedger:
         eff_machine = (machine or "").strip()
         eff_dedupe = (dedupe_key or "").strip()
         with self._connect() as conn:
-            if source in ("wiki_queue_failed", "git_freshness_fallback") and eff_dedupe:
+            dedupe_first_sources = (
+                "wiki_queue_failed",
+                "git_freshness_fallback",
+                "dispatcher_dead_letter",
+                "dispatcher_human_decision",
+            )
+            if source in dedupe_first_sources and eff_dedupe:
                 existing = conn.execute(
                     "SELECT * FROM alerts WHERE status = 'open' AND dedupe_key = ? ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (eff_dedupe,),
                 ).fetchone()
-            elif lane_id is not None and source not in ("wiki_queue_failed", "git_freshness_fallback"):
+            elif lane_id is not None and source not in dedupe_first_sources:
                 existing = conn.execute(
-                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source NOT IN ('wiki_queue_failed', 'git_freshness_fallback') ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source NOT IN ('wiki_queue_failed', 'git_freshness_fallback', 'dispatcher_dead_letter', 'dispatcher_human_decision') ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (lane_id,),
                 ).fetchone()
             elif eff_dedupe:
@@ -6196,3 +6442,684 @@ def compute_agent_task_stats(
         "by_model": {k: _aggregate_agent_task_group(v) for k, v in sorted(by_model_items.items())},
         "by_role_model": {k: _aggregate_agent_task_group(v) for k, v in sorted(by_rm_items.items())},
     }
+
+
+def _row_to_dispatch_pipeline(row: sqlite3.Row) -> DispatchPipelineRecord:
+    meta_raw = row["meta_json"] if "meta_json" in row.keys() else "{}"
+    try:
+        meta = json.loads(meta_raw) if meta_raw else {}
+        if not isinstance(meta, dict):
+            meta = {}
+    except ValueError:
+        meta = {}
+    completed_raw = row["completed_at"]
+    return DispatchPipelineRecord(
+        pipeline_id=str(row["pipeline_id"]),
+        title=str(row["title"] or ""),
+        repo=str(row["repo"] or ""),
+        repo_path=str(row["repo_path"] or ""),
+        source=str(row["source"] or "bead"),
+        status=str(row["status"] or "pending"),
+        epic_id=str(row["epic_id"] or ""),
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+        completed_at=float(completed_raw) if completed_raw is not None else None,
+        meta=meta,
+    )
+
+
+def _row_to_dispatch_item(row: sqlite3.Row) -> DispatchItemRecord:
+    def _load_list(val: Any) -> tuple[str, ...]:
+        if not val:
+            return ()
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return tuple(str(x) for x in parsed if str(x).strip())
+        except ValueError:
+            pass
+        return ()
+
+    def _load_dict(val: Any) -> dict[str, Any]:
+        if not val:
+            return {}
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+        return {}
+
+    paused_raw = row["paused_at"]
+    dl_raw = row["dead_lettered_at"]
+    comp_raw = row["completed_at"]
+    return DispatchItemRecord(
+        item_key=str(row["item_key"]),
+        pipeline_id=str(row["pipeline_id"] or ""),
+        stage_name=str(row["stage_name"] or ""),
+        stage_order=int(row["stage_order"] or 0),
+        issue_id=str(row["issue_id"]),
+        repo=str(row["repo"]),
+        repo_path=str(row["repo_path"] or ""),
+        machine=str(row["machine"] or ""),
+        title=str(row["title"] or ""),
+        body=str(row["body"] or ""),
+        labels=_load_list(row["labels_json"]),
+        depends_on=_load_list(row["depends_on_json"]),
+        source=str(row["source"] or "bead"),
+        action_id=str(row["action_id"] or ""),
+        lane_id=str(row["lane_id"] or ""),
+        release_id=str(row["release_id"] or ""),
+        status=str(row["status"] or "pending"),
+        priority=int(row["priority"] if row["priority"] is not None else 2),
+        human_decision_gate=bool(row["human_decision_gate"]),
+        deploy_mode=str(row["deploy_mode"] or ""),
+        base_ref=str(row["base_ref"] or ""),
+        base_sha=str(row["base_sha"] or ""),
+        git_freshness=_load_dict(row["git_freshness_json"]),
+        lease_owner=str(row["lease_owner"] or ""),
+        lease_expires_at=float(row["lease_expires_at"] or 0.0),
+        attempts=int(row["attempts"] or 0),
+        consecutive_failures=int(row["consecutive_failures"] or 0),
+        max_attempts=int(row["max_attempts"] if row["max_attempts"] is not None else 3),
+        next_attempt_at=float(row["next_attempt_at"] or 0.0),
+        circuit_open_until=float(row["circuit_open_until"] or 0.0),
+        pause_reason=str(row["pause_reason"] or ""),
+        paused_at=float(paused_raw) if paused_raw is not None else None,
+        last_error=str(row["last_error"] or ""),
+        dead_letter_reason=str(row["dead_letter_reason"] or ""),
+        dead_lettered_at=float(dl_raw) if dl_raw is not None else None,
+        completed_at=float(comp_raw) if comp_raw is not None else None,
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+        meta=_load_dict(row["meta_json"]),
+    )
+
+
+def _attach_dispatch_methods() -> None:
+    def upsert_dispatch_pipeline(
+        self: FactoryLedger,
+        pipeline_id: str,
+        *,
+        title: str = "",
+        repo: str = "",
+        repo_path: str = "",
+        source: str = "bead",
+        status: str = "pending",
+        epic_id: str = "",
+        completed_at: float | None = None,
+        meta: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> DispatchPipelineRecord:
+        pid = str(pipeline_id).strip()
+        if not pid:
+            raise ValueError("pipeline_id must not be empty")
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM dispatch_pipelines WHERE pipeline_id = ?",
+                (pid,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO dispatch_pipelines (
+                        pipeline_id, title, repo, repo_path, source, status,
+                        epic_id, created_at, updated_at, completed_at, meta_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pid,
+                        title,
+                        repo,
+                        repo_path,
+                        source,
+                        status,
+                        epic_id,
+                        ts,
+                        ts,
+                        completed_at,
+                        json.dumps(meta or {}, sort_keys=True),
+                    ),
+                )
+            else:
+                cur_meta: dict[str, Any] = {}
+                try:
+                    loaded = json.loads(existing["meta_json"] or "{}")
+                    if isinstance(loaded, dict):
+                        cur_meta = loaded
+                except ValueError:
+                    cur_meta = {}
+                if meta:
+                    cur_meta.update(meta)
+                conn.execute(
+                    """
+                    UPDATE dispatch_pipelines
+                    SET title = ?, repo = ?, repo_path = ?, source = ?, status = ?,
+                        epic_id = ?, updated_at = ?, completed_at = ?, meta_json = ?
+                    WHERE pipeline_id = ?
+                    """,
+                    (
+                        title or str(existing["title"] or ""),
+                        repo or str(existing["repo"] or ""),
+                        repo_path or str(existing["repo_path"] or ""),
+                        source or str(existing["source"] or "bead"),
+                        status or str(existing["status"] or "pending"),
+                        epic_id or str(existing["epic_id"] or ""),
+                        ts,
+                        completed_at if completed_at is not None else existing["completed_at"],
+                        json.dumps(cur_meta, sort_keys=True),
+                        pid,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM dispatch_pipelines WHERE pipeline_id = ?",
+                (pid,),
+            ).fetchone()
+            assert row is not None
+            return _row_to_dispatch_pipeline(row)
+
+    def get_dispatch_pipeline(self: FactoryLedger, pipeline_id: str) -> DispatchPipelineRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatch_pipelines WHERE pipeline_id = ?",
+                (str(pipeline_id).strip(),),
+            ).fetchone()
+            return _row_to_dispatch_pipeline(row) if row is not None else None
+
+    def list_dispatch_pipelines(
+        self: FactoryLedger,
+        *,
+        statuses: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> list[DispatchPipelineRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if statuses:
+            ph = ", ".join("?" for _ in statuses)
+            clauses.append(f"status IN ({ph})")
+            params.extend(str(s) for s in statuses)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM dispatch_pipelines {where} ORDER BY updated_at DESC, created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [_row_to_dispatch_pipeline(r) for r in rows]
+
+    def upsert_dispatch_item(
+        self: FactoryLedger,
+        item_key: str,
+        *,
+        issue_id: str,
+        repo: str,
+        pipeline_id: str = "",
+        stage_name: str = "",
+        stage_order: int = 0,
+        repo_path: str = "",
+        machine: str = "",
+        title: str = "",
+        body: str = "",
+        labels: Sequence[str] = (),
+        depends_on: Sequence[str] = (),
+        source: str = "bead",
+        action_id: str = "",
+        lane_id: str = "",
+        release_id: str = "",
+        status: str = "pending",
+        priority: int = 2,
+        human_decision_gate: bool = False,
+        deploy_mode: str = "",
+        max_attempts: int = 3,
+        meta: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> DispatchItemRecord:
+        key = str(item_key).strip()
+        if not key:
+            raise ValueError("item_key must not be empty")
+        ts = time.time() if now is None else float(now)
+        labels_list = sorted({str(x).strip() for x in labels if str(x).strip()})
+        deps_list = sorted({str(x).strip() for x in depends_on if str(x).strip()})
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM dispatch_items WHERE item_key = ?",
+                (key,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO dispatch_items (
+                        item_key, pipeline_id, stage_name, stage_order, issue_id, repo, repo_path,
+                        machine, title, body, labels_json, depends_on_json, source, action_id,
+                        lane_id, release_id, status, priority, human_decision_gate, deploy_mode,
+                        max_attempts, created_at, updated_at, meta_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        pipeline_id,
+                        stage_name,
+                        int(stage_order),
+                        issue_id,
+                        repo,
+                        repo_path,
+                        machine,
+                        title,
+                        body,
+                        json.dumps(labels_list, sort_keys=True),
+                        json.dumps(deps_list, sort_keys=True),
+                        source,
+                        action_id,
+                        lane_id,
+                        release_id,
+                        status,
+                        int(priority),
+                        1 if human_decision_gate else 0,
+                        deploy_mode,
+                        max(1, int(max_attempts)),
+                        ts,
+                        ts,
+                        json.dumps(meta or {}, sort_keys=True),
+                    ),
+                )
+            else:
+                cur_meta: dict[str, Any] = {}
+                try:
+                    loaded = json.loads(existing["meta_json"] or "{}")
+                    if isinstance(loaded, dict):
+                        cur_meta = loaded
+                except ValueError:
+                    cur_meta = {}
+                if meta:
+                    cur_meta.update(meta)
+                conn.execute(
+                    """
+                    UPDATE dispatch_items
+                    SET pipeline_id = ?, stage_name = ?, stage_order = ?, repo_path = ?,
+                        machine = ?, title = ?, body = ?, labels_json = ?, depends_on_json = ?,
+                        source = ?, action_id = ?, priority = ?, human_decision_gate = ?,
+                        deploy_mode = ?, updated_at = ?, meta_json = ?
+                    WHERE item_key = ?
+                    """,
+                    (
+                        pipeline_id or str(existing["pipeline_id"] or ""),
+                        stage_name or str(existing["stage_name"] or ""),
+                        int(stage_order) if stage_order else int(existing["stage_order"] or 0),
+                        repo_path or str(existing["repo_path"] or ""),
+                        machine or str(existing["machine"] or ""),
+                        title or str(existing["title"] or ""),
+                        body or str(existing["body"] or ""),
+                        json.dumps(labels_list, sort_keys=True) if labels else existing["labels_json"],
+                        json.dumps(deps_list, sort_keys=True) if depends_on else existing["depends_on_json"],
+                        source or str(existing["source"] or "bead"),
+                        action_id or str(existing["action_id"] or ""),
+                        int(priority),
+                        1 if (human_decision_gate or bool(existing["human_decision_gate"])) else 0,
+                        deploy_mode or str(existing["deploy_mode"] or ""),
+                        ts,
+                        json.dumps(cur_meta, sort_keys=True),
+                        key,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM dispatch_items WHERE item_key = ?", (key,)).fetchone()
+            assert row is not None
+            return _row_to_dispatch_item(row)
+
+    def get_dispatch_item(self: FactoryLedger, item_key: str) -> DispatchItemRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatch_items WHERE item_key = ?",
+                (str(item_key).strip(),),
+            ).fetchone()
+            return _row_to_dispatch_item(row) if row is not None else None
+
+    def find_dispatch_item_by_issue(
+        self: FactoryLedger,
+        issue_id: str,
+        *,
+        repo: str = "",
+    ) -> DispatchItemRecord | None:
+        iid = str(issue_id).strip()
+        if not iid:
+            return None
+        with self._connect() as conn:
+            if repo:
+                row = conn.execute(
+                    "SELECT * FROM dispatch_items WHERE issue_id = ? AND repo = ? ORDER BY updated_at DESC LIMIT 1",
+                    (iid, str(repo).strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM dispatch_items WHERE issue_id = ? ORDER BY updated_at DESC LIMIT 1",
+                    (iid,),
+                ).fetchone()
+            return _row_to_dispatch_item(row) if row is not None else None
+
+    def find_dispatch_item_by_lane(self: FactoryLedger, lane_id: str) -> DispatchItemRecord | None:
+        lid = str(lane_id).strip()
+        if not lid:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatch_items WHERE lane_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (lid,),
+            ).fetchone()
+            return _row_to_dispatch_item(row) if row is not None else None
+
+    def list_dispatch_items(
+        self: FactoryLedger,
+        *,
+        statuses: Sequence[str] | None = None,
+        pipeline_id: str | None = None,
+        repo: str | None = None,
+        limit: int = 500,
+    ) -> list[DispatchItemRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if statuses:
+            ph = ", ".join("?" for _ in statuses)
+            clauses.append(f"status IN ({ph})")
+            params.extend(str(s) for s in statuses)
+        if pipeline_id is not None:
+            clauses.append("pipeline_id = ?")
+            params.append(str(pipeline_id))
+        if repo is not None:
+            clauses.append("repo = ?")
+            params.append(str(repo))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM dispatch_items {where}
+                ORDER BY priority ASC, stage_order ASC, created_at ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [_row_to_dispatch_item(r) for r in rows]
+
+    def update_dispatch_item(
+        self: FactoryLedger,
+        item_key: str,
+        **fields: Any,
+    ) -> DispatchItemRecord | None:
+        allowed = {
+            "pipeline_id",
+            "stage_name",
+            "stage_order",
+            "repo_path",
+            "machine",
+            "title",
+            "body",
+            "labels",
+            "depends_on",
+            "source",
+            "action_id",
+            "lane_id",
+            "release_id",
+            "status",
+            "priority",
+            "human_decision_gate",
+            "deploy_mode",
+            "base_ref",
+            "base_sha",
+            "git_freshness",
+            "lease_owner",
+            "lease_expires_at",
+            "attempts",
+            "consecutive_failures",
+            "max_attempts",
+            "next_attempt_at",
+            "circuit_open_until",
+            "pause_reason",
+            "paused_at",
+            "last_error",
+            "dead_letter_reason",
+            "dead_lettered_at",
+            "completed_at",
+            "updated_at",
+            "meta",
+            "meta_update",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"Unknown dispatch_items fields: {sorted(unknown)}")
+        key = str(item_key).strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM dispatch_items WHERE item_key = ?",
+                (key,),
+            ).fetchone()
+            if existing is None:
+                return None
+            sets: list[str] = []
+            params: list[Any] = []
+            for k, v in fields.items():
+                if k == "labels":
+                    sets.append("labels_json = ?")
+                    params.append(json.dumps(sorted({str(x).strip() for x in v if str(x).strip()}), sort_keys=True))
+                elif k == "depends_on":
+                    sets.append("depends_on_json = ?")
+                    params.append(json.dumps(sorted({str(x).strip() for x in v if str(x).strip()}), sort_keys=True))
+                elif k == "git_freshness":
+                    sets.append("git_freshness_json = ?")
+                    params.append(json.dumps(dict(v or {}), sort_keys=True))
+                elif k == "human_decision_gate":
+                    sets.append("human_decision_gate = ?")
+                    params.append(1 if v else 0)
+                elif k == "meta":
+                    sets.append("meta_json = ?")
+                    params.append(json.dumps(dict(v or {}), sort_keys=True))
+                elif k == "meta_update":
+                    cur_meta: dict[str, Any] = {}
+                    try:
+                        loaded = json.loads(existing["meta_json"] or "{}")
+                        if isinstance(loaded, dict):
+                            cur_meta = loaded
+                    except ValueError:
+                        cur_meta = {}
+                    if isinstance(v, Mapping):
+                        cur_meta.update(v)
+                    sets.append("meta_json = ?")
+                    params.append(json.dumps(cur_meta, sort_keys=True))
+                else:
+                    sets.append(f"{k} = ?")
+                    params.append(v)
+            if "updated_at" not in fields:
+                sets.append("updated_at = ?")
+                params.append(time.time())
+            if sets:
+                params.append(key)
+                conn.execute(
+                    f"UPDATE dispatch_items SET {', '.join(sets)} WHERE item_key = ?",
+                    params,
+                )
+            row = conn.execute("SELECT * FROM dispatch_items WHERE item_key = ?", (key,)).fetchone()
+            return _row_to_dispatch_item(row) if row is not None else None
+
+    def acquire_dispatch_lease(
+        self: FactoryLedger,
+        item_key: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+        now: float | None = None,
+    ) -> DispatchItemRecord | None:
+        key = str(item_key).strip()
+        own = str(owner).strip()
+        if not key or not own:
+            return None
+        ts = time.time() if now is None else float(now)
+        expires = ts + max(1.0, float(lease_seconds))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE dispatch_items
+                SET status = 'leased',
+                    lease_owner = ?,
+                    lease_expires_at = ?,
+                    updated_at = ?
+                WHERE item_key = ?
+                  AND status = 'pending'
+                  AND next_attempt_at <= ?
+                  AND circuit_open_until <= ?
+                  AND (lease_expires_at <= ? OR lease_owner = '')
+                """,
+                (own, expires, ts, key, ts, ts, ts),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM dispatch_items WHERE item_key = ?", (key,)).fetchone()
+            return _row_to_dispatch_item(row) if row is not None else None
+
+    def renew_dispatch_lease(
+        self: FactoryLedger,
+        item_key: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+        now: float | None = None,
+    ) -> bool:
+        key = str(item_key).strip()
+        own = str(owner).strip()
+        ts = time.time() if now is None else float(now)
+        expires = ts + max(1.0, float(lease_seconds))
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE dispatch_items
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE item_key = ? AND status = 'leased' AND lease_owner = ?
+                """,
+                (expires, ts, key, own),
+            )
+            return cur.rowcount == 1
+
+    def release_dispatch_lease(
+        self: FactoryLedger,
+        item_key: str,
+        *,
+        owner: str | None = None,
+        next_status: str = "pending",
+        now: float | None = None,
+    ) -> DispatchItemRecord | None:
+        key = str(item_key).strip()
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            if owner:
+                cur = conn.execute(
+                    """
+                    UPDATE dispatch_items
+                    SET status = ?, lease_owner = '', lease_expires_at = 0.0, updated_at = ?
+                    WHERE item_key = ? AND lease_owner = ?
+                    """,
+                    (next_status, ts, key, str(owner)),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE dispatch_items
+                    SET status = ?, lease_owner = '', lease_expires_at = 0.0, updated_at = ?
+                    WHERE item_key = ?
+                    """,
+                    (next_status, ts, key),
+                )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM dispatch_items WHERE item_key = ?", (key,)).fetchone()
+            return _row_to_dispatch_item(row) if row is not None else None
+
+    def list_expired_dispatch_leases(
+        self: FactoryLedger,
+        *,
+        now: float | None = None,
+    ) -> list[DispatchItemRecord]:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM dispatch_items
+                WHERE status = 'leased' AND lease_expires_at <= ?
+                ORDER BY lease_expires_at ASC, created_at ASC
+                """,
+                (ts,),
+            ).fetchall()
+            return [_row_to_dispatch_item(r) for r in rows]
+
+    def recompute_dispatch_pipeline_state(
+        self: FactoryLedger,
+        pipeline_id: str,
+        *,
+        now: float | None = None,
+    ) -> DispatchPipelineRecord | None:
+        pid = str(pipeline_id).strip()
+        if not pid:
+            return None
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            prow = conn.execute(
+                "SELECT * FROM dispatch_pipelines WHERE pipeline_id = ?",
+                (pid,),
+            ).fetchone()
+            if prow is None:
+                return None
+            irows = conn.execute(
+                "SELECT status FROM dispatch_items WHERE pipeline_id = ?",
+                (pid,),
+            ).fetchall()
+            statuses = [str(r["status"]) for r in irows]
+            completed_at: float | None = None
+            if not statuses:
+                new_status = str(prow["status"] or "pending")
+            elif all(s == "completed" for s in statuses):
+                new_status = "completed"
+                completed_at = float(prow["completed_at"]) if prow["completed_at"] is not None else ts
+            elif all(s in ("completed", "cancelled") for s in statuses):
+                new_status = "completed" if any(s == "completed" for s in statuses) else "cancelled"
+                completed_at = float(prow["completed_at"]) if prow["completed_at"] is not None else ts
+            elif any(s == "dead_letter" for s in statuses):
+                new_status = "dead_letter"
+            elif any(s == "paused_human_decision" for s in statuses):
+                new_status = "paused_human_decision"
+            elif any(s == "paused_manual_deploy" for s in statuses):
+                new_status = "paused_manual_deploy"
+            elif any(s in ("leased", "running") for s in statuses):
+                new_status = "running"
+            else:
+                new_status = "pending"
+            conn.execute(
+                """
+                UPDATE dispatch_pipelines
+                SET status = ?, completed_at = ?, updated_at = ?
+                WHERE pipeline_id = ?
+                """,
+                (new_status, completed_at, ts, pid),
+            )
+            updated = conn.execute(
+                "SELECT * FROM dispatch_pipelines WHERE pipeline_id = ?",
+                (pid,),
+            ).fetchone()
+            return _row_to_dispatch_pipeline(updated) if updated is not None else None
+
+    FactoryLedger.upsert_dispatch_pipeline = upsert_dispatch_pipeline  # type: ignore[attr-defined]
+    FactoryLedger.get_dispatch_pipeline = get_dispatch_pipeline  # type: ignore[attr-defined]
+    FactoryLedger.list_dispatch_pipelines = list_dispatch_pipelines  # type: ignore[attr-defined]
+    FactoryLedger.upsert_dispatch_item = upsert_dispatch_item  # type: ignore[attr-defined]
+    FactoryLedger.get_dispatch_item = get_dispatch_item  # type: ignore[attr-defined]
+    FactoryLedger.find_dispatch_item_by_issue = find_dispatch_item_by_issue  # type: ignore[attr-defined]
+    FactoryLedger.find_dispatch_item_by_lane = find_dispatch_item_by_lane  # type: ignore[attr-defined]
+    FactoryLedger.list_dispatch_items = list_dispatch_items  # type: ignore[attr-defined]
+    FactoryLedger.update_dispatch_item = update_dispatch_item  # type: ignore[attr-defined]
+    FactoryLedger.acquire_dispatch_lease = acquire_dispatch_lease  # type: ignore[attr-defined]
+    FactoryLedger.renew_dispatch_lease = renew_dispatch_lease  # type: ignore[attr-defined]
+    FactoryLedger.release_dispatch_lease = release_dispatch_lease  # type: ignore[attr-defined]
+    FactoryLedger.list_expired_dispatch_leases = list_expired_dispatch_leases  # type: ignore[attr-defined]
+    FactoryLedger.recompute_dispatch_pipeline_state = recompute_dispatch_pipeline_state  # type: ignore[attr-defined]
+
+
+_attach_dispatch_methods()

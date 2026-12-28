@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from .beads import (
     BeadIssue,
@@ -3549,6 +3549,7 @@ def evaluate_proactive_tick(
     open_alerts: Sequence[Any] = (),
     closed_issues: Mapping[str, str] | None = None,
     bead_detail_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
+    active_dispatch_keys: Collection[str] = (),
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
     ref_now = time.time() if now is None else float(now)
@@ -3771,6 +3772,8 @@ def evaluate_proactive_tick(
             continue
         dkey = cand.dedupe_key()
         if dkey in seen_keys:
+            continue
+        if active_dispatch_keys and (dkey in active_dispatch_keys or cand.issue_id in active_dispatch_keys):
             continue
         triage = triage_by_key.get(dkey)
         if (
