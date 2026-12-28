@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-DIND = "forgejo-local-dind-dind-1"
+DIND = os.environ.get("FORGEJO_DIND_CONTAINER", "forgejo-local-ci-dind")
 HOST = ["/usr/bin/docker", "--host=unix:///var/run/docker.sock"]
 INNER = HOST + ["exec", DIND, "docker", "--host=unix:///var/run/docker.sock"]
 
