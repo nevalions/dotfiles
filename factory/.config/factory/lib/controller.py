@@ -269,6 +269,72 @@ _AGY_STARTUP_MODEL_ERROR_RE = re.compile(
 )
 _AGY_ERROR_ID_RE = re.compile(r"Error\s+ID:\s*([A-Za-z0-9._-]+)", re.IGNORECASE)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_HC_WRAPPER_OPEN_RE = re.compile(r"^(?:<hc\b[^>]*>\s*)+", re.IGNORECASE)
+_HC_WRAPPER_CLOSE_RE = re.compile(r"\s*</hc>\s*$", re.IGNORECASE)
+_PROGRAMMATIC_CEO_PROMPT_RE = re.compile(
+    r"^(?:FACTORY_EVENT(?:\s|$|\{)"
+    r"|PROACTIVE_DIGEST(?:\s|$|\{)"
+    r"|Load role instructions from(?:\s|$)"
+    r"|Process these pending factory events(?:\s|$|:)"
+    r"|Continue handling the previous FACTORY_EVENT(?:\s|$))"
+)
+
+
+def _strip_hc_prompt_wrapper(text: str) -> str:
+    cleaned = _ANSI_ESCAPE_RE.sub("", text or "").strip()
+    cleaned = _HC_WRAPPER_OPEN_RE.sub("", cleaned)
+    cleaned = _HC_WRAPPER_CLOSE_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _extract_last_ceo_prompt(raw: str) -> str:
+    cleaned_raw = _ANSI_ESCAPE_RE.sub("", raw or "")
+    lines = cleaned_raw.splitlines()
+    last_prompt = ""
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].lstrip()
+        if stripped.startswith("> "):
+            body = stripped[2:].strip()
+            if body:
+                if body.lower().startswith("<hc"):
+                    candidate = body
+                    j = i + 1
+                    cont_count = 0
+                    while j < n and cont_count < 8:
+                        next_line = lines[j]
+                        next_stripped = next_line.lstrip()
+                        if not next_stripped or next_stripped.startswith("> "):
+                            break
+                        if not next_line.startswith("  "):
+                            break
+                        sep = "" if (">" not in candidate and next_stripped.startswith(">")) else " "
+                        candidate = f"{candidate}{sep}{next_stripped.strip()}"
+                        j += 1
+                        cont_count += 1
+                    if (">" not in candidate or not _strip_hc_prompt_wrapper(candidate)) and j < n:
+                        next_stripped = lines[j].lstrip()
+                        if next_stripped and not next_stripped.startswith("> "):
+                            sep = "" if (">" not in candidate and next_stripped.startswith(">")) else " "
+                            candidate = f"{candidate}{sep}{next_stripped.strip()}"
+                            j += 1
+                    last_prompt = candidate
+                    i = j
+                    continue
+                last_prompt = body
+        i += 1
+    return last_prompt
+
+
+def _is_programmatic_ceo_prompt(raw: str) -> bool:
+    last_prompt = _extract_last_ceo_prompt(raw)
+    if not last_prompt:
+        return False
+    unwrapped = _strip_hc_prompt_wrapper(last_prompt)
+    if not unwrapped:
+        return False
+    return bool(_PROGRAMMATIC_CEO_PROMPT_RE.match(unwrapped))
 _AGY_PANE_ASSISTANT_PROGRESS_RE = re.compile(
     r"^\s*(?:[○▸]\s*Thought\b|●\s+(?:Ran|Read|Explored|Edited|Wrote|Called|Created|Updated|Searched|Agent|Listed|Checked)\b|…\s+\d+\s+more\s+actions\b)",
     re.IGNORECASE,
@@ -2672,23 +2738,7 @@ class FactoryController:
             return False
         if not raw:
             return False
-        last_prompt = ""
-        for line in raw.splitlines():
-            stripped = line.lstrip()
-            if stripped.startswith("> "):
-                body = stripped[2:].strip()
-                if body:
-                    last_prompt = body
-        if not last_prompt:
-            return False
-        return last_prompt.startswith(
-            (
-                "FACTORY_EVENT ",
-                "PROACTIVE_DIGEST ",
-                "Load role instructions from ",
-                "Process these pending factory events",
-            )
-        )
+        return _is_programmatic_ceo_prompt(raw)
 
     def _record_singleton_prompt(self, role: str) -> None:
         norm = str(role or "").strip().lower()

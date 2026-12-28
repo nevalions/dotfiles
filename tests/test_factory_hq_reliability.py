@@ -27,7 +27,9 @@ from lib.artifacts import factory_dir, write_json  # noqa: E402
 from lib.controller import (  # noqa: E402
     FactoryController,
     _excerpt_hash,
+    _is_programmatic_ceo_prompt,
     _normalize_excerpt_for_hash,
+    _strip_hc_prompt_wrapper,
     extract_recommended_option,
     parse_decision_options,
 )
@@ -2115,6 +2117,114 @@ class TestFactoryHqReliabilityAndLatency(unittest.TestCase):
         ctl_watch._handle_ceo_state_transitions("p-ceo", "working")
         open_after_human = {a.alert_id for a in ledger.list_alerts(open_only=True)}
         self.assertEqual(open_after_human, {al_pro.alert_id})
+
+    def test_hc_wrapped_programmatic_ceo_wakes_and_human_replies(self) -> None:
+        self.assertEqual(
+            _strip_hc_prompt_wrapper('\x1b[32m<hc from="t59">FACTORY_EVENT {"event":"DONE"}</hc>\x1b[0m'),
+            'FACTORY_EVENT {"event":"DONE"}',
+        )
+        self.assertEqual(_strip_hc_prompt_wrapper('<hc from="t59"></hc>'), "")
+
+        programmatic_samples = [
+            '> <hc from="t59">FACTORY_EVENT {"event":"BLOCKED","lane_id":"archlinux:kube-1"}</hc>\n',
+            '> <hc from="archlinux:t59">FACTORY_EVENT {"event":"BLOCKED","lane_id":"archlinux:kube-1"\n',
+            '> <hc from="t59">FACTORY_EVENT{"event":"DONE"}</hc>\n',
+            '> \x1b[38;5;114m<hc from="t59">FACTORY_EVENT {"event":"DONE"}</hc>\x1b[0m\n',
+            '> <hc from="archlinux:t59">\n  FACTORY_EVENT {"event":"DONE"}</hc>\n',
+            '> <hc from="archlinux:t59"\n>FACTORY_EVENT {"event":"DONE"}</hc>\n',
+            '> <hc from="t59">FACTORY_EVENT\n',
+            '> <hc from="t59">PROACTIVE_DIGEST {"items":[]}</hc>\n',
+            '> <hc from="t59">PROACTIVE_DIGEST{"items":[]}</hc>\n',
+            '> <hc from="t59">Load role instructions from /home/linroot/dotfiles/factory/.config/factory/prompts/ceo.md</hc>\n',
+            '> <hc from="t59">Process these pending factory events immediately:\n  []</hc>\n',
+            '> <hc from="t59">Continue handling the previous FACTORY_EVENT or pending queue items</hc>\n',
+            '> Please check earlier status\n> <hc from="t59">FACTORY_EVENT {"event":"STALE"}</hc>\n',
+        ]
+        for sample in programmatic_samples:
+            with self.subTest(programmatic=sample):
+                self.assertTrue(_is_programmatic_ceo_prompt(sample))
+
+        human_samples = [
+            "> Please defer decision 2 until tonight\n",
+            '> <hc from="t12">Please defer decision 2 until tonight</hc>\n',
+            "> Please inspect FACTORY_EVENT logs\n",
+            "> FACTORY_EVENT_FOO check\n",
+            '> <hc from="t59"></hc>\n',
+            '> <hc from="t59">FACTORY_EVENT {"event":"BLOCKED"}</hc>\n\nThinking...\n> Please defer decision 2 until tonight\n',
+            "No prompt line at all\n",
+        ]
+        for sample in human_samples:
+            with self.subTest(human=sample):
+                self.assertFalse(_is_programmatic_ceo_prompt(sample))
+
+        class _FakeHerdr:
+            dry_run = False
+            hc_binary = "hc"
+
+            def __init__(self) -> None:
+                self.ceo_read_text = ""
+                self.raise_on_read = False
+
+            def agent_read(self, name: str, lines: int = 30) -> str:
+                if self.raise_on_read:
+                    raise RuntimeError("pane gone")
+                return self.ceo_read_text if name == "ceo" else ""
+
+            def notification_show(self, *_a, **_kw) -> None:
+                pass
+
+            def workspace_report_metadata(self, *_a, **_kw) -> None:
+                pass
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "hc-ceo-reply.db")
+        herdr = _FakeHerdr()
+        ctl = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=False)
+
+        al_ceo, _ = ledger.open_alert("CEO decision", body="Options:\n1) Run\n2) Hold", source="ceo_notify")
+        al_pro, _ = ledger.open_alert("Proactive note", body="Reboot?", source="proactive_notify")
+
+        ctl._handle_ceo_state_transitions("p-ceo", "idle")
+        herdr.ceo_read_text = (
+            '> <hc from="t59">FACTORY_EVENT {"event":"BLOCKED","lane_id":"archlinux:kube-1"}</hc>\n'
+            "\nThinking...\n>\n"
+        )
+        ctl._handle_ceo_state_transitions("p-ceo", "working")
+        open_alerts = {a.alert_id: a for a in ledger.list_alerts(open_only=True)}
+        self.assertEqual(set(open_alerts.keys()), {al_ceo.alert_id, al_pro.alert_id})
+        self.assertFalse(open_alerts[al_ceo.alert_id].resolved_by)
+
+        ctl._handle_ceo_state_transitions("p-ceo", "idle")
+        herdr.ceo_read_text = (
+            '> <hc from="archlinux:t59">\n  FACTORY_EVENT {"event":"DONE","lane_id":"archlinux:kube-2"}</hc>\n'
+            "\nThinking...\n>\n"
+        )
+        ctl._handle_ceo_state_transitions("p-ceo", "working")
+        self.assertEqual(
+            {a.alert_id for a in ledger.list_alerts(open_only=True)},
+            {al_ceo.alert_id, al_pro.alert_id},
+        )
+
+        herdr.raise_on_read = True
+        self.assertFalse(ctl._ceo_last_prompt_is_programmatic())
+        herdr.raise_on_read = False
+        herdr.ceo_read_text = "   \n  "
+        self.assertFalse(ctl._ceo_last_prompt_is_programmatic())
+        ctl_dry = FactoryController(ledger=ledger, herdr=herdr, prompts_dir=PROMPTS_DIR, dry_run=True)
+        herdr.ceo_read_text = '> <hc from="t59">FACTORY_EVENT {"event":"BLOCKED"}</hc>\n'
+        self.assertFalse(ctl_dry._ceo_last_prompt_is_programmatic())
+
+        ctl._handle_ceo_state_transitions("p-ceo", "idle")
+        herdr.ceo_read_text = (
+            '> <hc from="t59">FACTORY_EVENT {"event":"BLOCKED"}</hc>\n\n'
+            "Thinking...\n"
+            '> <hc from="t12">Please defer decision 2 until tonight</hc>\n\n'
+            "Working...\n>\n"
+        )
+        ctl._handle_ceo_state_transitions("p-ceo", "working")
+        self.assertEqual({a.alert_id for a in ledger.list_alerts(open_only=True)}, {al_pro.alert_id})
+        resolved = [a for a in ledger.list_alerts(open_only=False) if a.alert_id == al_ceo.alert_id]
+        self.assertEqual(len(resolved), 1)
+        self.assertEqual(resolved[0].resolved_by, "ceo_reply")
 
     def test_deploy_failed_auto_resumes_transient_ship_and_escalates_exhausted_or_blocked(self) -> None:
         from lib.hq_snapshot import build_pending_decisions
