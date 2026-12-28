@@ -156,6 +156,7 @@ from lib.proactive import (  # noqa: E402
     VALID_MASTER_SPAWN_POLICIES,
     VALID_PROACTIVE_MODES,
     VALID_TRIAGE_VERDICTS,
+    auto_spawn_empty_allowlist_warning,
     build_autospawn_repos,
     canonical_dedupe_key,
     canonical_repo_entry,
@@ -3948,7 +3949,7 @@ def cmd_proactive(args: argparse.Namespace) -> int:
     action = args.proactive_cmd
     cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
     if action == "init":
-        existing = load_proactive_config(config_path=cfg_path)
+        existing = load_proactive_config(config_path=cfg_path, env={})
         mode = args.mode or existing.mode
         if mode not in VALID_PROACTIVE_MODES:
             raise ValueError(f"Unsupported proactive mode: {mode!r}")
@@ -3977,6 +3978,23 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             if getattr(args, "master_allow_repo", None) is not None
             else existing.master_allow_repos
         )
+        if (
+            args.mode == "auto_spawn"
+            and not any(str(r or "").strip() for r in allow_repos)
+            and not bool(getattr(args, "allow_empty_allowlist", False))
+        ):
+            master_count = sum(1 for r in master_allow_repos if str(r or "").strip())
+            master_note = (
+                f" while master_allow_repos ({master_count} repo(s)) still allows Master HQ local fallback"
+                if master_count > 0
+                else " and master_allow_repos is also empty, disabling all worker and Master HQ repos"
+            )
+            raise ValueError(
+                "Refusing to switch proactive mode to auto_spawn with an empty allow_repos list: "
+                f"mode=auto_spawn treats allow_repos as a strict fail-closed allowlist so all worker repos would be disabled{master_note}. "
+                "Pass --allow-repo <repo>, run `factory-ctl proactive repos enable <repo>`, keep mode=propose_and_labeled, "
+                "or pass --allow-empty-allowlist to acknowledge."
+            )
         cfg = ProactiveConfig(
             enabled=not bool(args.disabled),
             paused=bool(args.paused),
@@ -4051,7 +4069,10 @@ def cmd_proactive(args: argparse.Namespace) -> int:
             build_node_rules=tuple(dict(rule) for rule in existing.build_node_rules),
         )
         saved = save_proactive_config(cfg, config_path=cfg_path)
-        print(json.dumps({"saved": str(saved), "config": cfg.to_dict()}, indent=2))
+        warn = auto_spawn_empty_allowlist_warning(cfg)
+        if warn:
+            print(f"WARNING: {warn}", file=sys.stderr)
+        print(json.dumps({"saved": str(saved), "config": cfg.to_dict(), "warnings": [warn] if warn else []}, indent=2))
         return 0
 
     if action in ("pause", "resume"):
@@ -4136,23 +4157,32 @@ def cmd_proactive(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
             rows = build_autospawn_repos(cfg, beads_snapshot=beads_snap, lanes=lanes, releases=releases)
+            warn = auto_spawn_empty_allowlist_warning(cfg)
             payload = {
                 "config": cfg.to_dict(),
                 "repos": rows,
+                "warnings": [warn] if warn else [],
             }
             if getattr(args, "json", False):
                 print(json.dumps(payload, indent=2))
             else:
+                if warn:
+                    print(f"WARNING: {warn}")
                 if not rows:
                     print("No repositories discovered.")
                 else:
                     for row in rows:
                         state_s = "ON " if row["enabled"] else "OFF"
                         rank_s = f"#{row['priority_rank']}" if row["priority_rank"] is not None else " - "
+                        scope_s = ""
+                        if not row["enabled"] and row["master_enabled"]:
+                            scope_s = "  [master only]"
+                        elif row["enabled"] and not row["master_enabled"]:
+                            scope_s = "  [workers only]"
                         print(
                             f"[{state_s}] {rank_s:>3}  {row['repo']:<24}  "
                             f"open={row['open_beads']} (P0={row['p0_beads']})  "
-                            f"lanes={row['active_lanes']}  machines={','.join(row['machines']) or '-'}"
+                            f"lanes={row['active_lanes']}  machines={','.join(row['machines']) or '-'}{scope_s}"
                         )
             return 0
 
@@ -6048,12 +6078,35 @@ def cmd_config(args: argparse.Namespace) -> int:
                 if len(parts) != 2:
                     raise ValueError("--quiet-hours must be START-END or none")
                 updates["quiet_hours"] = (int(parts[0]) % 24, int(parts[1]) % 24)
+        if (
+            updates.get("mode") == "auto_spawn"
+            and not cur.allow_repos
+            and not bool(getattr(args, "allow_empty_allowlist", False))
+        ):
+            master_count = len(cur.master_allow_repos)
+            master_note = (
+                f" while master_allow_repos ({master_count} repo(s)) still allows Master HQ local fallback"
+                if master_count > 0
+                else " and master_allow_repos is also empty, disabling all worker and Master HQ repos"
+            )
+            raise ValueError(
+                "Refusing to switch proactive mode to auto_spawn with an empty allow_repos list: "
+                f"mode=auto_spawn treats allow_repos as a strict fail-closed allowlist so all worker repos would be disabled{master_note}. "
+                "Run `factory-ctl proactive repos enable <repo>`, keep mode=propose_and_labeled, "
+                "or pass --allow-empty-allowlist to acknowledge."
+            )
         updated = replace(cur, **updates) if updates else cur
         saved = save_proactive_config(updated, config_path=proactive_path)
+        warn = auto_spawn_empty_allowlist_warning(updated)
+        if warn:
+            print(f"WARNING: {warn}", file=sys.stderr)
         if getattr(args, "json", False):
-            print(json.dumps({"saved": str(saved), "config": updated.to_dict()}, indent=2))
+            print(json.dumps({"saved": str(saved), "config": updated.to_dict(), "warnings": [warn] if warn else []}, indent=2))
         else:
-            print(f"updated proactive config ({', '.join(sorted(updates.keys())) or 'unchanged'})")
+            summary = f"updated proactive config ({', '.join(sorted(updates.keys())) or 'unchanged'})"
+            if warn:
+                summary = f"{summary} · WARNING: {warn}"
+            print(summary)
         return 0
 
     if action == "fleet":
@@ -7448,6 +7501,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr_init.add_argument("--disabled", action="store_true", help="Initialize disabled")
     p_pr_init.add_argument("--flash-fast-path", dest="flash_fast_path", action="store_true", default=None, help="Enable FlashRouter Renovate/pin-bump fast-path (default: enabled)")
     p_pr_init.add_argument("--no-flash-fast-path", dest="flash_fast_path", action="store_false", help="Disable FlashRouter Renovate/pin-bump fast-path")
+    p_pr_init.add_argument("--allow-empty-allowlist", action="store_true", help="Acknowledge switching to auto_spawn with an empty fail-closed allow_repos list")
     p_pr_init.add_argument("--config", default=None, help="Override path to proactive.json")
     p_pr_init.set_defaults(func=cmd_proactive)
 
@@ -8067,6 +8121,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_pr.add_argument("--min-free-disk", type=float, default=None)
     p_cfg_pr.add_argument("--model", default=None)
     p_cfg_pr.add_argument("--quiet-hours", default=None, help="START-END or none")
+    p_cfg_pr.add_argument("--allow-empty-allowlist", action="store_true", help="Acknowledge switching to auto_spawn with an empty fail-closed allow_repos list")
     p_cfg_pr.add_argument("--json", action="store_true")
     p_cfg_pr.add_argument("--proactive-config", default=None)
     p_cfg_pr.set_defaults(func=cmd_config)

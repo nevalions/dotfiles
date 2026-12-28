@@ -6606,6 +6606,175 @@ class TestProactiveRepoToggleAndPriority(unittest.TestCase):
             _run(["proactive", "repos", "set-priority", "--clear", "--config", str(cfg_path), "--json"])
             self.assertEqual(load_proactive_config(config_path=cfg_path).repo_priority, ())
 
+    def test_auto_spawn_empty_allowlist_warning_and_repos_list(self) -> None:
+        from lib.proactive import (
+            ProactiveConfig,
+            auto_spawn_empty_allowlist_warning,
+            build_autospawn_repos,
+            is_repo_autospawn_enabled,
+            save_proactive_config,
+        )
+
+        cfg_master_only = ProactiveConfig(
+            enabled=True,
+            mode="auto_spawn",
+            allow_repos=(),
+            master_allow_repos=("dotfiles",),
+        )
+        self.assertFalse(is_repo_autospawn_enabled(cfg_master_only, "dotfiles", for_master_local=False))
+        self.assertTrue(is_repo_autospawn_enabled(cfg_master_only, "dotfiles", for_master_local=True))
+        self.assertFalse(is_repo_autospawn_enabled(cfg_master_only, "ansible", for_master_local=False))
+        self.assertFalse(is_repo_autospawn_enabled(cfg_master_only, "ansible", for_master_local=True))
+
+        rows = {r["repo"]: r for r in build_autospawn_repos(cfg_master_only, extra_repos=("ansible",))}
+        self.assertFalse(rows["dotfiles"]["enabled"])
+        self.assertTrue(rows["dotfiles"]["master_enabled"])
+        self.assertFalse(rows["ansible"]["enabled"])
+        self.assertFalse(rows["ansible"]["master_enabled"])
+
+        warn_master = auto_spawn_empty_allowlist_warning(cfg_master_only)
+        self.assertIsNotNone(warn_master)
+        assert warn_master is not None
+        self.assertIn("strict fail-closed allowlist", warn_master)
+        self.assertIn("master_allow_repos (1 repo(s))", warn_master)
+        self.assertIn("propose_and_labeled", warn_master)
+
+        warn_all_off = auto_spawn_empty_allowlist_warning(ProactiveConfig(enabled=True, mode="auto_spawn", allow_repos=()))
+        self.assertIsNotNone(warn_all_off)
+        assert warn_all_off is not None
+        self.assertIn("both empty", warn_all_off)
+
+        self.assertIsNone(auto_spawn_empty_allowlist_warning(ProactiveConfig(enabled=True, mode="auto_spawn", allow_repos=("dotfiles",))))
+        self.assertIsNone(auto_spawn_empty_allowlist_warning(ProactiveConfig(enabled=True, mode="propose_and_labeled", allow_repos=())))
+
+        ctl_mod = _load_factory_ctl_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "proactive.json"
+            db_path = Path(tmp) / "state.db"
+            save_proactive_config(cfg_master_only, config_path=cfg_path)
+
+            out_buf = io.StringIO()
+            args_human = ctl_mod.build_parser().parse_args(
+                ["--db", str(db_path), "proactive", "repos", "list", "--local", "--config", str(cfg_path)]
+            )
+            with mock.patch.object(ctl_mod, "collect_local_beads", return_value={"issues": [{"repo": "ansible", "status": "open", "priority": 2}]}), contextlib.redirect_stdout(out_buf):
+                self.assertEqual(args_human.func(args_human), 0)
+            human_text = out_buf.getvalue()
+            self.assertIn("WARNING:", human_text)
+            self.assertIn("master_allow_repos (1 repo(s))", human_text)
+            self.assertIn("[master only]", human_text)
+
+            json_buf = io.StringIO()
+            args_json = ctl_mod.build_parser().parse_args(
+                ["--db", str(db_path), "proactive", "repos", "list", "--local", "--json", "--config", str(cfg_path)]
+            )
+            with mock.patch.object(ctl_mod, "collect_local_beads", return_value={"issues": [{"repo": "ansible", "status": "open", "priority": 2}]}), contextlib.redirect_stdout(json_buf):
+                self.assertEqual(args_json.func(args_json), 0)
+            payload = json.loads(json_buf.getvalue())
+            self.assertEqual(len(payload["warnings"]), 1)
+            by_repo = {r["repo"]: r for r in payload["repos"]}
+            self.assertFalse(by_repo["dotfiles"]["enabled"])
+            self.assertTrue(by_repo["dotfiles"]["master_enabled"])
+            self.assertFalse(by_repo["ansible"]["enabled"])
+            self.assertFalse(by_repo["ansible"]["master_enabled"])
+
+    def test_auto_spawn_mode_switch_guardrail_cli(self) -> None:
+        from lib.proactive import ProactiveConfig, load_proactive_config, save_proactive_config
+
+        ctl_mod = _load_factory_ctl_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "proactive.json"
+            base_cfg = ProactiveConfig(
+                enabled=True,
+                mode="propose_and_labeled",
+                allow_repos=(),
+                master_allow_repos=("dotfiles",),
+                disabled_repos=("legacy",),
+                repo_priority=("kube-lvl47",),
+                auto_spawn_work=True,
+                worker_auto_lanes={"archlinux": 3},
+                max_auto_lanes=2,
+            )
+            save_proactive_config(base_cfg, config_path=cfg_path)
+            before_raw = cfg_path.read_text(encoding="utf-8")
+
+            def _run(argv: list[str]) -> tuple[str, str]:
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                args = ctl_mod.build_parser().parse_args(argv)
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = args.func(args)
+                self.assertEqual(rc, 0)
+                return out_buf.getvalue(), err_buf.getvalue()
+
+            args_init_block = ctl_mod.build_parser().parse_args(["proactive", "init", "--config", str(cfg_path), "--mode", "auto_spawn"])
+            with self.assertRaisesRegex(ValueError, "empty allow_repos"):
+                args_init_block.func(args_init_block)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), before_raw)
+
+            args_cfg_block = ctl_mod.build_parser().parse_args(["config", "proactive", "--proactive-config", str(cfg_path), "--mode", "auto_spawn"])
+            with self.assertRaisesRegex(ValueError, "empty allow_repos"):
+                args_cfg_block.func(args_cfg_block)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), before_raw)
+
+            out_init_allow, err_init_allow = _run(
+                ["proactive", "init", "--config", str(cfg_path), "--mode", "auto_spawn", "--allow-empty-allowlist"]
+            )
+            self.assertIn("WARNING:", err_init_allow)
+            init_payload = json.loads(out_init_allow)
+            self.assertEqual(len(init_payload["warnings"]), 1)
+            loaded = load_proactive_config(config_path=cfg_path, env={})
+            self.assertEqual(loaded.mode, "auto_spawn")
+            self.assertEqual(loaded.master_allow_repos, ("dotfiles",))
+            self.assertEqual(loaded.disabled_repos, ("legacy",))
+            self.assertEqual(loaded.repo_priority, ("kube-lvl47",))
+            self.assertTrue(loaded.auto_spawn_work)
+            self.assertEqual(loaded.worker_auto_lanes, {"archlinux": 3})
+
+            out_init_update, err_init_update = _run(["proactive", "init", "--config", str(cfg_path), "--max-auto-lanes", "5"])
+            self.assertIn("WARNING:", err_init_update)
+            self.assertEqual(len(json.loads(out_init_update)["warnings"]), 1)
+            loaded = load_proactive_config(config_path=cfg_path, env={})
+            self.assertEqual(loaded.max_auto_lanes, 5)
+            self.assertEqual(loaded.master_allow_repos, ("dotfiles",))
+            self.assertEqual(loaded.worker_auto_lanes, {"archlinux": 3})
+
+            out_cfg_update, err_cfg_update = _run(["config", "proactive", "--proactive-config", str(cfg_path), "--max-auto-lanes", "4"])
+            self.assertIn("WARNING:", err_cfg_update)
+            self.assertIn("WARNING:", out_cfg_update)
+            loaded = load_proactive_config(config_path=cfg_path, env={})
+            self.assertEqual(loaded.max_auto_lanes, 4)
+            self.assertEqual(loaded.master_allow_repos, ("dotfiles",))
+
+            save_proactive_config(base_cfg, config_path=cfg_path)
+            out_cfg_ack, err_cfg_ack = _run(
+                ["config", "proactive", "--proactive-config", str(cfg_path), "--mode", "auto_spawn", "--allow-empty-allowlist", "--json"]
+            )
+            self.assertIn("WARNING:", err_cfg_ack)
+            self.assertEqual(len(json.loads(out_cfg_ack)["warnings"]), 1)
+            loaded = load_proactive_config(config_path=cfg_path, env={})
+            self.assertEqual(loaded.mode, "auto_spawn")
+            self.assertEqual(loaded.master_allow_repos, ("dotfiles",))
+            self.assertEqual(loaded.disabled_repos, ("legacy",))
+            self.assertEqual(loaded.repo_priority, ("kube-lvl47",))
+            self.assertTrue(loaded.auto_spawn_work)
+            self.assertEqual(loaded.worker_auto_lanes, {"archlinux": 3})
+
+            save_proactive_config(base_cfg, config_path=cfg_path)
+            out_init_ok, err_init_ok = _run(["proactive", "init", "--config", str(cfg_path), "--mode", "auto_spawn", "--allow-repo", "dotfiles"])
+            self.assertEqual(err_init_ok, "")
+            self.assertEqual(json.loads(out_init_ok)["warnings"], [])
+            loaded = load_proactive_config(config_path=cfg_path, env={})
+            self.assertEqual(loaded.mode, "auto_spawn")
+            self.assertEqual(loaded.allow_repos, ("dotfiles",))
+            self.assertEqual(loaded.master_allow_repos, ("dotfiles",))
+            self.assertEqual(loaded.disabled_repos, ("legacy",))
+            self.assertEqual(loaded.worker_auto_lanes, {"archlinux": 3})
+
+            out_cfg_ok, err_cfg_ok = _run(["config", "proactive", "--proactive-config", str(cfg_path), "--mode", "auto_spawn", "--json"])
+            self.assertEqual(err_cfg_ok, "")
+            self.assertEqual(json.loads(out_cfg_ok)["warnings"], [])
+
     def test_per_host_auto_lanes_and_work_lanes_enforcement(self) -> None:
         from dataclasses import replace
         from lib.ledger import ProactiveTriageRecord

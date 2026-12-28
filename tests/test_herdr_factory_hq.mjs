@@ -3314,3 +3314,183 @@ test("spawnComposer collapses auto-matched repo, deduplicates nodes, and filters
   view.onKey({ key: "Escape" }, cx);
   assert.equal(view.spawnDraft, null, "Escape closes spawn modal on first press after collapsing repo picker");
 });
+
+test("autospawnRepos fallback honors master_allow_repos, disabled precedence, and canonical names", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    proactive: {
+      enabled: true,
+      paused: false,
+      mode: "auto_spawn",
+      allow_repos: [],
+      master_allow_repos: ["bay-claw/dotfiles", "/home/linroot/kube-lvl47/"],
+      disabled_repos: ["bay-claw:/home/linroot/kube-lvl47"],
+      repo_priority: [],
+    },
+    beads: {
+      ...SNAPSHOT.beads,
+      issues: [
+        { id: "ansible-1", repo: "bay-claw/ansible", status: "open", priority: 2 },
+      ],
+    },
+  };
+  delete snap.autospawn_repos;
+
+  const { view, cx } = await boot(snap, { props: { tab: "repos" } });
+  const repos = view.autospawnRepos();
+  const byRepo = Object.fromEntries(repos.map((r) => [r.repo, r]));
+  assert.equal(byRepo.dotfiles.enabled, false);
+  assert.equal(byRepo.dotfiles.master_enabled, true);
+  assert.equal(byRepo["kube-lvl47"].enabled, false);
+  assert.equal(byRepo["kube-lvl47"].master_enabled, false);
+  assert.equal(byRepo["kube-lvl47"].disabled, true);
+  assert.equal(byRepo.ansible.enabled, false);
+  assert.equal(byRepo.ansible.master_enabled, false);
+
+  const reposText = text(view.render(cx)[ELEMENT]);
+  assert.match(reposText, /master only/);
+
+  const snapAutoFallback = {
+    ...snap,
+    proactive: { ...snap.proactive, mode: "auto_spawn", allow_repos: ["dotfiles"], master_allow_repos: [], disabled_repos: [] },
+  };
+  const { view: vAuto } = await boot(snapAutoFallback, { props: { tab: "repos" } });
+  const autoByRepo = Object.fromEntries(vAuto.autospawnRepos().map((r) => [r.repo, r]));
+  assert.equal(autoByRepo.dotfiles.enabled, true);
+  assert.equal(autoByRepo.dotfiles.master_enabled, true);
+  assert.equal(autoByRepo.ansible.enabled, false);
+  assert.equal(autoByRepo.ansible.master_enabled, false);
+
+  const snapProposeFallback = {
+    ...snap,
+    proactive: { ...snap.proactive, mode: "propose_and_labeled", allow_repos: [], master_allow_repos: [], disabled_repos: [] },
+  };
+  const { view: vProp } = await boot(snapProposeFallback, { props: { tab: "repos" } });
+  const propByRepo = Object.fromEntries(vProp.autospawnRepos().map((r) => [r.repo, r]));
+  assert.equal(propByRepo.ansible.enabled, true);
+  assert.equal(propByRepo.ansible.master_enabled, true);
+});
+
+test("empty auto_spawn allow_repos renders warnings across Dash, Repos, and Config tabs", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    proactive: {
+      enabled: true,
+      paused: false,
+      mode: "auto_spawn",
+      allow_repos: [],
+      master_allow_repos: ["dotfiles"],
+      disabled_repos: [],
+      repo_priority: [],
+    },
+  };
+  delete snap.autospawn_repos;
+
+  const { view, cx, sink, settle } = await boot(snap, { props: { tab: "dash" } });
+  const dashTree = view.render(cx)[ELEMENT];
+  const dashPill = findById(dashTree, "dash-autospawn-empty-allowlist");
+  assert.ok(dashPill, "expected dash empty allow_repos warning pill");
+  assert.match(text(dashPill), /workers off \(1 master-only\)/);
+
+  view.setTab("repos", cx);
+  sink.handlers.length = 0;
+  const reposTree = view.render(cx)[ELEMENT];
+  const reposWarn = findById(reposTree, "repos-empty-allowlist-warning");
+  assert.ok(reposWarn, "expected repos empty allow_repos warning banner");
+  assert.match(text(reposWarn), /strict fail-closed allowlist/);
+  const reposText = text(reposTree);
+  assert.match(reposText, /strict allowlist \(empty\)/);
+  assert.doesNotMatch(reposText, /opt-out default/);
+
+  sink.execs.length = 0;
+  const switchBtn = sink.handlers.find((h) => h.kind === "on_click" && h.node.id === "btn-repos-switch-propose-labeled");
+  assert.ok(switchBtn, "expected Switch to propose_and_labeled button");
+  switchBtn.fn({}, cx);
+  await settle();
+  const switchCall = sink.execs.find((e) => e.args.includes("config"));
+  assert.ok(switchCall);
+  assert.deepEqual(switchCall.args, ["--on", "bay-claw", "config", "proactive", "--mode", "propose_and_labeled"]);
+
+  view.setTab("config", cx);
+  const cfgTree = view.render(cx)[ELEMENT];
+  const cfgWarn = findById(cfgTree, "cfg-empty-allowlist-warning");
+  assert.ok(cfgWarn, "expected config empty allow_repos warning banner");
+  assert.match(text(cfgWarn), /strict fail-closed allowlist/);
+});
+
+test("config tab guards switching to auto_spawn when allow_repos is empty", async () => {
+  const makeSnap = (allowRepos) => ({
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    proactive: {
+      enabled: true,
+      paused: false,
+      mode: "propose_and_labeled",
+      allow_repos: allowRepos,
+      master_allow_repos: ["dotfiles"],
+      disabled_repos: [],
+      repo_priority: [],
+    },
+    config: {
+      proactive: {
+        enabled: true,
+        paused: false,
+        mode: "propose_and_labeled",
+        allow_repos: allowRepos,
+        master_allow_repos: ["dotfiles"],
+      },
+      fleet: { role: "master", host_name: "bay-claw", max_lanes: 2 },
+      hosts: [],
+      releases: {},
+      gates: {},
+    },
+  });
+
+  const { view, cx, sink, settle } = await boot(makeSnap([]), { props: { tab: "config" } });
+  sink.handlers.length = 0;
+  view.render(cx);
+  sink.execs.length = 0;
+
+  const chip1 = sink.handlers.find((h) => h.kind === "on_click" && h.node.id === "cfg-mode-auto_spawn");
+  assert.ok(chip1, "expected cfg-mode-auto_spawn chip");
+  chip1.fn({}, cx);
+  await settle();
+  assert.equal(sink.execs.filter((e) => e.args.includes("config")).length, 0, "first click must not execute");
+  assert.equal(view.pending?.key, "cfg-mode-auto_spawn");
+  assert.equal(view.flash?.ok, false);
+  assert.match(view.flash?.text ?? "", /allow_repos is empty/);
+
+  sink.handlers.length = 0;
+  const armedTree = view.render(cx)[ELEMENT];
+  assert.ok(findById(armedTree, "cfg-mode-autospawn-guardrail"), "expected inline guardrail banner when armed");
+  const chip2 = sink.handlers.find((h) => h.kind === "on_click" && h.node.id === "cfg-mode-auto_spawn");
+  assert.ok(chip2);
+  assert.match(text(chip2.node), /Confirm auto spawn\? \(0 worker repos\)/);
+  chip2.fn({}, cx);
+  await settle();
+  const cfgCall = sink.execs.find((e) => e.args.includes("config"));
+  assert.ok(cfgCall, "second click should dispatch config proactive");
+  assert.deepEqual(cfgCall.args, [
+    "--on",
+    "bay-claw",
+    "config",
+    "proactive",
+    "--mode",
+    "auto_spawn",
+    "--allow-empty-allowlist",
+  ]);
+
+  const { view: v2, cx: cx2, sink: s2, settle: settle2 } = await boot(makeSnap(["dotfiles"]), { props: { tab: "config" } });
+  s2.handlers.length = 0;
+  v2.render(cx2);
+  s2.execs.length = 0;
+  const okChip = s2.handlers.find((h) => h.kind === "on_click" && h.node.id === "cfg-mode-auto_spawn");
+  assert.ok(okChip);
+  okChip.fn({}, cx2);
+  await settle2();
+  const okCall = s2.execs.find((e) => e.args.includes("config"));
+  assert.ok(okCall, "non-empty allow_repos should switch in one click");
+  assert.deepEqual(okCall.args, ["--on", "bay-claw", "config", "proactive", "--mode", "auto_spawn"]);
+});

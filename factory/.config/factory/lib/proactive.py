@@ -1262,6 +1262,27 @@ def build_autospawn_repos(
     return rows
 
 
+def auto_spawn_empty_allowlist_warning(cfg: ProactiveConfig) -> str | None:
+    """Return an actionable warning when auto_spawn has an empty fail-closed allow_repos list."""
+    if cfg.mode != "auto_spawn" or cfg.allow_repos:
+        return None
+    master_count = len(cfg.master_allow_repos)
+    if master_count > 0:
+        return (
+            "mode=auto_spawn treats allow_repos as a strict fail-closed allowlist; "
+            f"allow_repos is empty so all worker repos are disabled while master_allow_repos "
+            f"({master_count} repo(s)) still allows Master HQ local fallback. "
+            "Enable repos via `factory-ctl proactive repos enable <repo>` (or `--allow-repo <repo>`), "
+            "or switch back to `propose_and_labeled`."
+        )
+    return (
+        "mode=auto_spawn treats allow_repos as a strict fail-closed allowlist; "
+        "allow_repos and master_allow_repos are both empty so all worker and Master HQ repos are disabled. "
+        "Enable repos via `factory-ctl proactive repos enable <repo>` (or `--allow-repo <repo>`), "
+        "or switch back to `propose_and_labeled`."
+    )
+
+
 def _repo_matches_allowlist(candidate: ProactiveCandidate, allow_repos: tuple[str, ...]) -> bool:
     return _repo_matches_entries(
         candidate.repo,

@@ -3562,19 +3562,78 @@ export default class FactoryHq extends View {
     ]);
   }
 
+  proactivePolicy(pOverride = null) {
+    const pTop = this.data?.proactive ?? {};
+    const pCfg = this.data?.config?.proactive ?? {};
+    const src = pOverride && typeof pOverride === "object" ? pOverride : {};
+    const mode = String(src.mode ?? pTop.mode ?? pCfg.mode ?? "propose_and_labeled");
+    const pickList = (key) => {
+      if (Array.isArray(src[key])) return src[key];
+      if (Array.isArray(pTop[key])) return pTop[key];
+      if (Array.isArray(pCfg[key])) return pCfg[key];
+      return [];
+    };
+    const allow = pickList("allow_repos").map((r) => String(r ?? "").trim()).filter(Boolean);
+    const masterAllow = pickList("master_allow_repos").map((r) => String(r ?? "").trim()).filter(Boolean);
+    return { mode, allow, masterAllow };
+  }
+
+  emptyAutoSpawnAllowlistInfo(pOverride = null) {
+    const { mode, allow, masterAllow } = this.proactivePolicy(pOverride);
+    if (mode !== "auto_spawn" || allow.length > 0) return null;
+    const masterCount = masterAllow.length;
+    if (masterCount > 0) {
+      return {
+        masterCount,
+        short: `⚠ allow_repos empty · workers off (${masterCount} master-only)`,
+        detail: `mode=auto_spawn treats allow_repos as a strict fail-closed allowlist: allow_repos is empty so all worker repos are disabled while master_allow_repos (${masterCount} repo(s)) still allows Master HQ local fallback. Enable repos via "factory-ctl proactive repos enable <repo>" or toggle them ON below, or switch back to propose_and_labeled.`,
+      };
+    }
+    return {
+      masterCount: 0,
+      short: "⚠ allow_repos empty · all repos off",
+      detail: `mode=auto_spawn treats allow_repos as a strict fail-closed allowlist: allow_repos and master_allow_repos are both empty so all worker and Master HQ repos are disabled. Enable repos via "factory-ctl proactive repos enable <repo>" or toggle them ON below, or switch back to propose_and_labeled.`,
+    };
+  }
+
   autospawnRepos() {
     const d = this.data;
     if (!d) return [];
     if (Array.isArray(d.autospawn_repos)) return d.autospawn_repos;
     const p = d.proactive ?? {};
-    const disabled = new Set(Array.isArray(p.disabled_repos) ? p.disabled_repos : []);
-    const allow = Array.isArray(p.allow_repos) ? p.allow_repos : [];
-    const prio = Array.isArray(p.repo_priority) ? p.repo_priority : [];
-    const mode = String(p.mode ?? "propose_and_labeled");
+    const { mode, allow: rawAllow, masterAllow: rawMasterAllow } = this.proactivePolicy(p);
+    const canonRepo = (raw) => {
+      const s = String(raw ?? "").trim();
+      if (!s) return "";
+      const stripSlash = (v) => v.replace(/\/+$/, "");
+      if (s.startsWith("/") || s.startsWith("~")) {
+        const cleaned = stripSlash(s);
+        const parts = cleaned.split("/");
+        return parts[parts.length - 1] || cleaned || s;
+      }
+      const colonIdx = s.indexOf(":");
+      if (colonIdx >= 0) {
+        const remainder = s.slice(colonIdx + 1);
+        if (remainder.startsWith("/") || remainder.startsWith("~")) {
+          const cleaned = stripSlash(remainder);
+          const parts = cleaned.split("/");
+          return parts[parts.length - 1] || cleaned || remainder;
+        }
+      }
+      const slashIdx = s.indexOf("/");
+      if (slashIdx >= 0) {
+        const rest = stripSlash(s.slice(slashIdx + 1).trim());
+        return rest || s;
+      }
+      return s;
+    };
+    const disabled = new Set((Array.isArray(p.disabled_repos) ? p.disabled_repos : []).map(canonRepo).filter(Boolean));
+    const allow = rawAllow.map(canonRepo).filter(Boolean);
+    const masterAllow = rawMasterAllow.map(canonRepo).filter(Boolean);
+    const prio = (Array.isArray(p.repo_priority) ? p.repo_priority : []).map(canonRepo).filter(Boolean);
     const map = new Map();
     const ensure = (raw) => {
-      const s = String(raw ?? "").trim();
-      const name = s.includes("/") ? s.split("/").slice(-1)[0] : s;
+      const name = canonRepo(raw);
       if (!name) return null;
       if (!map.has(name)) {
         map.set(name, {
@@ -3607,12 +3666,14 @@ export default class FactoryHq extends View {
       if (st === "HELD") row.held_lanes += 1;
       else if (!LANE_TERMINAL.has(st)) row.active_lanes += 1;
     }
-    for (const r of [...allow, ...disabled, ...prio]) ensure(r);
+    for (const r of [...allow, ...masterAllow, ...disabled, ...prio]) ensure(r);
+    const masterEffAllow = masterAllow.length > 0 ? masterAllow : allow;
     const out = [...map.values()].map((row) => {
       const isDis = disabled.has(row.repo);
       const isEn = !isDis && (mode === "auto_spawn" ? allow.includes(row.repo) : allow.length === 0 || allow.includes(row.repo));
+      const isMasterEn = !isDis && (mode === "auto_spawn" ? masterEffAllow.includes(row.repo) : masterEffAllow.length === 0 || masterEffAllow.includes(row.repo));
       const idx = prio.indexOf(row.repo);
-      return { ...row, enabled: isEn, master_enabled: isEn, disabled: isDis, priority_rank: idx >= 0 ? idx + 1 : null };
+      return { ...row, enabled: isEn, master_enabled: isMasterEn, disabled: isDis, priority_rank: idx >= 0 ? idx + 1 : null };
     });
     out.sort((a, b) => (a.enabled === b.enabled ? 0 : a.enabled ? -1 : 1) || ((a.priority_rank ?? 9999) - (b.priority_rank ?? 9999)) || a.repo.localeCompare(b.repo));
     return out;
@@ -3622,6 +3683,7 @@ export default class FactoryHq extends View {
     const p = this.data?.proactive;
     const repos = this.autospawnRepos();
     if (!p && repos.length === 0) return null;
+    const emptyInfo = this.emptyAutoSpawnAllowlistInfo(p);
     const enabledRepos = repos.filter((r) => r.enabled);
     const disabledCount = repos.length - enabledRepos.length;
     const prioritized = enabledRepos.filter((r) => r.priority_rank !== null && r.priority_rank !== undefined);
@@ -3639,6 +3701,7 @@ export default class FactoryHq extends View {
     };
     const chips = [
       pill(engineLabel, engineTone),
+      emptyInfo ? div().id("dash-autospawn-empty-allowlist").cursor_pointer().on_click(goRepos).child(pill(emptyInfo.short, c.warn)) : null,
       p
         ? div()
             .id("dash-autospawn-work-pill")
@@ -5657,6 +5720,7 @@ export default class FactoryHq extends View {
       );
     if (!open) return row;
     const paths = Array.isArray(r.repo_paths) && r.repo_paths.length ? r.repo_paths.join(", ") : "—";
+    const emptyInfo = this.emptyAutoSpawnAllowlistInfo();
     return v_flex()
       .gap(0)
       .child(row)
@@ -5666,7 +5730,7 @@ export default class FactoryHq extends View {
             factGrid(
               t,
               [
-                ["autospawn", enabled ? "enabled" : "disabled"],
+                ["autospawn", enabled ? "enabled" : !r.disabled && emptyInfo ? "disabled (auto_spawn allow_repos empty)" : "disabled"],
                 ["master fallback", r.master_enabled ? "enabled" : "disabled"],
                 ["priority", rank !== null ? `#${rank}` : "default"],
                 ["beads", `${num(r.open_beads)} open (${num(r.p0_beads)} P0) · ${num(r.in_progress_beads)} in progress · ${num(r.blocked_beads)} blocked`],
@@ -5721,6 +5785,16 @@ export default class FactoryHq extends View {
     const engineLabel = !p.enabled ? "Disabled" : p.paused ? "Paused" : "Active";
     const engineTone = !p.enabled ? t.dim : p.paused ? c.warn : c.ok;
     const modeLabel = words(p.mode || "propose_and_labeled");
+    const policy = this.proactivePolicy(p);
+    const emptyInfo = this.emptyAutoSpawnAllowlistInfo(p);
+    const enabledTileSub =
+      policy.mode === "auto_spawn"
+        ? policy.allow.length === 0
+          ? "strict allowlist (empty)"
+          : "strict allowlist"
+        : policy.allow.length > 0
+          ? "allowlist active"
+          : "opt-out default";
     return v_flex()
       .gap(12)
       .child(
@@ -5741,10 +5815,38 @@ export default class FactoryHq extends View {
           .flex_wrap()
           .gap(8)
           .child(tile(t, "Proactive", engineLabel, { tone: engineTone, sub: modeLabel }))
-          .child(tile(t, "Enabled", `${enabledCount}/${repos.length}`, { tone: enabledCount ? c.ok : c.warn, sub: "opt-out default" }))
+          .child(tile(t, "Enabled", `${enabledCount}/${repos.length}`, { tone: enabledCount ? c.ok : c.warn, sub: enabledTileSub }))
           .child(tile(t, "Prioritized", prioritizedCount, { tone: prioritizedCount ? c.violet : undefined, sub: "P0 first · then #1..#N" }))
           .child(tile(t, "Disabled", disabledCount, { sub: "skipped on autospawn" }))
           .child(tile(t, "Max lanes", num(p.max_auto_lanes, 2), { sub: p.auto_spawn_work ? "work autospawn on" : "labeled & easy_fix" })),
+      )
+      .when(Boolean(emptyInfo), (el) =>
+        el.child(
+          h_flex()
+            .id("repos-empty-allowlist-warning")
+            .gap(10)
+            .p(10)
+            .items_center()
+            .flex_wrap()
+            .rounded(8)
+            .border_1()
+            .border_color(alpha(c.warn, 0.5))
+            .bg(alpha(c.warn, 0.12))
+            .child(div().flex_1().min_w(220).text_size(11).text_color(c.warn).child(emptyInfo.detail))
+            .child(
+              this.button(t, "repos-switch-propose-labeled", "Switch to propose_and_labeled", {
+                tone: c.warn,
+                disabled: Boolean(this.busyAction),
+                onClick: (_e, cx) =>
+                  this.cfgAction(
+                    "repos-switch-propose-labeled",
+                    "Mode propose_and_labeled",
+                    ["config", "proactive", "--mode", "propose_and_labeled"],
+                    cx,
+                  ),
+              }),
+            ),
+        ),
       )
       .child(
         toolbar(
@@ -6325,6 +6427,9 @@ export default class FactoryHq extends View {
     const pWork = Boolean(p.auto_spawn_work);
     const pWorkMaxP = num(p.auto_spawn_work_max_priority, 2);
     const pMode = String(p.mode || "propose_and_labeled");
+    const policy = this.proactivePolicy(p);
+    const emptyInfo = this.emptyAutoSpawnAllowlistInfo(p);
+    const autoSpawnArmed = this.pending?.key === "cfg-mode-auto_spawn" && Date.now() - this.pending.at <= CONFIRM_MS;
     const pMasterSpawn = String(p.master_spawn_policy || "when_no_workers");
     const pPrefWorker = String(p.preferred_worker || "");
     const pMaxAuto = num(p.max_auto_lanes, 2);
@@ -6424,17 +6529,78 @@ export default class FactoryHq extends View {
                 .child(div().w(10))
                 .child(div().text_size(11).text_color(t.dim).child("mode"))
                 .children(
-                  ["propose", "propose_and_labeled", "auto_spawn"].map((m) =>
-                    this.chip(
+                  ["propose", "propose_and_labeled", "auto_spawn"].map((m) => {
+                    const needsGuard = m === "auto_spawn" && pMode !== "auto_spawn" && policy.allow.length === 0;
+                    const armed = needsGuard && autoSpawnArmed;
+                    return this.chip(
                       t,
                       `cfg-mode-${m}`,
-                      words(m),
-                      pMode === m,
-                      (_e, cx) => this.cfgAction(`cfg-mode-${m}`, `Mode ${m}`, ["config", "proactive", "--mode", m], cx),
-                      c.violet,
-                    ),
-                  ),
+                      armed ? "Confirm auto spawn? (0 worker repos)" : words(m),
+                      pMode === m || armed,
+                      (_e, cx) => {
+                        if (needsGuard) {
+                          if (!armed) {
+                            this.pending = { key: "cfg-mode-auto_spawn", at: Date.now() };
+                            this.flash = {
+                              ok: false,
+                              text:
+                                policy.masterAllow.length > 0
+                                  ? `allow_repos is empty: switching to auto_spawn disables all worker repos (${policy.masterAllow.length} master-only fallback repo(s) remain). Click again to confirm or enable repos first.`
+                                  : "allow_repos is empty: switching to auto_spawn disables all worker and Master HQ repos. Click again to confirm or enable repos first.",
+                              at: Date.now(),
+                            };
+                            cx.notify();
+                            return;
+                          }
+                          this.pending = null;
+                          this.cfgAction(
+                            "cfg-mode-auto_spawn",
+                            "Mode auto_spawn",
+                            ["config", "proactive", "--mode", "auto_spawn", "--allow-empty-allowlist"],
+                            cx,
+                          );
+                          return;
+                        }
+                        if (this.pending?.key === "cfg-mode-auto_spawn") this.pending = null;
+                        if (pMode === m) return;
+                        this.cfgAction(`cfg-mode-${m}`, `Mode ${m}`, ["config", "proactive", "--mode", m], cx);
+                      },
+                      armed ? c.warn : c.violet,
+                    );
+                  }),
                 ),
+            )
+            .when(autoSpawnArmed, (el) =>
+              el.child(
+                div()
+                  .id("cfg-mode-autospawn-guardrail")
+                  .p(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(alpha(c.warn, 0.5))
+                  .bg(alpha(c.warn, 0.12))
+                  .text_size(11)
+                  .text_color(c.warn)
+                  .child(
+                    policy.masterAllow.length > 0
+                      ? `allow_repos is empty: switching to auto_spawn treats allow_repos as a strict fail-closed allowlist and disables all worker repos (${policy.masterAllow.length} repo(s) remain master-only fallback). Click "Confirm auto spawn? (0 worker repos)" to proceed with --allow-empty-allowlist, or enable repos first.`
+                      : `allow_repos is empty: switching to auto_spawn treats allow_repos as a strict fail-closed allowlist and disables all worker and Master HQ repos. Click "Confirm auto spawn? (0 worker repos)" to proceed with --allow-empty-allowlist, or enable repos first.`,
+                  ),
+              ),
+            )
+            .when(!autoSpawnArmed && Boolean(emptyInfo), (el) =>
+              el.child(
+                div()
+                  .id("cfg-empty-allowlist-warning")
+                  .p(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(alpha(c.warn, 0.5))
+                  .bg(alpha(c.warn, 0.12))
+                  .text_size(11)
+                  .text_color(c.warn)
+                  .child(emptyInfo.detail),
+              ),
             )
             .child(
               h_flex()
