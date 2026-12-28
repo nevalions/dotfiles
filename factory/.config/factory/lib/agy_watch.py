@@ -173,6 +173,10 @@ _MODELS_TIMEOUT_RE = re.compile(
     r"(?:timed?\s*out|timeout|unexpected\s+eof|\beof\b|connection\s+reset|tls\s+handshake\s+timeout)",
     re.IGNORECASE,
 )
+_MODELS_AUTH_ERROR_RE = re.compile(
+    r"(?:please\s+sign\s+in|sign\s+in\s+to\s+view\s+available\s+models|authentication\s+required)",
+    re.IGNORECASE,
+)
 _MODELS_MAX_ATTEMPTS = 2
 _PRINT_SMOKE_MAX_ATTEMPTS = 2
 
@@ -539,6 +543,40 @@ def _is_models_timeout_output(stdout: str | None, stderr: str | None) -> bool:
     return bool(_MODELS_TIMEOUT_RE.search(combined))
 
 
+def _is_models_auth_error_output(stdout: str | None, stderr: str | None = None) -> bool:
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    return bool(_MODELS_AUTH_ERROR_RE.search(combined))
+
+
+def _evaluate_models_completed_proc(
+    proc: subprocess.CompletedProcess[str],
+    req_models: Sequence[str],
+    *,
+    attempt: int,
+    retried_after_print_auth: bool = False,
+) -> dict[str, Any]:
+    if proc.returncode != 0:
+        result: dict[str, Any] = {
+            "status": "warn",
+            "returncode": proc.returncode,
+            "error": (proc.stderr or proc.stdout or "").strip()[:300],
+            "attempts": attempt,
+        }
+    else:
+        available_models = parse_agy_models_output(proc.stdout or "")
+        missing_models = sorted(m for m in req_models if m not in available_models)
+        result = {
+            "status": "fail" if missing_models else "ok",
+            "model_count": len(available_models),
+            "required_models": list(req_models),
+            "missing_models": missing_models,
+            "attempts": attempt,
+        }
+    if retried_after_print_auth:
+        result["retried_after_print_auth"] = True
+    return result
+
+
 def _is_network_transient_startup_error(rec: AgyStartupErrorRecord) -> bool:
     kind = (rec.error_kind or "").strip()
     if kind in ("network_timeout", "eligibility_network_error"):
@@ -713,28 +751,17 @@ def run_agy_smoke(
                 models_result = {"status": "warn", "error": str(exc), "attempts": attempt}
                 break
 
+            models_result = _evaluate_models_completed_proc(
+                models_proc,
+                req_models,
+                attempt=attempt,
+            )
             if models_proc.returncode != 0:
-                models_result = {
-                    "status": "warn",
-                    "returncode": models_proc.returncode,
-                    "error": (models_proc.stderr or models_proc.stdout or "").strip()[:300],
-                    "attempts": attempt,
-                }
                 if attempt < _MODELS_MAX_ATTEMPTS and _is_models_timeout_output(
                     models_proc.stdout, models_proc.stderr
                 ):
                     continue
                 break
-
-            available_models = parse_agy_models_output(models_proc.stdout or "")
-            missing_models = sorted(m for m in req_models if m not in available_models)
-            models_result = {
-                "status": "fail" if missing_models else "ok",
-                "model_count": len(available_models),
-                "required_models": list(req_models),
-                "missing_models": missing_models,
-                "attempts": attempt,
-            }
             break
         checks["models"] = models_result
 
@@ -809,6 +836,8 @@ def run_agy_smoke(
                 "model_propagated": False,
                 "error": "smoke --log-file was not created",
             }
+            any_silent_auth_succeeded = False
+            has_hard_log_failure = False
             for attempt in range(1, _PRINT_SMOKE_MAX_ATTEMPTS + 1):
                 if hook_seen_path.exists():
                     try:
@@ -907,9 +936,12 @@ def run_agy_smoke(
                         model_flag_failed = sum(1 for line in lines if AGY_MODEL_FLAG_FAILED_RE.search(line))
                         experiments_failed = bool(AGY_EXPERIMENTS_FAILED_RE.search(log_text))
                         model_permanently_failed = (not model_ok) and (model_flag_failed >= 2)
+                        silent_auth_ok = _LOG_SILENT_AUTH_OK_MARKER in log_text
+                        if silent_auth_ok:
+                            any_silent_auth_succeeded = True
                         auth_failed_lines = (
                             []
-                            if _LOG_SILENT_AUTH_OK_MARKER in log_text
+                            if silent_auth_ok
                             else [line.strip() for line in lines if _LOG_AUTH_REQUIRED_RE.search(line)]
                         )
                         auth_required = bool(auth_failed_lines)
@@ -977,6 +1009,7 @@ def run_agy_smoke(
                             "model_permanently_failed": model_permanently_failed,
                             "network_induced": network_induced,
                             "auth_required": auth_required,
+                            "silent_auth_succeeded": silent_auth_ok,
                             "log_errors": log_errors[:10],
                             "transient_model_errors": transient_model_errors[:10],
                             "network_timeouts": network_timeouts[:10],
@@ -1006,6 +1039,42 @@ def run_agy_smoke(
                     break
             checks["print_stream_and_hook"] = print_result
             checks["cli_log_markers"] = log_result
+
+        if (
+            models_result.get("status") == "warn"
+            and models_result.get("returncode") not in (None, 0)
+            and _is_models_auth_error_output(models_result.get("error"))
+            and print_result.get("returncode") == 0
+            and bool(print_result.get("stream_ok"))
+            and not has_hard_log_failure
+            and not log_result.get("auth_required")
+            and any_silent_auth_succeeded
+        ):
+            retry_attempt = int(models_result.get("attempts") or 0) + 1
+            try:
+                retry_models_proc = runner(
+                    [resolved_bin, "models"],
+                    capture_output=True,
+                    text=True,
+                    env=dict(base_env),
+                    timeout=min(45.0, timeout_s),
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
+                models_result = {
+                    "status": "warn",
+                    "error": str(exc),
+                    "attempts": retry_attempt,
+                    "retried_after_print_auth": True,
+                }
+            else:
+                models_result = _evaluate_models_completed_proc(
+                    retry_models_proc,
+                    req_models,
+                    attempt=retry_attempt,
+                    retried_after_print_auth=True,
+                )
+            checks["models"] = models_result
 
     failed_checks = sorted(name for name, res in checks.items() if res.get("status") == "fail")
     warn_checks = sorted(name for name, res in checks.items() if res.get("status") == "warn")

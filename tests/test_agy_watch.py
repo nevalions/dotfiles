@@ -1960,6 +1960,216 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(after_rows["fake-remote-1"].input_tokens, 9)
             self.assertEqual(after_rows["fake-remote-1"].model, cfg.smoke_model)
 
+    def test_run_agy_smoke_retries_models_once_after_print_silent_auth(self) -> None:
+        sign_in_err = (
+            "Fetching available models...\n"
+            "Error: Please sign in to view available models. Launch the CLI without arguments to sign in."
+        )
+        ok_log_base = (
+            f"I1228 13:23:42.000 1 model_config_manager.go:410] {AGY_MODEL_PROPAGATED_MARKER} label=\"Gemini Helium (High)\"\n"
+            f"I1228 13:23:42.001 1 experiment_manager.go:94] {AGY_EXPERIMENTS_REFRESHED_MARKER}\n"
+        )
+        silent_auth_ok_log = (
+            "I1228 13:23:42.000 1 auth.go:88] Print mode: not authenticated, trying silent auth\n"
+            "I1228 13:23:42.500 1 auth.go:95] Print mode: silent auth succeeded\n"
+            + ok_log_base
+        )
+        silent_auth_fail_log = (
+            "I1228 13:23:42.000 1 auth.go:88] Print mode: not authenticated, trying silent auth\n"
+            "E1228 13:23:42.500 1 auth.go:99] Print mode: silent auth failed\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="agy-smoke-auth-retry-") as td, mock.patch.dict(
+            os.environ,
+            {
+                "FACTORY_PROACTIVE_CONFIG": str(Path(td) / "proactive.json"),
+                "FACTORY_THINKER_WATCH_CONFIG": str(Path(td) / "thinker-watch.json"),
+                "FACTORY_EXPERIMENTS_CONFIG": str(Path(td) / "experiments.json"),
+            },
+        ):
+            def run_scenario(
+                models_outcomes: list[object],
+                print_outcomes: list[tuple[int, str, str, str | None]] | None = None,
+            ):
+                call_order: list[str] = []
+                models_calls = [0]
+                print_calls = [0]
+                base_runner = _make_fake_agy_runner(log_text=silent_auth_ok_log)
+
+                def runner(cmd, **kwargs):
+                    args = list(cmd)
+                    if "--version" in args:
+                        call_order.append("--version")
+                        return base_runner(cmd, **kwargs)
+                    if "--help" in args:
+                        call_order.append("--help")
+                        return base_runner(cmd, **kwargs)
+                    if len(args) >= 2 and args[1] == "models":
+                        call_order.append("models")
+                        idx = models_calls[0]
+                        models_calls[0] += 1
+                        outcome = models_outcomes[idx]
+                        if isinstance(outcome, BaseException):
+                            raise outcome
+                        return outcome
+                    if "--print" in args:
+                        call_order.append("--print")
+                        if print_outcomes is None:
+                            return base_runner(cmd, **kwargs)
+                        idx = print_calls[0]
+                        print_calls[0] += 1
+                        rc, stdout, stderr, log_text = print_outcomes[idx]
+                        if "--log-file" in args and log_text is not None:
+                            Path(args[args.index("--log-file") + 1]).write_text(log_text, encoding="utf-8")
+                        cwd = Path(kwargs.get("cwd") or ".")
+                        hooks_file = cwd / ".agents" / "hooks.json"
+                        if hooks_file.is_file():
+                            hooks_doc = json.loads(hooks_file.read_text(encoding="utf-8"))
+                            hook_cmd = hooks_doc["agy-smoke-hook"]["PreInvocation"][0]["command"]
+                            subprocess.run(
+                                hook_cmd,
+                                shell=True,
+                                input=json.dumps({"invocationNum": 0, "conversationId": "smoke-conv-1"}),
+                                text=True,
+                                capture_output=True,
+                                check=True,
+                            )
+                        return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr=stderr)
+                    raise AssertionError(f"Unexpected agy invocation: {args}")
+
+                res = aw_mod.run_agy_smoke(
+                    host_name="asus-nix",
+                    dotfiles_repo=REPO_ROOT,
+                    which_fn=lambda _b: "/usr/local/bin/agy",
+                    run_fn=runner,
+                )
+                return res, call_order, models_calls[0]
+
+            ok_stream = "\n".join(
+                [
+                    json.dumps({"event": "init", "conversation_id": "smoke-conv-1", "init": {"model": "gemini-helium-high"}}),
+                    json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "text_delta": "OK"}}),
+                    json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK\n"}}),
+                ]
+            ) + "\n"
+
+            res1, order1, mcalls1 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(order1, ["--version", "--help", "models", "--print", "models"])
+            self.assertEqual(mcalls1, 2)
+            self.assertEqual(res1["status"], "ok", res1)
+            self.assertEqual(res1["checks"]["models"]["status"], "ok")
+            self.assertEqual(res1["checks"]["models"]["attempts"], 2)
+            self.assertIs(res1["checks"]["models"]["retried_after_print_auth"], True)
+            self.assertIs(res1["checks"]["cli_log_markers"]["silent_auth_succeeded"], True)
+
+            res2, order2, mcalls2 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(order2, ["--version", "--help", "models", "--print", "models"])
+            self.assertEqual(mcalls2, 2)
+            self.assertEqual(res2["status"], "warn")
+            self.assertEqual(res2["checks"]["models"]["status"], "warn")
+            self.assertEqual(res2["checks"]["models"]["attempts"], 2)
+            self.assertIs(res2["checks"]["models"]["retried_after_print_auth"], True)
+
+            res3, _order3, mcalls3 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ],
+                print_outcomes=[(1, "", "auth required", silent_auth_fail_log)],
+            )
+            self.assertEqual(mcalls3, 1)
+            self.assertEqual(res3["status"], "fail")
+            self.assertIs(res3["checks"]["cli_log_markers"]["auth_required"], True)
+            self.assertIs(res3["checks"]["cli_log_markers"]["silent_auth_succeeded"], False)
+
+            res4, _order4, mcalls4 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout="gemini-4-hydrogen-low  Low\n", stderr=""),
+                ]
+            )
+            self.assertEqual(mcalls4, 2)
+            self.assertEqual(res4["status"], "fail")
+            self.assertEqual(res4["checks"]["models"]["status"], "fail")
+            self.assertTrue(res4["checks"]["models"]["missing_models"])
+            self.assertIs(res4["checks"]["models"]["retried_after_print_auth"], True)
+
+            res5, _order5, mcalls5 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ],
+                print_outcomes=[(0, ok_stream, "", ok_log_base)],
+            )
+            self.assertEqual(mcalls5, 1)
+            self.assertEqual(res5["checks"]["models"]["status"], "warn")
+            self.assertIs(res5["checks"]["cli_log_markers"]["silent_auth_succeeded"], False)
+            self.assertNotIn("retried_after_print_auth", res5["checks"]["models"])
+
+            res6a, order6a, mcalls6a = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr="Error: timed out waiting for models"),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(mcalls6a, 2)
+            self.assertEqual(order6a, ["--version", "--help", "models", "models", "--print"])
+            self.assertEqual(res6a["status"], "ok")
+            self.assertNotIn("retried_after_print_auth", res6a["checks"]["models"])
+
+            res6b, order6b, mcalls6b = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout="gemini-4-hydrogen-low  Low\n", stderr=""),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ]
+            )
+            self.assertEqual(mcalls6b, 1)
+            self.assertEqual(order6b, ["--version", "--help", "models", "--print"])
+            self.assertEqual(res6b["status"], "fail")
+            self.assertEqual(res6b["checks"]["models"]["status"], "fail")
+            self.assertNotIn("retried_after_print_auth", res6b["checks"]["models"])
+
+            res7, order7, mcalls7 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.CompletedProcess(["agy", "models"], 0, stdout=SAMPLE_MODELS_STDOUT, stderr=""),
+                ],
+                print_outcomes=[
+                    (1, "", "Error: TLS handshake timeout", silent_auth_ok_log),
+                    (0, ok_stream, "", ok_log_base),
+                ],
+            )
+            self.assertEqual(order7, ["--version", "--help", "models", "--print", "--print", "models"])
+            self.assertEqual(mcalls7, 2)
+            self.assertEqual(res7["status"], "ok")
+            self.assertEqual(res7["checks"]["models"]["status"], "ok")
+            self.assertEqual(res7["checks"]["models"]["attempts"], 2)
+            self.assertIs(res7["checks"]["models"]["retried_after_print_auth"], True)
+
+            res8, order8, mcalls8 = run_scenario(
+                [
+                    subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr=sign_in_err),
+                    subprocess.TimeoutExpired(["agy", "models"], 45.0),
+                ]
+            )
+            self.assertEqual(order8, ["--version", "--help", "models", "--print", "models"])
+            self.assertEqual(mcalls8, 2)
+            self.assertEqual(res8["status"], "warn")
+            self.assertEqual(res8["checks"]["models"]["status"], "warn")
+            self.assertEqual(res8["checks"]["models"]["attempts"], 2)
+            self.assertIs(res8["checks"]["models"]["retried_after_print_auth"], True)
+
 
 if __name__ == "__main__":
     unittest.main()
