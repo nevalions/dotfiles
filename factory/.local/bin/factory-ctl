@@ -157,6 +157,19 @@ from lib.fleet import (  # noqa: E402
     sync_fleet_beads,
     sync_fleet_dotfiles,
 )
+from lib.niche_researcher import (  # noqa: E402
+    DEFAULT_NICHE_BASE_URL,
+    DEFAULT_SCHEDULE_CRON,
+    DEFAULT_SCHEDULE_TZ,
+    DEFAULT_SYNTHESIS_MODEL,
+    DEFAULT_TRIAGE_MODEL,
+    NicheResearcher,
+    default_niche_researcher_config_path,
+    load_niche_api_token,
+    load_niche_researcher_config,
+    save_niche_researcher_config,
+    tick_niche_researcher,
+)
 from lib.proactive import (  # noqa: E402
     DEFAULT_AUTO_SPAWN_LABEL,
     DEFAULT_TRIAGE_SNOOZE_HOURS,
@@ -5373,6 +5386,106 @@ def cmd_portfolio_sync(args: argparse.Namespace) -> int:
     return 0 if res.get("status") != "error" else 1
 
 
+def cmd_niche_research(args: argparse.Namespace) -> int:
+    action = args.niche_research_cmd
+    cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    if action == "init":
+        existing = load_niche_researcher_config(config_path=cfg_path)
+        updates: dict[str, object] = {}
+        if getattr(args, "disabled", False):
+            updates["enabled"] = False
+        elif getattr(args, "enable", False):
+            updates["enabled"] = True
+        else:
+            b_enabled = _parse_cli_bool_str(getattr(args, "enabled", None))
+            updates["enabled"] = True if b_enabled is None else b_enabled
+        if getattr(args, "paused", False):
+            updates["paused"] = True
+        if getattr(args, "base_url", None) is not None:
+            updates["base_url"] = str(args.base_url).strip() or DEFAULT_NICHE_BASE_URL
+        if getattr(args, "worker_id", None) is not None:
+            updates["worker_id"] = str(args.worker_id).strip()
+        if getattr(args, "poll_interval", None) is not None:
+            updates["poll_interval_s"] = float(args.poll_interval)
+        if getattr(args, "cron", None) is not None:
+            updates["schedule_cron"] = str(args.cron).strip() or DEFAULT_SCHEDULE_CRON
+        if getattr(args, "tz", None) is not None:
+            updates["schedule_tz"] = str(args.tz).strip() or DEFAULT_SCHEDULE_TZ
+        if getattr(args, "region", None) is not None:
+            updates["default_region"] = str(args.region).strip().upper()
+        if getattr(args, "model", None) is not None:
+            updates["synthesis_model"] = str(args.model).strip() or DEFAULT_SYNTHESIS_MODEL
+        if getattr(args, "triage_model", None) is not None:
+            updates["crawler_triage_model"] = str(args.triage_model).strip() or DEFAULT_TRIAGE_MODEL
+        if getattr(args, "max_opportunities", None) is not None:
+            updates["max_opportunities"] = int(args.max_opportunities)
+        if getattr(args, "no_schedule", False):
+            updates["allow_scheduled_run"] = False
+        if getattr(args, "no_triage", False):
+            updates["use_helium_triage"] = False
+        cfg = replace(existing, **updates)
+        saved = save_niche_researcher_config(cfg, config_path=cfg_path)
+        resolved = str(saved or cfg_path or default_niche_researcher_config_path())
+        print(
+            json.dumps(
+                {
+                    "config_path": resolved,
+                    "config": cfg.to_dict(),
+                    "token_configured": bool(load_niche_api_token()),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if action in ("pause", "resume"):
+        existing = load_niche_researcher_config(config_path=cfg_path)
+        cfg = replace(existing, paused=(action == "pause"))
+        saved = save_niche_researcher_config(cfg, config_path=cfg_path)
+        print(
+            json.dumps(
+                {
+                    "config_path": str(saved),
+                    "paused": cfg.paused,
+                    "config": cfg.to_dict(),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if action == "status":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        watcher = NicheResearcher(ledger, config_path=cfg_path)
+        print(json.dumps(watcher.status(check_remote=bool(getattr(args, "remote", False))), indent=2))
+        return 0
+
+    if action == "tick":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        res = tick_niche_researcher(
+            ledger,
+            config_path=cfg_path,
+            force=bool(getattr(args, "force", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if action == "run":
+        ledger = FactoryLedger(db_path=Path(args.db) if args.db else None)
+        watcher = NicheResearcher(ledger, config_path=cfg_path)
+        res = watcher.run_now(
+            region_code=getattr(args, "region", None),
+            focus_topic=str(getattr(args, "focus", "") or ""),
+            max_opportunities=getattr(args, "max_opportunities", None),
+            model_tier=getattr(args, "model", None),
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    raise RuntimeError(f"Unknown niche-research subcommand: {action}")
+
+
 def cmd_thinker_watch(args: argparse.Namespace) -> int:
     action = args.thinker_watch_cmd
     cfg_path = Path(args.config).expanduser() if getattr(args, "config", None) else None
@@ -8181,6 +8294,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_tw_tk.add_argument("--json", action="store_true", help="Output JSON (always JSON; accepted for CLI consistency)")
     p_tw_tk.add_argument("--config", default=None, help="Override path to thinker-watch.json")
     p_tw_tk.set_defaults(func=cmd_thinker_watch)
+
+    p_nr = sub.add_parser(
+        "niche-research",
+        help="Super Crawler & Gemini Neon (XHigh) pre-public niche researcher (06:00 MSK + on-demand)",
+    )
+    nr_sub = p_nr.add_subparsers(dest="niche_research_cmd", required=True)
+    p_nr_init = nr_sub.add_parser("init", help="Configure ~/.config/factory/niche-researcher.json")
+    p_nr_init.add_argument("--base-url", default=None, help=f"Niche Finder API URL (default: {DEFAULT_NICHE_BASE_URL})")
+    p_nr_init.add_argument("--worker-id", default=None, help="Worker ID for research leases")
+    p_nr_init.add_argument("--poll-interval", type=float, default=None, help="Poll interval seconds")
+    p_nr_init.add_argument("--cron", default=None, help=f"Daily cron expression (default: {DEFAULT_SCHEDULE_CRON})")
+    p_nr_init.add_argument("--tz", default=None, help=f"IANA timezone (default: {DEFAULT_SCHEDULE_TZ})")
+    p_nr_init.add_argument("--region", default=None, help="Default region code (default: RU)")
+    p_nr_init.add_argument("--model", default=None, help=f"Synthesis model (default: {DEFAULT_SYNTHESIS_MODEL})")
+    p_nr_init.add_argument("--triage-model", default=None, help=f"Crawler triage model (default: {DEFAULT_TRIAGE_MODEL})")
+    p_nr_init.add_argument("--max-opportunities", type=int, default=None, help="Max dossiers per run (1..15)")
+    p_nr_init.add_argument("--no-schedule", action="store_true", help="Disable automatic daily cron")
+    p_nr_init.add_argument("--no-triage", action="store_true", help="Disable Helium triage pass")
+    nr_en_grp = p_nr_init.add_mutually_exclusive_group()
+    nr_en_grp.add_argument("--enable", action="store_true", default=False, help="Enable niche-research watcher")
+    nr_en_grp.add_argument("--enabled", default=None, help="true/false")
+    nr_en_grp.add_argument("--disabled", action="store_true", default=False, help="Initialize disabled")
+    p_nr_init.add_argument("--paused", action="store_true", help="Initialize paused")
+    p_nr_init.add_argument("--json", action="store_true", help="Output JSON")
+    p_nr_init.add_argument("--config", default=None, help="Override path to niche-researcher.json")
+    p_nr_init.set_defaults(func=cmd_niche_research)
+
+    p_nr_st = nr_sub.add_parser("status", help="Show niche-research config, next 06:00 fire time, and recent runs")
+    p_nr_st.add_argument("--remote", action="store_true", help="Probe remote Niche Finder /api/m2m/status")
+    p_nr_st.add_argument("--json", action="store_true", help="Output JSON")
+    p_nr_st.add_argument("--config", default=None, help="Override path to niche-researcher.json")
+    p_nr_st.set_defaults(func=cmd_niche_research)
+
+    p_nr_pa = nr_sub.add_parser("pause", help="Pause niche-research watcher")
+    p_nr_pa.add_argument("--json", action="store_true", help="Output JSON")
+    p_nr_pa.add_argument("--config", default=None, help="Override path to niche-researcher.json")
+    p_nr_pa.set_defaults(func=cmd_niche_research)
+
+    p_nr_rs = nr_sub.add_parser("resume", help="Resume niche-research watcher")
+    p_nr_rs.add_argument("--json", action="store_true", help="Output JSON")
+    p_nr_rs.add_argument("--config", default=None, help="Override path to niche-researcher.json")
+    p_nr_rs.set_defaults(func=cmd_niche_research)
+
+    p_nr_tk = nr_sub.add_parser("tick", help="Run one niche-research poll/schedule tick now")
+    p_nr_tk.add_argument("--force", action="store_true", default=False, help="Ignore enabled/paused gates")
+    p_nr_tk.add_argument("--dry-run", action="store_true", help="Evaluate schedule/wake without mutating")
+    p_nr_tk.add_argument("--json", action="store_true", help="Output JSON")
+    p_nr_tk.add_argument("--config", default=None, help="Override path to niche-researcher.json")
+    p_nr_tk.set_defaults(func=cmd_niche_research)
+
+    p_nr_run = nr_sub.add_parser("run", help="Queue and run an on-demand Gemini Neon XHigh research session now")
+    p_nr_run.add_argument("--region", default=None, help="Target region code (defaults to Niche Finder Prime Region)")
+    p_nr_run.add_argument("--focus", default="", help="Optional focus topic / industry seed")
+    p_nr_run.add_argument("--max-opportunities", type=int, default=None, help="Max dossiers to synthesize (1..15)")
+    p_nr_run.add_argument("--model", default=None, help=f"Override model (default: {DEFAULT_SYNTHESIS_MODEL})")
+    p_nr_run.add_argument("--json", action="store_true", help="Output JSON")
+    p_nr_run.add_argument("--config", default=None, help="Override path to niche-researcher.json")
+    p_nr_run.set_defaults(func=cmd_niche_research)
 
     p_dp = sub.add_parser("dispatcher", help="Durable SQLite-backed autonomous dispatcher and multi-stage pipeline advancer")
     dp_sub = p_dp.add_subparsers(dest="dispatcher_cmd", required=True)

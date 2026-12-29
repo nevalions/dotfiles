@@ -19,6 +19,7 @@ from .beads import file_bead, has_onboarded_beads
 from .capabilities import read_available_ram_gb, read_free_disk_gb
 from .jev_questions import DEFAULT_ENV_PATH, read_secure_env_key
 from .ledger import FactoryLedger
+from .niche_researcher import write_research_wake_marker
 from .proactive import (
     TERMINAL_LANE_STATUSES,
     is_in_quiet_hours,
@@ -300,6 +301,7 @@ def make_factory_api_handler(
     disk_gb_fn: Callable[[Path | None], float | None] | None = None,
     file_bead_fn: Callable[..., dict[str, Any]] | None = None,
     promote_lock: threading.Lock | None = None,
+    wake_path: Path | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """Create a thread-safe HTTP handler bound to the Factory ledger and config."""
     shared_lock = promote_lock or threading.Lock()
@@ -355,7 +357,7 @@ def make_factory_api_handler(
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlsplit(self.path).path.rstrip("/") or "/"
-            if path != "/api/niche/promote":
+            if path not in ("/api/niche/promote", "/api/niche/research"):
                 self._send_json(int(HTTPStatus.NOT_FOUND), {"detail": "Not found"})
                 return
             ok, code, detail = authenticate_bearer(
@@ -386,6 +388,27 @@ def make_factory_api_handler(
                 return
             if not isinstance(parsed, dict):
                 self._send_json(int(HTTPStatus.BAD_REQUEST), {"detail": "JSON body must be an object"})
+                return
+
+            if path == "/api/niche/research":
+                try:
+                    marker = write_research_wake_marker(parsed, wake_path=wake_path, env=env)
+                except Exception as exc:
+                    self._send_json(
+                        int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                        {"detail": f"research_wake_failed:{type(exc).__name__}"},
+                    )
+                    return
+                self._send_json(
+                    int(HTTPStatus.ACCEPTED),
+                    {
+                        "ok": True,
+                        "queued_wake": True,
+                        "job_id": str(parsed.get("job_id") or ""),
+                        "region_code": str(parsed.get("region_code") or "").upper(),
+                        "wake_file": str(marker),
+                    },
+                )
                 return
 
             try:
@@ -423,6 +446,7 @@ def create_factory_api_server(
     ram_gb_fn: Callable[[], float | None] | None = None,
     disk_gb_fn: Callable[[Path | None], float | None] | None = None,
     file_bead_fn: Callable[..., dict[str, Any]] | None = None,
+    wake_path: Path | None = None,
 ) -> ThreadingHTTPServer:
     """Instantiate a configured `ThreadingHTTPServer` for Factory HTTP endpoints."""
     resolved_ledger = ledger or FactoryLedger(db_path=db_path)
@@ -435,6 +459,7 @@ def create_factory_api_server(
         ram_gb_fn=ram_gb_fn,
         disk_gb_fn=disk_gb_fn,
         file_bead_fn=file_bead_fn,
+        wake_path=wake_path,
     )
     server = ThreadingHTTPServer((host, int(port)), handler_cls)
     server.daemon_threads = True

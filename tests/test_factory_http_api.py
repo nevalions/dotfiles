@@ -274,6 +274,70 @@ class FactoryHttpApiTests(unittest.TestCase):
                 {"factory-watch.service": "already_active", "factory-api.service": "already_active"},
             )
 
+    def test_post_niche_research_wake_auth_and_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            wake_path = root / "niche-research-wake.json"
+            env_map = {"NICHE_FINDER_FACTORY_TOKEN": "wake-secret-token"}
+            server = create_factory_api_server(
+                host="127.0.0.1",
+                port=0,
+                ledger=ledger,
+                env=env_map,
+                wake_path=wake_path,
+            )
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base_url = f"http://127.0.0.1:{server.server_address[1]}"
+            payload = {
+                "job_id": "job-wake-99",
+                "region_code": "ru",
+                "focus_topic": "b2b compliance",
+                "requested_by": "linroot",
+            }
+            try:
+                status, _ = _http_call(
+                    f"{base_url}/api/niche/research",
+                    method="POST",
+                    json_body=payload,
+                )
+                self.assertEqual(status, 401)
+                self.assertFalse(wake_path.exists())
+
+                status, _ = _http_call(
+                    f"{base_url}/api/niche/research",
+                    method="POST",
+                    headers={"Authorization": "Bearer wrong-token"},
+                    json_body=payload,
+                )
+                self.assertEqual(status, 401)
+                self.assertFalse(wake_path.exists())
+
+                status, body = _http_call(
+                    f"{base_url}/api/niche/research",
+                    method="POST",
+                    headers={"Authorization": "Bearer wake-secret-token"},
+                    json_body=payload,
+                )
+                self.assertEqual(status, 202)
+                self.assertTrue(body["ok"])
+                self.assertTrue(body["queued_wake"])
+                self.assertEqual(body["job_id"], "job-wake-99")
+                self.assertEqual(body["region_code"], "RU")
+                self.assertEqual(body["wake_file"], str(wake_path))
+                self.assertTrue(wake_path.is_file())
+
+                marker = json.loads(wake_path.read_text(encoding="utf-8"))
+                self.assertEqual(marker["job_id"], "job-wake-99")
+                self.assertEqual(marker["region_code"], "RU")
+                self.assertEqual(marker["focus_topic"], "b2b compliance")
+                self.assertEqual(marker["requested_by"], "linroot")
+                self.assertIn("requested_at", marker)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

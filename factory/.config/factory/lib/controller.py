@@ -36,6 +36,11 @@ from .thinker_watch import (
     ThinkerWatcher,
     load_thinker_watch_config,
 )
+from .niche_researcher import (
+    NicheResearcher,
+    NicheResearcherConfig,
+    load_niche_researcher_config,
+)
 from .dispatcher import (
     ACTIVE_DISPATCH_STATUSES,
     AutoDispatcher,
@@ -2191,6 +2196,8 @@ class FactoryController:
         jev_watcher: JevWatcher | None = None,
         thinker_watch_config: ThinkerWatchConfig | None = None,
         thinker_watcher: ThinkerWatcher | None = None,
+        niche_researcher_config: NicheResearcherConfig | None = None,
+        niche_researcher: NicheResearcher | None = None,
         dispatcher_config: DispatcherConfig | None = None,
         auto_dispatcher: AutoDispatcher | None = None,
         flash_router: FlashRouter | None = None,
@@ -2256,6 +2263,10 @@ class FactoryController:
             fleet_snapshots_fn=self._get_fleet_snapshots_for_thinker,
         )
         self._thinker_watch_thread: threading.Thread | None = None
+        self._explicit_niche_researcher_config = niche_researcher_config
+        self.niche_researcher_config = niche_researcher_config or load_niche_researcher_config()
+        self.niche_researcher = niche_researcher or NicheResearcher(self.ledger)
+        self._niche_researcher_thread: threading.Thread | None = None
         self._explicit_dispatcher_config = dispatcher_config
         self.dispatcher_config = dispatcher_config or load_dispatcher_config()
         self.auto_dispatcher = auto_dispatcher or AutoDispatcher(
@@ -4509,6 +4520,51 @@ class FactoryController:
         t.start()
         return True
 
+    def _maybe_kick_niche_researcher_async(self) -> bool:
+        cfg = self._explicit_niche_researcher_config or load_niche_researcher_config()
+        if not cfg.enabled or cfg.paused:
+            return False
+        if self._niche_researcher_thread is not None and self._niche_researcher_thread.is_alive():
+            return False
+        now = float(self.niche_researcher.now_fn())
+        wake_pending = self.niche_researcher.has_pending_wake(cfg)
+        if (
+            not wake_pending
+            and self.niche_researcher._last_poll_at > 0
+            and (now - self.niche_researcher._last_poll_at) < cfg.poll_interval_s
+        ):
+            return False
+
+        def _runner() -> None:
+            try:
+                res = self.tick_niche_researcher()
+                if isinstance(res, Mapping):
+                    if res.get("ok") is False:
+                        self._record_async_watcher_error(
+                            "niche_researcher",
+                            str(res.get("error") or "tick_failed"),
+                            extra={"job_id": str(res.get("job_id") or "")},
+                        )
+                    elif not res.get("skipped") and not self.dry_run and not getattr(self.ledger, "read_only", False):
+                        try:
+                            self.ledger.record_event(
+                                "niche_researcher_tick",
+                                {
+                                    "job_id": str(res.get("job_id") or ""),
+                                    "region_code": str(res.get("region_code") or ""),
+                                    "opportunities_created": int(res.get("opportunities_created") or 0),
+                                },
+                            )
+                        except Exception:
+                            pass
+            except Exception as exc:
+                self._record_async_watcher_error("niche_researcher", f"{type(exc).__name__}: {exc}")
+
+        t = threading.Thread(target=_runner, name="factory-niche-researcher", daemon=True)
+        self._niche_researcher_thread = t
+        t.start()
+        return True
+
     def _maybe_kick_wiki_hub_async(self) -> bool:
         if self._wiki_hub_thread is not None and self._wiki_hub_thread.is_alive():
             return False
@@ -5358,6 +5414,20 @@ class FactoryController:
         self.thinker_watch_config = cfg
         return self.thinker_watcher.tick(
             cfg_override=cfg,
+            force=force,
+            dry_run=dry_run or self.dry_run,
+        )
+
+    def tick_niche_researcher(
+        self,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Run one bounded Niche Finder Super Crawler / Neon XHigh poll or 06:00 MSK tick."""
+        cfg = self._explicit_niche_researcher_config or load_niche_researcher_config()
+        self.niche_researcher_config = cfg
+        return self.niche_researcher.tick(
             force=force,
             dry_run=dry_run or self.dry_run,
         )
@@ -17191,6 +17261,13 @@ class FactoryController:
             if not self.dry_run and (self._explicit_thinker_watch_config or load_thinker_watch_config()).enabled:
                 try:
                     self._maybe_kick_thinker_watch_async()
+                except Exception:
+                    pass
+            if not self.dry_run and (
+                self._explicit_niche_researcher_config or load_niche_researcher_config()
+            ).enabled:
+                try:
+                    self._maybe_kick_niche_researcher_async()
                 except Exception:
                     pass
             if not self.dry_run:
