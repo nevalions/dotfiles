@@ -2334,6 +2334,154 @@ class TestSshThrottlingMuxAndStagger(unittest.TestCase):
             self.assertEqual(alerts[0].repo, "")
             self.assertEqual(alerts[0].repo_path, "")
 
+    def test_git_freshness_alerts_publish_warn_not_attn_badge(self) -> None:
+        from lib.fleet import RemoteHostSnapshot
+        from lib.ledger import AlertRecord
+
+        with tempfile.TemporaryDirectory(prefix="gf-badge-") as td:
+            root = Path(td)
+            ledger = FactoryLedger(root / "state.db")
+            captured: list[tuple[str, dict[str, str]]] = []
+
+            class _BadgeHerdr(HerdrClient):
+                def __init__(self) -> None:
+                    super().__init__(dry_run=True)
+
+                def is_inside_herdr(self) -> bool:
+                    return True
+
+                def workspace_report_metadata(self, ws_id, *, source, tokens, clear_tokens=None, ttl_ms=None):
+                    captured.append((ws_id, dict(tokens)))
+                    return {"ok": True}
+
+            herdr = _BadgeHerdr()
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=FactoryJevRouter(active_gates={}, jev_client=_StubJevClient(), sink=lambda _r: None),
+                dry_run=True,
+            )
+            ledger.open_alert(
+                "wiki auto-pull blocked (dirty_conflict)",
+                body="conflict",
+                source="git_freshness",
+                dedupe_key="hq:git_freshness:wiki",
+            )
+            ledger.open_alert(
+                "fallback used",
+                body="offline",
+                source="git_freshness_fallback",
+                dedupe_key="git_freshness:fallback:demo:l1",
+            )
+            remote_alert = AlertRecord(
+                alert_id="alert-remote-gf",
+                lane_id=None,
+                source="git_freshness",
+                title="remote repo stale",
+                body="diverged",
+                sound=None,
+                status="open",
+                created_at=1.0,
+                updated_at=1.0,
+                resolved_at=None,
+                resolved_by=None,
+                dedupe_key="hq:git_freshness:repos",
+            )
+            ctl._fleet_snapshots = [
+                RemoteHostSnapshot(
+                    machine="archlinux",
+                    state="connected",
+                    ok=True,
+                    role="worker",
+                    open_alerts=[remote_alert],
+                )
+            ]
+            with mock.patch.object(ctl, "_find_existing_hq", return_value=("ws-hq", None)):
+                ctl._publish_sidebar_stats()
+
+            self.assertEqual(len(captured), 1)
+            ws_id, tokens = captured[0]
+            self.assertEqual(ws_id, "ws-hq")
+            self.assertIn("factory_warn", tokens)
+            self.assertNotIn("factory_alert", tokens)
+            self.assertIn("▲3 WARN", tokens["factory_warn"])
+
+    def test_sync_git_freshness_auto_heals_only_stale_clean_diverged_ordinary_repos(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gf-autoheal-") as td:
+            root = Path(td)
+            old_origin, old_repo = _init_repo_with_origin(root, name="stale-div")
+            fresh_origin, fresh_repo = _init_repo_with_origin(root, name="fresh-div")
+            dirty_origin, dirty_repo = _init_repo_with_origin(root, name="dirty-div")
+            wk_origin, wk_repo = _init_repo_with_origin(root, name="linroot-wiki-code")
+
+            old_env = {**os.environ, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}
+            (old_repo / "local-old.txt").write_text("old local\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(old_repo), "add", "local-old.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(old_repo), "commit", "-m", "old local"], check=True, capture_output=True, env=old_env)
+            old_local_sha = _git(old_repo, "rev-parse", "HEAD")
+            old_up_sha = _advance_origin(root, old_origin, filename="up.txt", content="up\n", peer_name="p-old")
+
+            (fresh_repo / "local-fresh.txt").write_text("fresh local\n", encoding="utf-8")
+            _git(fresh_repo, "add", "local-fresh.txt")
+            _git(fresh_repo, "commit", "-m", "fresh local")
+            fresh_local_sha = _git(fresh_repo, "rev-parse", "HEAD")
+            _advance_origin(root, fresh_origin, filename="up.txt", content="up\n", peer_name="p-fresh")
+
+            (dirty_repo / "local-dirty.txt").write_text("dirty local\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(dirty_repo), "add", "local-dirty.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(dirty_repo), "commit", "-m", "old dirty local"], check=True, capture_output=True, env=old_env)
+            (dirty_repo / "app.py").write_text("uncommitted\n", encoding="utf-8")
+            dirty_local_sha = _git(dirty_repo, "rev-parse", "HEAD")
+            _advance_origin(root, dirty_origin, filename="up.txt", content="up\n", peer_name="p-dirty")
+
+            (wk_repo / "local-wiki.md").write_text("old wiki local\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wk_repo), "add", "local-wiki.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(wk_repo), "commit", "-m", "old wiki local"], check=True, capture_output=True, env=old_env)
+            wk_local_sha = _git(wk_repo, "rev-parse", "HEAD")
+            _advance_origin(root, wk_origin, filename="w.txt", content="w\n", peer_name="p-wk")
+
+            ledger = FactoryLedger(root / "state.db")
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=HerdrClient(dry_run=True),
+                jev=FactoryJevRouter(active_gates={}, jev_client=_StubJevClient(), sink=lambda _r: None),
+                dry_run=True,
+            )
+            repos_arg = [
+                ("stale-div", old_repo),
+                ("fresh-div", fresh_repo),
+                ("dirty-div", dirty_repo),
+                ("wiki", wk_repo),
+            ]
+            res = ctl.sync_git_freshness_alerts(fetch=True, repos=repos_arg)
+            self.assertEqual(res["auto_heal_mode"], "backup_diverged_stale")
+            self.assertEqual(res["healed_count"], 1)
+            self.assertEqual(_git(old_repo, "rev-parse", "HEAD"), old_up_sha)
+            backup_name = f"backup/auto-heal-main-{old_local_sha[:12]}"
+            self.assertEqual(_git(old_repo, "rev-parse", f"refs/heads/{backup_name}"), old_local_sha)
+            self.assertEqual(_git(fresh_repo, "rev-parse", "HEAD"), fresh_local_sha)
+            self.assertEqual(_git(dirty_repo, "rev-parse", "HEAD"), dirty_local_sha)
+            self.assertEqual(_git(wk_repo, "rev-parse", "HEAD"), wk_local_sha)
+            healed_events = [e for e in ledger.list_events() if e.kind == "git_freshness_healed"]
+            self.assertEqual(len(healed_events), 1)
+            self.assertEqual(healed_events[0].payload["repos"][0]["backup_branch"], backup_name)
+
+            # Kill switch auto_heal="0" leaves even stale clean diverged repos untouched.
+            kill_origin, kill_repo = _init_repo_with_origin(root, name="kill-div")
+            (kill_repo / "old.txt").write_text("old\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(kill_repo), "add", "old.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(kill_repo), "commit", "-m", "old"], check=True, capture_output=True, env=old_env)
+            kill_local_sha = _git(kill_repo, "rev-parse", "HEAD")
+            _advance_origin(root, kill_origin, filename="up.txt", content="up\n", peer_name="p-kill")
+            res_off = ctl.sync_git_freshness_alerts(
+                fetch=True,
+                auto_heal="0",
+                repos=[("kill-div", kill_repo)],
+            )
+            self.assertEqual(res_off["auto_heal_mode"], "off")
+            self.assertEqual(res_off["healed_count"], 0)
+            self.assertEqual(_git(kill_repo, "rev-parse", "HEAD"), kill_local_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

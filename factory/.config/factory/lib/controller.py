@@ -502,12 +502,19 @@ LANE_LIFECYCLE_PROTECTED_ALERT_SOURCES: tuple[str, ...] = (
     "git_freshness",
     "git_freshness_fallback",
 )
+NON_ATTENTION_ALERT_SOURCES: frozenset[str] = frozenset(
+    {
+        "git_freshness",
+        "git_freshness_fallback",
+    }
+)
 from .git_freshness import (
     RepoFreshness,
     RepoHealResult,
     RepoPullResult,
     SpawnBaseResolution,
     auto_pull_repo,
+    git_head_commit_timestamp,
     heal_repo,
     probe_local_repo_freshness,
     resolve_origin_base,
@@ -526,6 +533,7 @@ DEFAULT_GIT_FRESHNESS_INTERVAL_S = 900.0
 DEFAULT_GIT_FRESHNESS_WORKER_INTERVAL_S = 1800.0
 DEFAULT_GIT_FRESHNESS_MASTER_OFFSET_S = 180.0
 DEFAULT_GIT_FRESHNESS_BEADS_OFFSET_S = 120.0
+DEFAULT_GIT_AUTO_HEAL_MIN_AGE_S = 86400.0
 from .herdr_backends import (
     AGY_ELIGIBILITY_ERROR_RE,
     _probe_hc,
@@ -4605,18 +4613,42 @@ class FactoryController:
         *,
         fetch: bool = False,
         auto_pull: bool | None = None,
+        auto_heal: str | bool | None = None,
+        auto_heal_min_age_s: float | None = None,
         repos: Sequence[str | Path | tuple[str, Path]] | None = None,
         wiki_dir: str | Path | None = None,
         dotfiles_sync_fn: Callable[[Path], Mapping[str, Any]] | None = None,
         offline_alert_threshold: int | None = None,
     ) -> dict[str, Any]:
-        """Probe ~/dotfiles, ~/ansible, ~/code/*, and wiki; auto-pull safe FF updates and alert only on breaking states."""
+        """Probe ~/dotfiles, ~/ansible, ~/code/*, and wiki; auto-pull safe FF updates, losslessly heal stale diverged repos, and alert only on breaking states."""
         self._git_freshness_last_check = time.monotonic()
         if auto_pull is None:
             raw_ap = os.environ.get("FACTORY_GIT_AUTO_PULL", "1").strip().lower()
             eff_auto_pull = raw_ap not in ("0", "false", "no", "off")
         else:
             eff_auto_pull = bool(auto_pull)
+
+        if auto_heal is None:
+            raw_ah = os.environ.get("FACTORY_GIT_AUTO_HEAL", "backup_diverged_stale").strip().lower()
+        elif isinstance(auto_heal, bool):
+            raw_ah = "backup_diverged_stale" if auto_heal else "off"
+        else:
+            raw_ah = str(auto_heal).strip().lower()
+        if raw_ah in ("0", "false", "no", "off", ""):
+            eff_auto_heal = "off"
+        elif raw_ah == "all":
+            eff_auto_heal = "all"
+        else:
+            eff_auto_heal = "backup_diverged_stale"
+
+        if auto_heal_min_age_s is None:
+            raw_age = os.environ.get("FACTORY_GIT_AUTO_HEAL_MIN_AGE_S", "").strip()
+            try:
+                eff_auto_heal_min_age_s = max(0.0, float(raw_age)) if raw_age else DEFAULT_GIT_AUTO_HEAL_MIN_AGE_S
+            except ValueError:
+                eff_auto_heal_min_age_s = DEFAULT_GIT_AUTO_HEAL_MIN_AGE_S
+        else:
+            eff_auto_heal_min_age_s = max(0.0, float(auto_heal_min_age_s))
 
         if offline_alert_threshold is None:
             raw_thresh = os.environ.get("FACTORY_GIT_FRESHNESS_OFFLINE_ALERT_THRESHOLD", "3").strip()
@@ -4692,6 +4724,7 @@ class FactoryController:
 
         final_entries: list[RepoFreshness] = []
         pull_results: list[RepoPullResult] = []
+        healed_results: list[RepoHealResult] = []
         result_by_path: dict[str, RepoPullResult] = {}
         streaks_by_path: dict[str, int] = {}
 
@@ -4765,6 +4798,51 @@ class FactoryController:
                             self.ledger.release_lock("wiki", holder="git_freshness")
                         except Exception:
                             pass
+                if (
+                    eff_auto_heal != "off"
+                    and not is_df
+                    and not is_wk
+                    and pull_res.breaking
+                    and not entry.is_offline
+                ):
+                    heal_res: RepoHealResult | None = None
+                    if (
+                        pull_res.reason == "diverged"
+                        and entry.current_branch
+                        and entry.current_branch == entry.default_branch
+                        and not entry.dirty
+                    ):
+                        head_ts = git_head_commit_timestamp(Path(entry.repo_path))
+                        if head_ts is not None and (time.time() - head_ts) >= eff_auto_heal_min_age_s:
+                            heal_res = heal_repo(
+                                entry,
+                                backup_diverged=True,
+                                stash_conflicts=False,
+                            )
+                    elif eff_auto_heal == "all" and pull_res.reason == "dirty_conflict":
+                        heal_res = heal_repo(
+                            entry,
+                            backup_diverged=False,
+                            stash_conflicts=True,
+                        )
+                    if heal_res is not None and heal_res.action in ("healed", "pulled"):
+                        healed_results.append(heal_res)
+                        pull_res = RepoPullResult(
+                            repo_name=entry.repo_name,
+                            repo_path=entry.repo_path,
+                            default_branch=entry.default_branch,
+                            current_branch=entry.current_branch,
+                            action="pulled",
+                            breaking=False,
+                            reason=heal_res.reason,
+                            detail=heal_res.detail,
+                            before_sha=heal_res.before_sha,
+                            after_sha=heal_res.after_sha,
+                            behind_before=entry.behind_count,
+                            ahead_before=entry.ahead_count,
+                            dirty=heal_res.freshness.dirty,
+                            freshness=heal_res.freshness,
+                        )
                 if entry.is_offline and streak >= eff_offline_threshold:
                     pull_res = RepoPullResult(
                         repo_name=entry.repo_name,
@@ -4807,6 +4885,31 @@ class FactoryController:
                                 "detail": r.detail,
                             }
                             for r in pulled_results
+                        ],
+                    },
+                )
+            except Exception:
+                pass
+        if healed_results:
+            try:
+                self.ledger.record_event(
+                    "git_freshness_healed",
+                    {
+                        "count": len(healed_results),
+                        "repos": [
+                            {
+                                "repo_name": r.repo_name,
+                                "repo_path": r.repo_path,
+                                "action": r.action,
+                                "reason": r.reason,
+                                "before_sha": r.before_sha,
+                                "after_sha": r.after_sha,
+                                "actions_taken": list(r.actions_taken),
+                                "stash_ref": r.stash_ref,
+                                "backup_branch": r.backup_branch,
+                                "backup_sha": r.backup_sha,
+                            }
+                            for r in healed_results
                         ],
                     },
                 )
@@ -4974,7 +5077,10 @@ class FactoryController:
         return {
             **summary,
             "auto_pull_enabled": eff_auto_pull,
+            "auto_heal_mode": eff_auto_heal,
             "pull_results": [r.to_dict() for r in pull_results],
+            "healed_count": len(healed_results),
+            "healed_results": [r.to_dict() for r in healed_results],
             "alerts_opened": alerts_opened,
             "alerts_resolved": alerts_resolved,
         }
@@ -14558,6 +14664,7 @@ class FactoryController:
         permission_count = 0
         ceo_count = 0
         stale_count = 0
+        warn_count = 0
         alert_lane_ids: set[str] = set()
         perm_lane_ids: set[str] = set()
         remote_lanes: list[LaneRecord] = []
@@ -14655,6 +14762,9 @@ class FactoryController:
             for alert in self.ledger.list_alerts(open_only=True):
                 if alert.source in ("ceo_permission", "proactive_permission", "permission_blocked"):
                     continue
+                if alert.source in NON_ATTENTION_ALERT_SOURCES:
+                    warn_count += 1
+                    continue
                 if ceo_blocked and alert.source == "ceo_blocked":
                     continue
                 if alert.lane_id is None or (alert.lane_id not in alert_lane_ids and alert.lane_id not in perm_lane_ids):
@@ -14713,6 +14823,9 @@ class FactoryController:
                 for ralert in snap.open_alerts:
                     if ralert.source in ("ceo_permission", "proactive_permission", "permission_blocked"):
                         continue
+                    if ralert.source in NON_ATTENTION_ALERT_SOURCES:
+                        warn_count += 1
+                        continue
                     if ralert.lane_id is None or (ralert.lane_id not in remote_alert_lane_ids and ralert.lane_id not in remote_perm_lane_ids):
                         attention_count += 1
                 for pkt in snap.pending_ceo_packets:
@@ -14765,6 +14878,7 @@ class FactoryController:
                     attention_count=attention_count,
                     ceo_count=ceo_count,
                     stale_count=stale_count,
+                    warn_count=warn_count,
                     ceo_blocked=ceo_blocked and not ceo_perm_active,
                     permission_count=permission_count,
                     ceo_permission=ceo_perm_active,

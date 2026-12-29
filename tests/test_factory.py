@@ -10143,9 +10143,14 @@ class TestCeoBlockedMonitoring(unittest.TestCase):
         self.assertIn("▲2 CEO", txt)
         self.assertLessEqual(len(txt), 24)
 
-        tok, txt = format_hq_sidebar_badge(report, attention_count=0, ceo_count=0, stale_count=1)
+        tok, txt = format_hq_sidebar_badge(report, attention_count=0, ceo_count=0, stale_count=1, warn_count=2)
         self.assertEqual(tok, "factory_warn")
         self.assertIn("⏱1 STALE", txt)
+        self.assertLessEqual(len(txt), 24)
+
+        tok, txt = format_hq_sidebar_badge(report, attention_count=0, ceo_count=0, stale_count=0, warn_count=2)
+        self.assertEqual(tok, "factory_warn")
+        self.assertIn("▲2 WARN", txt)
         self.assertLessEqual(len(txt), 24)
 
         tok, txt = format_hq_sidebar_badge(report)

@@ -1921,6 +1921,20 @@ def _format_non_owner_dirs(non_owner_dirs: Sequence[Mapping[str, Any]]) -> str:
     return ", ".join(f"{item['path']} (uid {item['owner_uid']})" for item in non_owner_dirs[:5])
 
 
+def git_head_commit_timestamp(repo_path: Path, *, timeout: float = 5.0) -> float | None:
+    try:
+        proc = _run_git(repo_path, "log", "-1", "--format=%ct", "HEAD", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = (proc.stdout or "").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 def heal_repo(
     entry: RepoFreshness,
     *,

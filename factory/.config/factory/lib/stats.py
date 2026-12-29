@@ -1344,12 +1344,13 @@ def format_hq_sidebar_badge(
     attention_count: int = 0,
     ceo_count: int = 0,
     stale_count: int = 0,
+    warn_count: int = 0,
     ceo_blocked: bool = False,
     permission_count: int = 0,
     ceo_permission: bool = False,
     max_width: int = 24,
 ) -> tuple[str, str]:
-    """Return `(token_name, text)` for `factory-hq` surfacing permission/attention/ceo/stale counts."""
+    """Return `(token_name, text)` for `factory-hq` surfacing permission/attention/ceo/stale/warn counts."""
     summary = report["summary"]
     active = int(summary.get("active_lanes") or 0)
     done = int(summary.get("completed_lanes") or 0)
@@ -1375,6 +1376,8 @@ def format_hq_sidebar_badge(
         return _fit("factory_warn", f"▲{ceo_count} CEO")
     if stale_count > 0:
         return _fit("factory_warn", f"⏱{stale_count} STALE")
+    if warn_count > 0:
+        return _fit("factory_warn", f"▲{warn_count} WARN")
     return ("factory_stats", format_hq_sidebar_stats(report, max_lanes=max_lanes, max_width=max_width))
 
 
