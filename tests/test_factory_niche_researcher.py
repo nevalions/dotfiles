@@ -27,8 +27,11 @@ from lib.niche_researcher import (  # noqa: E402
     NicheResearcher,
     NicheResearcherConfig,
     SuperCrawler,
+    _build_neon_synthesis_prompt,
+    _build_triage_prompt,
     _default_http_get,
     _ground_and_validate_opportunities,
+    _resolve_region_language,
     consume_research_wake_marker,
     has_research_wake_marker,
     load_niche_researcher_config,
@@ -912,6 +915,154 @@ class FactoryNicheResearcherTests(unittest.TestCase):
 
         ceo_prompt = (FACTORY_CFG / "prompts" / "ceo.md").read_text(encoding="utf-8")
         self.assertIn("factory-ctl niche-research status|pause|resume|tick|run", ceo_prompt)
+
+    def test_region_language_resolution_and_native_language_prompts(self) -> None:
+        self.assertEqual(_resolve_region_language("RU"), ("ru", "Russian (Русский)"))
+        self.assertEqual(_resolve_region_language("ES"), ("es", "Spanish (Español)"))
+        self.assertEqual(_resolve_region_language("US"), ("en", "English"))
+        self.assertEqual(
+            _resolve_region_language("DE", {"code": "DE", "language": "de"}),
+            ("de", "German (Deutsch)"),
+        )
+        self.assertEqual(
+            _resolve_region_language("RU", {"language": "ru-RU"}),
+            ("ru", "Russian (Русский)"),
+        )
+        self.assertEqual(
+            _resolve_region_language("MX", {"language": "es-MX"}),
+            ("es", "Spanish (Español)"),
+        )
+        self.assertEqual(
+            _resolve_region_language("XX", {"language": "nl"}),
+            ("nl", "native language (nl)"),
+        )
+
+        signals = _make_signals(3)
+
+        ru_bundle = CrawlBundle(
+            region_code="RU",
+            focus_topic="152-FZ",
+            signals=signals,
+            keywords=[],
+            competitors=[],
+            sources_ok=[],
+            errors=[],
+        )
+        ru_triage = _build_triage_prompt(ru_bundle)
+        self.assertIn("Russian (Русский)", ru_triage)
+        self.assertIn('language="ru"', ru_triage)
+        ru_prompt = _build_neon_synthesis_prompt(
+            bundle=ru_bundle,
+            curated_signals=signals,
+            triage_themes=[],
+            region_context={"profile": {"code": "RU", "language": "ru", "currency": "RUB"}},
+            max_opportunities=3,
+        )
+        self.assertIn("Russian (Русский)", ru_prompt)
+        self.assertIn('"target_language_code": "ru"', ru_prompt)
+        self.assertIn('"target_language_name": "Russian (Русский)"', ru_prompt)
+        self.assertIn('"content_language": "ru"', ru_prompt)
+        self.assertNotIn("Write all dossier fields in crisp English", ru_prompt)
+
+        es_bundle = CrawlBundle(
+            region_code="ES",
+            focus_topic="VeriFactu",
+            signals=signals,
+            keywords=[],
+            competitors=[],
+            sources_ok=[],
+            errors=[],
+        )
+        es_triage = _build_triage_prompt(es_bundle, region_language="es")
+        self.assertIn("Spanish (Español)", es_triage)
+        self.assertIn('language="es"', es_triage)
+        es_prompt = _build_neon_synthesis_prompt(
+            bundle=es_bundle,
+            curated_signals=signals,
+            triage_themes=[],
+            region_context={"profile": {"code": "ES", "language": "es", "currency": "EUR"}},
+            max_opportunities=3,
+        )
+        self.assertIn("Spanish (Español)", es_prompt)
+        self.assertIn('"target_language_code": "es"', es_prompt)
+        self.assertIn('"target_language_name": "Spanish (Español)"', es_prompt)
+        self.assertIn('"content_language": "es"', es_prompt)
+        self.assertNotIn("Write all dossier fields in crisp English", es_prompt)
+
+        us_bundle = CrawlBundle(
+            region_code="US",
+            focus_topic="devtools",
+            signals=signals,
+            keywords=[],
+            competitors=[],
+            sources_ok=[],
+            errors=[],
+        )
+        us_prompt = _build_neon_synthesis_prompt(
+            bundle=us_bundle,
+            curated_signals=signals,
+            triage_themes=[],
+            region_context={},
+            max_opportunities=3,
+        )
+        self.assertIn('"target_language_code": "en"', us_prompt)
+        self.assertIn('"target_language_name": "English"', us_prompt)
+        self.assertIn('"content_language": "en"', us_prompt)
+
+        de_bundle = CrawlBundle(
+            region_code="DE",
+            focus_topic="GoBD",
+            signals=signals,
+            keywords=[],
+            competitors=[],
+            sources_ok=[],
+            errors=[],
+        )
+        de_triage = _build_triage_prompt(de_bundle, region_language="de")
+        self.assertIn("German (Deutsch)", de_triage)
+        self.assertIn('language="de"', de_triage)
+        de_prompt = _build_neon_synthesis_prompt(
+            bundle=de_bundle,
+            curated_signals=signals,
+            triage_themes=[],
+            region_context={"profile": {"code": "DE", "language": "de"}},
+            max_opportunities=3,
+        )
+        self.assertIn("German (Deutsch)", de_prompt)
+        self.assertIn('"target_language_code": "de"', de_prompt)
+        self.assertIn('"target_language_name": "German (Deutsch)"', de_prompt)
+        self.assertIn('"content_language": "de"', de_prompt)
+        self.assertNotIn("Write all dossier fields in crisp English", de_prompt)
+
+        raw_opps = [
+            {
+                "title": "Opp without language",
+                "slug": "opp-no-lang",
+                "dossier": {"evidence_citations": [{"title": "s0", "url": signals[0]["url"]}]},
+            }
+        ]
+        grounded_ru = _ground_and_validate_opportunities(
+            raw_opps,
+            crawled_signals=signals,
+            max_opportunities=3,
+            region_language="ru",
+        )
+        self.assertEqual(grounded_ru[0]["dossier"]["content_language"], "ru")
+
+        grounded_de = _ground_and_validate_opportunities(
+            raw_opps,
+            crawled_signals=signals,
+            max_opportunities=3,
+            region_language="de-DE",
+        )
+        self.assertEqual(grounded_de[0]["dossier"]["content_language"], "de")
+
+        grounded_default = _ground_and_validate_opportunities(
+            raw_opps,
+            crawled_signals=signals,
+            max_opportunities=3,
+        )
+        self.assertEqual(grounded_default[0]["dossier"]["content_language"], "en")
 
 
 if __name__ == "__main__":

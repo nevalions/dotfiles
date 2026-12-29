@@ -1257,7 +1257,50 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
-def _build_triage_prompt(bundle: CrawlBundle) -> str:
+_LANGUAGE_LABELS: dict[str, str] = {
+    "ru": "Russian (Русский)",
+    "es": "Spanish (Español)",
+    "en": "English",
+    "de": "German (Deutsch)",
+    "fr": "French (Français)",
+    "pt": "Portuguese (Português)",
+    "tr": "Turkish (Türkçe)",
+    "pl": "Polish (Polski)",
+    "uk": "Ukrainian (Українська)",
+    "ja": "Japanese (日本語)",
+    "ko": "Korean (한국어)",
+    "zh": "Chinese (中文)",
+}
+
+_REGION_DEFAULT_LANGUAGES: dict[str, str] = {
+    "RU": "ru",
+    "ES": "es",
+}
+
+
+def _resolve_region_language(
+    region_code: str,
+    profile: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
+    raw_lang = ""
+    if isinstance(profile, Mapping):
+        raw_lang = str(profile.get("language") or "").strip()
+    if raw_lang:
+        primary = re.split(r"[-_]", raw_lang, maxsplit=1)[0].strip().lower()
+    else:
+        primary = ""
+    if not primary:
+        norm_region = str(region_code or "").strip().upper()
+        primary = _REGION_DEFAULT_LANGUAGES.get(norm_region, "en")
+    label = _LANGUAGE_LABELS.get(primary, f"native language ({primary})")
+    return primary, label
+
+
+def _build_triage_prompt(bundle: CrawlBundle, *, region_language: str | None = None) -> str:
+    lang_code, lang_label = _resolve_region_language(
+        bundle.region_code,
+        {"language": region_language} if region_language else None,
+    )
     compact_signals = [
         {
             "idx": idx,
@@ -1275,6 +1318,8 @@ def _build_triage_prompt(bundle: CrawlBundle) -> str:
         f"{bundle.region_code} (focus: {bundle.focus_topic or 'general emerging niches'}) by removing "
         "news fluff and picking the 20 highest-signal weak indicators of unmet B2B/prosumer pain, "
         "regulatory friction, incumbent hate, or hiring spikes.\n"
+        f"Write `emerging_themes[].theme` and `emerging_themes[].why_interesting` in natural {lang_label} "
+        f"(language=\"{lang_code}\").\n"
         "Respond ONLY with a JSON object: "
         '{"selected_indices": [int, ...], "emerging_themes": [{"theme": str, "why_interesting": str, "indices": [int]}]}\n\n'
         + json.dumps(compact_signals, ensure_ascii=False)
@@ -1289,8 +1334,13 @@ def _build_neon_synthesis_prompt(
     region_context: Mapping[str, Any],
     max_opportunities: int,
 ) -> str:
+    raw_profile = region_context.get("profile") if isinstance(region_context, Mapping) else None
+    profile_map = raw_profile if isinstance(raw_profile, Mapping) else None
+    lang_code, lang_label = _resolve_region_language(bundle.region_code, profile_map)
     payload = {
         "region_code": bundle.region_code,
+        "target_language_code": lang_code,
+        "target_language_name": lang_label,
         "focus_topic": bundle.focus_topic,
         "max_opportunities": max_opportunities,
         "region_profile": region_context.get("profile") or {"code": bundle.region_code},
@@ -1328,6 +1378,7 @@ def _build_neon_synthesis_prompt(
                 "arbitrage_score": 74.0,
                 "arbitrage_rationale": "Why this gap exists in this specific region right now",
                 "dossier": {
+                    "content_language": lang_code,
                     "origin_type": "pre_public_thesis",
                     "confidence_level": "hypothesis|proxy|measured",
                     "executive_summary": "2-3 sentence high-conviction thesis",
@@ -1395,7 +1446,16 @@ def _build_neon_synthesis_prompt(
         "or `dismissed_or_snoozed_do_not_repeat`.\n"
         "3. ANTI-HALLUCINATION: Every `evidence_citations[].url` MUST be copied verbatim from `crawled_signals[].url` below. "
         "Do NOT invent fake URLs. Label unmeasured estimates honestly (`hypothesis` or `estimated`) and measured HH.ru/demand counts (`measured`/`proxy`).\n"
-        "4. Write all dossier fields in crisp English (regional product/keyword terms may stay native where appropriate).\n"
+        f"4. NATIVE LANGUAGE MANDATE: ALL human-readable fields (`result_summary`, `title`, `arbitrage_rationale`, "
+        "`dossier.executive_summary`, `dossier.problem_statement`, `dossier.why_now_catalyst`, `dossier.target_buyer`, "
+        "`competitors[].weakness`, `unit_economics.pricing_model`, `unit_economics.price_range_local`, "
+        "`unit_economics.solo_arr_12m_est`, `unit_economics.acquisition_channels`, `unit_economics.regional_payment_compliance`, "
+        "`mvp_blueprint.core_features`, `mvp_blueprint.first_10_customers`, `mvp_blueprint.validation_48h_test`, "
+        f"`counter_thesis`, `evidence_citations[].snippet`) MUST be written in natural, idiomatic {lang_label} "
+        f'(`language="{lang_code}"`). For non-English regions (e.g., RU -> Russian, ES -> Spanish), do NOT write English prose; '
+        "keep only proper brand/API names or domain acronyms where standard locally. "
+        f"Keep `slug` (ASCII kebab-case), `dossier.content_language` (`{lang_code}`), `currency` (`RUB`/`EUR`/`USD`), and canonical machine enums "
+        "(`category`, `origin_type`, `confidence_level`, `trend_stage`, `saturation_level`, `volume_confidence`) strictly in their exact ASCII schema values.\n"
         "5. Every opportunity MUST include a real `counter_thesis` (why it could fail) and a concrete `validation_48h_test`.\n"
         "6. Respond ONLY with a single valid JSON object matching this exact schema:\n"
         + json.dumps(schema_hint, ensure_ascii=False)
@@ -1409,8 +1469,10 @@ def _ground_and_validate_opportunities(
     *,
     crawled_signals: Sequence[Mapping[str, Any]],
     max_opportunities: int,
+    region_language: str = "en",
 ) -> list[dict[str, Any]]:
     """Enforce zero hallucinated citation URLs and strict schema structure before ingest."""
+    resolved_lang, _ = _resolve_region_language("", {"language": region_language})
     by_url: dict[str, Mapping[str, Any]] = {}
     for sig in crawled_signals:
         u = str(sig.get("url") or "").strip()
@@ -1460,6 +1522,11 @@ def _ground_and_validate_opportunities(
             verified_cits = list(fallback_citations[:2])
 
         dossier["evidence_citations"] = verified_cits
+        raw_lang = str(dossier.get("content_language") or dossier.get("language") or "").strip()
+        dossier["content_language"] = (
+            _resolve_region_language("", {"language": raw_lang})[0] if raw_lang else resolved_lang
+        )
+        dossier.pop("language", None)
         dossier.setdefault("origin_type", "pre_public_thesis")
         dossier.setdefault("confidence_level", "hypothesis")
         dossier.setdefault("saturation_level", "blue_ocean")
@@ -1650,6 +1717,11 @@ class NicheResearcher:
         worker_id = self._worker_id(cfg)
         job_id = str(job.get("id") or "")
         region_code = _normalize_region(str(job.get("region_code") or cfg.default_region))
+        raw_profile = region_context.get("profile") if isinstance(region_context, Mapping) else None
+        region_lang_code, _ = _resolve_region_language(
+            region_code,
+            raw_profile if isinstance(raw_profile, Mapping) else None,
+        )
         focus_topic = str(job.get("focus_topic") or "").strip()
         max_opps = max(1, min(15, int(job.get("max_opportunities") or cfg.max_opportunities)))
         synth_model = str(job.get("model_tier") or cfg.synthesis_model or DEFAULT_SYNTHESIS_MODEL).strip()
@@ -1701,7 +1773,7 @@ class NicheResearcher:
                     lease_seconds=cfg.lease_seconds,
                 )
                 rc_t, out_t, _err_t = self._agy_runner(
-                    _build_triage_prompt(bundle),
+                    _build_triage_prompt(bundle, region_language=region_lang_code),
                     model=cfg.crawler_triage_model,
                     timeout_s=cfg.triage_timeout_s,
                     env_path=self._env_path,
@@ -1786,6 +1858,7 @@ class NicheResearcher:
                 synth_json["opportunities"],
                 crawled_signals=bundle.signals,
                 max_opportunities=max_opps,
+                region_language=region_lang_code,
             )
             if not verified_opps:
                 raise RuntimeError("Neon synthesis yielded zero valid opportunity dossiers")
