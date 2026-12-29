@@ -30,7 +30,7 @@ import xml.etree.ElementTree as ET
 from .artifacts import _cleanup_audit_env, prepare_isolated_agy_home
 from .jev_questions import DEFAULT_CONFIG_DIR, agy_model_args, read_secure_env_key
 from .ledger import FactoryLedger
-from .llm_router import request_json_with_socks_fallback
+from .llm_router import request_bytes_with_socks_fallback, request_json_with_socks_fallback
 from .schedules import (
     DEFAULT_MAX_LOOKBACK_HOURS,
     format_iso_utc,
@@ -592,92 +592,126 @@ class _TelegramPreviewParser(HTMLParser):
             self._cur_views.append(data)
 
 
-def _resolve_crawler_proxy_url(
-    *,
-    env: Mapping[str, str] | None = None,
-    env_path: Path | None = None,
-) -> str:
-    """Resolve optional SOCKS/HTTP egress proxy for international crawler fallbacks."""
-    active = os.environ if env is None else env
-    for key in ("NICHE_RESEARCHER_PROXY_URL", "AI_PROXY_URL", "AGY_PROXY_URL", "ALL_PROXY", "HTTPS_PROXY"):
-        val = str(active.get(key) or "").strip()
-        if val:
-            return val
-    for key in ("NICHE_RESEARCHER_PROXY_URL", "AI_PROXY_URL", "AGY_PROXY_URL"):
-        val = read_secure_env_key(key, env_path=env_path).strip()
-        if val:
-            return val
-    return ""
-
-
-def _curl_get_via_proxy(url: str, *, proxy_url: str, timeout_s: float = 15.0) -> bytes:
-    """Bounded GET via curl using an explicit SOCKS5/HTTP proxy (no shell)."""
-    proc = subprocess.run(
-        [
-            "curl",
-            "-sS",
-            "-L",
-            "--max-redirs",
-            "3",
-            "--max-time",
-            str(max(2.0, float(timeout_s))),
-            "--max-filesize",
-            str(MAX_CRAWL_BYTES),
-            "--proxy",
-            proxy_url,
-            "-A",
-            USER_AGENT,
-            "--fail",
-            url,
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=max(4.0, float(timeout_s) + 4.0),
-        check=False,
-    )
-    if proc.returncode != 0:
-        stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip()[:200]
-        raise urllib.error.URLError(stderr_txt or f"curl_proxy_rc_{proc.returncode}")
-    return bytes(proc.stdout[:MAX_CRAWL_BYTES])
-
-
-def _default_http_get(
-    url: str,
-    *,
-    timeout_s: float = 15.0,
-    proxy_url: str = "",
-    proxy_fetch_fn: Callable[[str, str, float], bytes] | None = None,
-    on_proxy_fallback: Callable[[str], None] | None = None,
-) -> bytes:
-    req = urllib.request.Request(
+def _default_http_get(url: str, *, timeout_s: float = 15.0) -> bytes:
+    return request_bytes_with_socks_fallback(
+        "GET",
         url,
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "application/json, application/xml, text/html;q=0.8, */*;q=0.5",
         },
-        method="GET",
+        timeout=timeout_s,
+        max_bytes=MAX_CRAWL_BYTES,
     )
+
+
+MAX_CRAWL_ERROR_ENTRIES = 20
+MAX_CRAWL_ERROR_LEN = 300
+MAX_SOURCE_HEALTH_ENTRIES = 64
+
+
+def _cap_crawl_errors(errors: Sequence[Any]) -> list[str]:
+    return [str(err)[:MAX_CRAWL_ERROR_LEN] for err in list(errors)[:MAX_CRAWL_ERROR_ENTRIES]]
+
+
+def _build_crawl_telemetry(
+    bundle: "CrawlBundle",
+    *,
+    region_code: str,
+    started_at_ts: float,
+    finished_at_ts: float,
+) -> dict[str, Any]:
+    sources_ok = [str(s) for s in bundle.sources_ok if str(s).strip()]
+    raw_errors = list(bundle.errors or ())
+    capped_errors = _cap_crawl_errors(raw_errors)
+    if not sources_ok:
+        health = "failed"
+    elif raw_errors:
+        health = "degraded"
+    else:
+        health = "healthy"
+    return {
+        "region_code": region_code,
+        "started_at": format_iso_utc(started_at_ts),
+        "finished_at": format_iso_utc(finished_at_ts),
+        "duration_ms": max(0, int(round((finished_at_ts - started_at_ts) * 1000.0))),
+        "signals_crawled": len(bundle.signals),
+        "keywords_added": len(bundle.keywords),
+        "competitors_added": len(bundle.competitors),
+        "sources_ok": sources_ok,
+        "sources_ok_count": len(sources_ok),
+        "crawl_errors": capped_errors,
+        "crawl_errors_count": len(raw_errors),
+        "source_health": health,
+    }
+
+
+def _update_source_health_map(
+    existing: Any,
+    crawl_telemetry: Mapping[str, Any],
+    *,
+    at: str,
+) -> dict[str, dict[str, Any]]:
+    health_map: dict[str, dict[str, Any]] = {}
+    if isinstance(existing, Mapping):
+        for k, v in existing.items():
+            name = str(k).strip()
+            if name and isinstance(v, Mapping):
+                health_map[name] = dict(v)
+
+    for raw_src in crawl_telemetry.get("sources_ok") or ():
+        name = str(raw_src).strip()
+        if not name:
+            continue
+        rec = dict(health_map.get(name) or {})
+        rec["status"] = "ok"
+        rec["last_seen_at"] = at
+        rec["last_ok_at"] = at
+        rec["ok_count"] = int(rec.get("ok_count") or 0) + 1
+        rec.setdefault("error_count", 0)
+        health_map[name] = rec
+
+    for raw_err in _cap_crawl_errors(crawl_telemetry.get("crawl_errors") or ()):
+        source_name = raw_err.partition(":")[0].strip() or "unknown"
+        rec = dict(health_map.get(source_name) or {})
+        rec["status"] = "error"
+        rec["last_seen_at"] = at
+        rec["last_error"] = raw_err
+        rec["error_count"] = int(rec.get("error_count") or 0) + 1
+        rec.setdefault("ok_count", 0)
+        health_map[source_name] = rec
+
+    if len(health_map) > MAX_SOURCE_HEALTH_ENTRIES:
+        ordered = sorted(
+            health_map.items(),
+            key=lambda item: str(item[1].get("last_seen_at") or ""),
+            reverse=True,
+        )[:MAX_SOURCE_HEALTH_ENTRIES]
+        health_map = dict(ordered)
+    return health_map
+
+
+def _latest_crawl_event_from_ledger(ledger: FactoryLedger | None) -> dict[str, Any] | None:
+    if ledger is None or not hasattr(ledger, "list_events"):
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = resp.read(MAX_CRAWL_BYTES + 1)
-            if len(data) > MAX_CRAWL_BYTES:
-                data = data[:MAX_CRAWL_BYTES]
-            return data
-    except urllib.error.HTTPError as exc:
-        retryable_http = exc.code in (403, 429, 502, 503, 504)
-        if not retryable_http or not proxy_url:
-            raise
-        if on_proxy_fallback is not None:
-            on_proxy_fallback(url)
-        runner = proxy_fetch_fn or (lambda u, p, t: _curl_get_via_proxy(u, proxy_url=p, timeout_s=t))
-        return runner(url, proxy_url, timeout_s)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        if not proxy_url:
-            raise
-        if on_proxy_fallback is not None:
-            on_proxy_fallback(url)
-        runner = proxy_fetch_fn or (lambda u, p, t: _curl_get_via_proxy(u, proxy_url=p, timeout_s=t))
-        return runner(url, proxy_url, timeout_s)
+        evs = ledger.list_events(kind="niche_researcher_crawl", limit=1)
+    except Exception:
+        return None
+    if not evs:
+        return None
+    payload = evs[-1].payload
+    return dict(payload) if isinstance(payload, Mapping) else None
+
+
+def _summarize_promotions_from_ledger(ledger: FactoryLedger | None, *, recent_limit: int = 5) -> dict[str, Any]:
+    if ledger is None or not hasattr(ledger, "summarize_niche_promotions"):
+        return {"total": 0, "recent": []}
+    try:
+        summary = ledger.summarize_niche_promotions(recent_limit=recent_limit)
+    except Exception:
+        return {"total": 0, "recent": []}
+    return dict(summary) if isinstance(summary, Mapping) else {"total": 0, "recent": []}
 
 
 @dataclass
@@ -691,8 +725,6 @@ class CrawlBundle:
     competitors: list[dict[str, Any]]
     sources_ok: list[str]
     errors: list[str]
-    proxy_fallback_used: bool = False
-    proxy_fallback_sources: list[str] | None = None
 
 
 class SuperCrawler:
@@ -703,48 +735,16 @@ class SuperCrawler:
         *,
         timeout_s: float = 15.0,
         fetch_fn: Callable[[str, float], bytes] | None = None,
-        proxy_url: str | None = None,
-        proxy_fetch_fn: Callable[[str, str, float], bytes] | None = None,
-        env: Mapping[str, str] | None = None,
-        env_path: Path | None = None,
     ) -> None:
         self.timeout_s = float(timeout_s)
-        self._explicit_fetch_fn = fetch_fn
-        self.proxy_url = (
-            str(proxy_url).strip()
-            if proxy_url is not None
-            else _resolve_crawler_proxy_url(env=env, env_path=env_path)
-        )
-        self._proxy_fetch_fn = proxy_fetch_fn
-        self._current_probe: str = ""
-        self._fallback_sources: set[str] = set()
-
-    def _fetch(self, url: str) -> bytes:
-        if self._explicit_fetch_fn is not None:
-            try:
-                return self._explicit_fetch_fn(url, self.timeout_s)
-            except (urllib.error.URLError, TimeoutError, OSError):
-                if not self.proxy_url or self._proxy_fetch_fn is None:
-                    raise
-                if self._current_probe:
-                    self._fallback_sources.add(self._current_probe)
-                return self._proxy_fetch_fn(url, self.proxy_url, self.timeout_s)
-        return _default_http_get(
-            url,
-            timeout_s=self.timeout_s,
-            proxy_url=self.proxy_url,
-            proxy_fetch_fn=self._proxy_fetch_fn,
-            on_proxy_fallback=lambda _u: (
-                self._fallback_sources.add(self._current_probe) if self._current_probe else None
-            ),
-        )
+        self._fetch_fn = fetch_fn or (lambda url, t: _default_http_get(url, timeout_s=t))
 
     def _get_json(self, url: str) -> Any:
-        raw = self._fetch(url)
+        raw = self._fetch_fn(url, self.timeout_s)
         return json.loads(raw.decode("utf-8", errors="replace"))
 
     def _get_text(self, url: str) -> str:
-        raw = self._fetch(url)
+        raw = self._fetch_fn(url, self.timeout_s)
         return raw.decode("utf-8", errors="replace")
 
     def crawl(
@@ -769,17 +769,13 @@ class SuperCrawler:
         competitors: list[dict[str, Any]] = []
         sources_ok: list[str] = []
         errors: list[str] = []
-        self._fallback_sources = set()
 
         def _run_probe(name: str, fn: Callable[[], None]) -> None:
-            self._current_probe = name
             try:
                 fn()
                 sources_ok.append(name)
             except Exception as exc:
                 errors.append(f"{name}:{type(exc).__name__}:{str(exc)[:140]}")
-            finally:
-                self._current_probe = ""
 
         # 1. Region-specific primary leading-indicator probes
         if norm == "RU":
@@ -839,8 +835,6 @@ class SuperCrawler:
             competitors=competitors[:50],
             sources_ok=sources_ok,
             errors=errors,
-            proxy_fallback_used=bool(self._fallback_sources),
-            proxy_fallback_sources=sorted(self._fallback_sources),
         )
 
     def _crawl_habr_ru(self, focus: str, out: list[dict[str, Any]]) -> None:
@@ -1564,7 +1558,7 @@ class NicheResearcher:
     def _crawler(self, cfg: NicheResearcherConfig) -> SuperCrawler:
         if self._explicit_crawler is not None:
             return self._explicit_crawler
-        return SuperCrawler(timeout_s=cfg.crawler_timeout_s, env=self._env, env_path=self._env_path)
+        return SuperCrawler(timeout_s=cfg.crawler_timeout_s)
 
     def has_pending_wake(self, cfg: NicheResearcherConfig | None = None) -> bool:
         active = cfg or load_niche_researcher_config(self.config_path, env=self._env)
@@ -1660,6 +1654,7 @@ class NicheResearcher:
         max_opps = max(1, min(15, int(job.get("max_opportunities") or cfg.max_opportunities)))
         synth_model = str(job.get("model_tier") or cfg.synthesis_model or DEFAULT_SYNTHESIS_MODEL).strip()
         telemetry_summary: dict[str, Any] = {}
+        crawl_telemetry: dict[str, Any] | None = None
 
         try:
             # Stage A: Multi-source regional Super Crawl
@@ -1672,19 +1667,20 @@ class NicheResearcher:
                 stage_detail={"region_code": region_code, "focus_topic": focus_topic},
                 lease_seconds=cfg.lease_seconds,
             )
+            crawl_started_at = float(self.now_fn())
             bundle = self._crawler(cfg).crawl(
                 region_code=region_code,
                 focus_topic=focus_topic,
                 region_context=region_context,
             )
-
-            crawl_stage_telemetry = {
-                "signals_crawled": len(bundle.signals),
-                "sources_ok": list(bundle.sources_ok),
-                "crawl_errors": list(bundle.errors)[:12],
-                "proxy_fallback_used": bool(bundle.proxy_fallback_used),
-                "proxy_fallback_sources": list(bundle.proxy_fallback_sources or []),
-            }
+            crawl_finished_at = float(self.now_fn())
+            crawl_telemetry = _build_crawl_telemetry(
+                bundle,
+                region_code=region_code,
+                started_at_ts=crawl_started_at,
+                finished_at_ts=crawl_finished_at,
+            )
+            telemetry_summary["crawl"] = crawl_telemetry
 
             # Stage B: Optional Helium triage compression
             curated_signals: list[dict[str, Any]] = list(bundle.signals[:35])
@@ -1698,7 +1694,10 @@ class NicheResearcher:
                     progress_message=(
                         f"Triaging {len(bundle.signals)} signals with {cfg.crawler_triage_model}"
                     ),
-                    stage_detail=crawl_stage_telemetry,
+                    stage_detail={
+                        "signals_crawled": len(bundle.signals),
+                        "sources_ok": bundle.sources_ok,
+                    },
                     lease_seconds=cfg.lease_seconds,
                 )
                 rc_t, out_t, _err_t = self._agy_runner(
@@ -1743,7 +1742,6 @@ class NicheResearcher:
                     "curated_signals": len(curated_signals),
                     "keywords_found": len(bundle.keywords),
                     "competitors_found": len(bundle.competitors),
-                    **crawl_stage_telemetry,
                 },
                 lease_seconds=cfg.lease_seconds,
             )
@@ -1817,8 +1815,7 @@ class NicheResearcher:
                 "opportunities_created": len(verified_opps),
                 "sources_ok": bundle.sources_ok,
                 "crawl_errors": bundle.errors,
-                "proxy_fallback_used": bool(bundle.proxy_fallback_used),
-                "proxy_fallback_sources": list(bundle.proxy_fallback_sources or []),
+                "crawl_telemetry": crawl_telemetry,
                 "model_used": str(telemetry_summary.get("synthesis", {}).get("model") or synth_model),
                 "completed": completed,
             }
@@ -1828,12 +1825,15 @@ class NicheResearcher:
                 client.fail_job(job_id, worker_id=worker_id, error_message=err_msg)
             except Exception:
                 pass
-            return {
+            failure_out: dict[str, Any] = {
                 "ok": False,
                 "job_id": job_id,
                 "region_code": region_code,
                 "error": err_msg,
             }
+            if crawl_telemetry is not None:
+                failure_out["crawl_telemetry"] = crawl_telemetry
+            return failure_out
 
     def tick(self, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:
         """Poll Niche Finder for on-demand jobs or fire the daily 06:00 MSK schedule."""
@@ -1885,21 +1885,62 @@ class NicheResearcher:
             job=job,
             region_context=region_ctx if isinstance(region_ctx, Mapping) else {},
         )
-        state["last_run_at"] = format_iso_utc(now_ts)
-        state["last_job_id"] = str(job.get("id") or "")
+        run_at = format_iso_utc(now_ts)
+        job_id_str = str(job.get("id") or "")
+        crawl_telemetry = result.get("crawl_telemetry")
+        state["last_run_at"] = run_at
+        state["last_job_id"] = job_id_str
         state["last_ok"] = bool(result.get("ok"))
+        recent_entry: dict[str, Any] = {
+            "job_id": result.get("job_id"),
+            "region_code": result.get("region_code"),
+            "ok": result.get("ok"),
+            "opportunities_created": result.get("opportunities_created", 0),
+            "at": run_at,
+            "error": result.get("error"),
+            "model_used": result.get("model_used"),
+        }
+        if isinstance(crawl_telemetry, Mapping):
+            crawl_record = {
+                **dict(crawl_telemetry),
+                "job_id": job_id_str,
+                "at": run_at,
+            }
+            state["last_crawl"] = crawl_record
+            state["source_health"] = _update_source_health_map(
+                state.get("source_health"),
+                crawl_telemetry,
+                at=run_at,
+            )
+            recent_entry.update(
+                {
+                    "signals_crawled": int(crawl_telemetry.get("signals_crawled") or 0),
+                    "keywords_added": int(crawl_telemetry.get("keywords_added") or 0),
+                    "competitors_added": int(crawl_telemetry.get("competitors_added") or 0),
+                    "sources_ok": list(crawl_telemetry.get("sources_ok") or ()),
+                    "sources_ok_count": int(crawl_telemetry.get("sources_ok_count") or 0),
+                    "crawl_errors": _cap_crawl_errors(crawl_telemetry.get("crawl_errors") or ()),
+                    "crawl_errors_count": int(crawl_telemetry.get("crawl_errors_count") or 0),
+                    "source_health": str(crawl_telemetry.get("source_health") or "failed"),
+                }
+            )
+            if not getattr(self.ledger, "read_only", False) and hasattr(self.ledger, "record_event"):
+                try:
+                    self.ledger.record_event(
+                        "niche_researcher_crawl",
+                        {
+                            **crawl_record,
+                            "ok": bool(result.get("ok")),
+                            "opportunities_created": int(result.get("opportunities_created") or 0),
+                            "model_used": result.get("model_used"),
+                            "error": result.get("error"),
+                        },
+                        lane_id=job_id_str or None,
+                    )
+                except Exception:
+                    pass
         recent = list(state.get("recent_jobs") or [])
-        recent.insert(
-            0,
-            {
-                "job_id": result.get("job_id"),
-                "region_code": result.get("region_code"),
-                "ok": result.get("ok"),
-                "opportunities_created": result.get("opportunities_created", 0),
-                "at": format_iso_utc(now_ts),
-                "error": result.get("error"),
-            },
-        )
+        recent.insert(0, recent_entry)
         state["recent_jobs"] = recent[:20]
         self._save_state(cfg, state)
         return result
@@ -1932,6 +1973,13 @@ class NicheResearcher:
         now_ts = float(self.now_fn())
         next_dt = next_fire_time(cfg.schedule_cron, cfg.schedule_tz, now_ts=now_ts)
         token_configured = bool(load_niche_api_token(env=self._env, env_path=self._env_path))
+        last_crawl = state.get("last_crawl")
+        if not isinstance(last_crawl, Mapping):
+            last_crawl = _latest_crawl_event_from_ledger(self.ledger)
+        else:
+            last_crawl = dict(last_crawl)
+        raw_source_health = state.get("source_health")
+        source_health = dict(raw_source_health) if isinstance(raw_source_health, Mapping) else {}
         payload: dict[str, Any] = {
             "config_path": str(
                 Path(self.config_path).expanduser()
@@ -1946,7 +1994,12 @@ class NicheResearcher:
             "next_scheduled_run_local": format_local_datetime(next_dt) if next_dt else None,
             "last_scheduled_slot_key": state.get("last_scheduled_slot_key"),
             "last_run_at": state.get("last_run_at"),
+            "last_job_id": state.get("last_job_id"),
+            "last_ok": state.get("last_ok"),
+            "last_crawl": last_crawl,
+            "source_health": source_health,
             "recent_jobs": list(state.get("recent_jobs") or [])[:10],
+            "promotions": _summarize_promotions_from_ledger(self.ledger, recent_limit=5),
         }
         if check_remote and token_configured:
             try:
@@ -1954,6 +2007,63 @@ class NicheResearcher:
             except Exception as exc:
                 payload["remote_error"] = str(exc)
         return payload
+
+
+def summarize_niche_researcher_state(
+    ledger: FactoryLedger | None = None,
+    *,
+    config_path: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    env_path: Path | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Return a read-only, zero-network, token-safe Niche Researcher summary."""
+    active_env = os.environ if env is None else env
+    cfg = load_niche_researcher_config(config_path, env=active_env)
+    state_path = Path(cfg.state_file).expanduser() if cfg.state_file else default_niche_researcher_state_path(active_env)
+    state: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except (OSError, ValueError):
+            state = {}
+    now_ts = float(now) if now is not None else time.time()
+    next_dt = next_fire_time(cfg.schedule_cron, cfg.schedule_tz, now_ts=now_ts)
+    wake_path = Path(cfg.wake_file).expanduser() if cfg.wake_file else default_niche_research_wake_path(active_env)
+    token_configured = bool(load_niche_api_token(env=active_env, env_path=env_path))
+    last_crawl = state.get("last_crawl")
+    if not isinstance(last_crawl, Mapping):
+        last_crawl = _latest_crawl_event_from_ledger(ledger)
+    else:
+        last_crawl = dict(last_crawl)
+    raw_source_health = state.get("source_health")
+    source_health = dict(raw_source_health) if isinstance(raw_source_health, Mapping) else {}
+    worker_id = cfg.worker_id or f"factory-niche-{socket.gethostname()}"
+    cfg_dict = {
+        k: v
+        for k, v in cfg.to_dict().items()
+        if "token" not in str(k).lower() or k == "token_configured"
+    }
+    return {
+        "enabled": bool(cfg.enabled),
+        "paused": bool(cfg.paused),
+        "config": cfg_dict,
+        "worker_id": worker_id,
+        "token_configured": token_configured,
+        "wake_pending": has_research_wake_marker(wake_path=wake_path, env=active_env),
+        "next_scheduled_run_utc": format_iso_utc(next_dt.timestamp()) if next_dt else None,
+        "next_scheduled_run_local": format_local_datetime(next_dt) if next_dt else None,
+        "last_scheduled_slot_key": state.get("last_scheduled_slot_key"),
+        "last_run_at": state.get("last_run_at"),
+        "last_job_id": state.get("last_job_id"),
+        "last_ok": state.get("last_ok"),
+        "last_crawl": last_crawl,
+        "source_health": source_health,
+        "recent_jobs": list(state.get("recent_jobs") or [])[:10],
+        "promotions": _summarize_promotions_from_ledger(ledger, recent_limit=5),
+    }
 
 
 def tick_niche_researcher(
@@ -1966,61 +2076,3 @@ def tick_niche_researcher(
     """Convenience entry point used by `factory-ctl niche-research tick`."""
     watcher = NicheResearcher(ledger, config_path=config_path)
     return watcher.tick(force=force, dry_run=dry_run)
-
-
-def summarize_niche_researcher_state(
-    ledger: FactoryLedger,
-    *,
-    config_path: str | Path | None = None,
-    env: Mapping[str, str] | None = None,
-    env_path: Path | None = None,
-    now_fn: Callable[[], float] | None = None,
-) -> dict[str, Any]:
-    """Build compact non-secret status + token-usage rollup for `factory-hq` snapshots."""
-    watcher = NicheResearcher(
-        ledger,
-        config_path=config_path,
-        env=env,
-        env_path=env_path,
-        now_fn=now_fn,
-    )
-    st = watcher.status(check_remote=False)
-    cfg = st.get("config") if isinstance(st.get("config"), Mapping) else {}
-    usage_rows = (
-        ledger.list_token_usage(scope="niche_researcher")
-        if hasattr(ledger, "list_token_usage")
-        else []
-    )
-    input_tokens = sum(int(getattr(r, "input_tokens", 0) or 0) for r in usage_rows)
-    output_tokens = sum(int(getattr(r, "output_tokens", 0) or 0) for r in usage_rows)
-    reasoning_tokens = sum(int(getattr(r, "reasoning_tokens", 0) or 0) for r in usage_rows)
-    api_calls = sum(int(getattr(r, "api_calls", 0) or 0) for r in usage_rows)
-    known_costs = [
-        float(getattr(r, "cost_usd"))
-        for r in usage_rows
-        if getattr(r, "cost_usd", None) is not None
-    ]
-    return {
-        "enabled": bool(cfg.get("enabled", False)),
-        "paused": bool(cfg.get("paused", False)),
-        "worker_id": str(st.get("worker_id") or ""),
-        "default_region": str(cfg.get("default_region") or "RU"),
-        "synthesis_model": str(cfg.get("synthesis_model") or DEFAULT_SYNTHESIS_MODEL),
-        "crawler_triage_model": str(cfg.get("crawler_triage_model") or DEFAULT_TRIAGE_MODEL),
-        "schedule_cron": str(cfg.get("schedule_cron") or DEFAULT_SCHEDULE_CRON),
-        "schedule_tz": str(cfg.get("schedule_tz") or DEFAULT_SCHEDULE_TZ),
-        "token_configured": bool(st.get("token_configured", False)),
-        "wake_pending": bool(st.get("wake_pending", False)),
-        "next_scheduled_run_utc": st.get("next_scheduled_run_utc"),
-        "last_scheduled_slot_key": st.get("last_scheduled_slot_key"),
-        "last_run_at": st.get("last_run_at"),
-        "recent_jobs": list(st.get("recent_jobs") or [])[:5],
-        "token_usage": {
-            "records": len(usage_rows),
-            "api_calls": api_calls,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "reasoning_tokens": reasoning_tokens,
-            "cost_usd": round(sum(known_costs), 6) if known_costs else None,
-        },
-    }

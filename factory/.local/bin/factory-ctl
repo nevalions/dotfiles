@@ -168,6 +168,7 @@ from lib.niche_researcher import (  # noqa: E402
     load_niche_api_token,
     load_niche_researcher_config,
     save_niche_researcher_config,
+    summarize_niche_researcher_state,
     tick_niche_researcher,
 )
 from lib.proactive import (  # noqa: E402
@@ -1880,6 +1881,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             proactive_cfg=load_proactive_config(),
             fleet_cfg=fleet_cfg,
             kube_watch_cfg=load_kube_watch_config(),
+            niche_research_cfg=load_niche_researcher_config(),
             releases_cfg=load_releases_config(),
             gates=active_gates,
             fleet_hosts=[s.summary_dict() for s in fleet_snaps],
@@ -1901,6 +1903,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         wiki_queue_fn=ro_ledger.wiki_queue_summary,
         wiki_hub_fn=None if fast_core_only else (lambda: inspect_wiki_hub(load_wiki_config())),
         git_freshness_fn=None if fast_core_only else (lambda: summarize_repo_freshness(evaluate_local_freshness(fetch=False))),
+        niche_research_fn=lambda: summarize_niche_researcher_state(ro_ledger),
         parse_since_fn=parse_since,
         max_lanes=resolve_max_lanes(getattr(args, "max_lanes", None), fleet_config=fleet_cfg),
         is_master=fleet_cfg.is_master() and not local_only,

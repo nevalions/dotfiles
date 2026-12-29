@@ -25,8 +25,8 @@ if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
 from lib.beads import BeadIssue  # noqa: E402
-from lib.fleet import RemoteHostSnapshot  # noqa: E402
-from lib.hq_snapshot import DESCRIPTION_LIMIT, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
+from lib.fleet import FleetConfig, RemoteHostSnapshot  # noqa: E402
+from lib.hq_snapshot import DESCRIPTION_LIMIT, build_config_snapshot, build_hq_snapshot, collect_hq_snapshot  # noqa: E402
 from lib.ledger import (  # noqa: E402
     AgentTaskRecord,
     AlertRecord,
@@ -40,6 +40,7 @@ from lib.ledger import (  # noqa: E402
     SkillObservationRecord,
     TokenUsageRecord,
 )
+from lib.proactive import ProactiveConfig  # noqa: E402
 from lib.progress import ProgressSnapshot  # noqa: E402
 from lib.skills_report import compute_skills_report  # noqa: E402
 from lib.stats import compute_stats  # noqa: E402
@@ -1193,6 +1194,115 @@ class HqTuiReadOnlyTests(unittest.TestCase):
         self.assertEqual(at["by_role_model"]["build:gemini-helium-high"]["median_duration_seconds"], 50.0)
         self.assertEqual(at["by_role_model"]["brain:gemini-4-neon-high"]["total"], 1)
         self.assertEqual(at["by_role_model"]["brain:gemini-4-neon-high"]["median_duration_seconds"], 30.0)
+
+    def test_niche_research_config_sanitization_and_snapshot_collection(self) -> None:
+        from lib.niche_researcher import (
+            NicheResearcherConfig,
+            save_niche_researcher_config,
+            summarize_niche_researcher_state,
+        )
+
+        cfg_out = build_config_snapshot(
+            proactive_cfg=ProactiveConfig(),
+            fleet_cfg=FleetConfig(),
+            niche_research_cfg={
+                "enabled": True,
+                "paused": False,
+                "base_url": "https://niches.butakov.su",
+                "api_token": "secret-should-be-stripped",
+                "token_configured": True,
+            },
+        )
+        self.assertIn("niche_research", cfg_out)
+        self.assertNotIn("api_token", cfg_out["niche_research"])
+        self.assertTrue(cfg_out["niche_research"]["token_configured"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            nr_cfg_path = root / "niche-researcher.json"
+            nr_state_path = root / "niche-state.json"
+            save_niche_researcher_config(
+                NicheResearcherConfig(
+                    enabled=True,
+                    paused=False,
+                    default_region="ES",
+                    state_file=str(nr_state_path),
+                    wake_file=str(root / "wake.json"),
+                ),
+                config_path=nr_cfg_path,
+            )
+            nr_state_path.write_text(
+                json.dumps(
+                    {
+                        "last_run_at": "2026-12-29T03:05:00Z",
+                        "last_job_id": "nr-42",
+                        "last_ok": True,
+                        "last_crawl": {
+                            "job_id": "nr-42",
+                            "region_code": "ES",
+                            "signals_crawled": 12,
+                            "sources_ok": ["reddit_es", "meneame_es"],
+                            "sources_ok_count": 2,
+                            "crawl_errors": [],
+                            "crawl_errors_count": 0,
+                            "source_health": "healthy",
+                            "duration_ms": 840,
+                        },
+                        "recent_jobs": [
+                            {
+                                "job_id": "nr-42",
+                                "region_code": "ES",
+                                "ok": True,
+                                "opportunities_created": 3,
+                                "sources_ok_count": 2,
+                                "crawl_errors_count": 0,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ledger.record_niche_promotion(
+                idempotency_key="promo-es-1",
+                cluster_id=12,
+                repo="niche-finder",
+                repo_path="/home/linroot/code/niche-finder",
+                issue_id="nf-202",
+                title="VeriFactu SMB helper",
+                requested_by="linroot",
+                note="",
+                payload={},
+                now=NOW - 60,
+            )
+            ro_ledger = FactoryLedger(db_path=root / "state.db", read_only=True)
+            snap = collect_hq_snapshot(
+                beads_fn=lambda: {
+                    "repos_scanned": 0,
+                    "repos_with_beads": 0,
+                    "repo_paths": [],
+                    "status_counts": {},
+                    "errors": {},
+                    "issues": [],
+                },
+                ledger=ro_ledger,
+                niche_research_fn=lambda: summarize_niche_researcher_state(
+                    ro_ledger,
+                    config_path=nr_cfg_path,
+                    env={"NICHE_FINDER_API_TOKEN": "top-secret-value"},
+                    now=NOW,
+                ),
+            )
+        encoded = json.dumps(snap)
+        self.assertNotIn("top-secret-value", encoded)
+        nr = snap["niche_research"]
+        self.assertIsInstance(nr, dict)
+        self.assertTrue(nr["enabled"])
+        self.assertTrue(nr["token_configured"])
+        self.assertEqual(nr["last_crawl"]["source_health"], "healthy")
+        self.assertEqual(nr["last_crawl"]["signals_crawled"], 12)
+        self.assertEqual(nr["promotions"]["total"], 1)
+        self.assertEqual(nr["promotions"]["recent"][0]["issue_id"], "nf-202")
 
 
 if __name__ == "__main__":

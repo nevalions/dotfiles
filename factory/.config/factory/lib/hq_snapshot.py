@@ -1034,6 +1034,7 @@ def build_config_snapshot(
     kube_watch_cfg: KubeWatchConfig | None = None,
     thinker_watch_cfg: Any = None,
     dispatcher_cfg: Any = None,
+    niche_research_cfg: Mapping[str, Any] | Any = None,
     releases_cfg: ReleasesConfig | None = None,
     gates: Mapping[str, bool] | None = None,
     fleet_hosts: Sequence[Mapping[str, Any]] = (),
@@ -1178,6 +1179,11 @@ def build_config_snapshot(
         if isinstance(dp_out, dict):
             dp_out = {k: v for k, v in dp_out.items() if "token" not in str(k).lower()}
         out["dispatcher"] = dp_out
+    if niche_research_cfg is not None:
+        nr_out = niche_research_cfg.to_dict() if hasattr(niche_research_cfg, "to_dict") else dict(niche_research_cfg)
+        if isinstance(nr_out, dict):
+            nr_out = {k: v for k, v in nr_out.items() if "token" not in str(k).lower() or k == "token_configured"}
+        out["niche_research"] = nr_out
     return out
 
 
@@ -1248,7 +1254,7 @@ def build_hq_snapshot(
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     proactive_summary: Mapping[str, Any] | None = None,
     dispatcher_summary: Mapping[str, Any] | None = None,
-    niche_researcher_summary: Mapping[str, Any] | None = None,
+    niche_research_summary: Mapping[str, Any] | None = None,
     config_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
@@ -1495,9 +1501,7 @@ def build_hq_snapshot(
         },
         "proactive": proactive_out,
         "dispatcher": _jsonable(dispatcher_summary) if dispatcher_summary is not None else None,
-        "niche_researcher": (
-            _jsonable(niche_researcher_summary) if niche_researcher_summary is not None else None
-        ),
+        "niche_research": _jsonable(niche_research_summary) if niche_research_summary is not None else None,
         "autospawn_repos": autospawn_repos,
         "config": _jsonable(config_summary) if config_summary is not None else None,
         "errors": dict(errors or {}),
@@ -1532,6 +1536,7 @@ def collect_hq_snapshot(
     wiki_queue_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     wiki_hub_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     git_freshness_fn: Callable[[], Mapping[str, Any] | None] | None = None,
+    niche_research_fn: Callable[[], Mapping[str, Any] | None] | None = None,
     parse_since_fn: Callable[[str], float | None] | None = None,
     max_lanes: int = DEFAULT_MAX_LANES,
     is_master: bool = False,
@@ -1734,13 +1739,16 @@ def collect_hq_snapshot(
             dispatcher_summary = summarize_dispatcher_state(ledger)
         except Exception as exc:
             errors["dispatcher"] = f"{type(exc).__name__}: {exc}"
-    niche_researcher_summary = None
-    try:
-        from .niche_researcher import summarize_niche_researcher_state
+    niche_research_summary = None
+    if niche_research_fn is not None:
+        niche_research_summary = _try("niche_research", niche_research_fn, None)
+    else:
+        try:
+            from .niche_researcher import summarize_niche_researcher_state
 
-        niche_researcher_summary = summarize_niche_researcher_state(ledger)
-    except Exception as exc:
-        errors["niche_researcher"] = f"{type(exc).__name__}: {exc}"
+            niche_research_summary = summarize_niche_researcher_state(ledger)
+        except Exception as exc:
+            errors["niche_research"] = f"{type(exc).__name__}: {exc}"
 
     effective_max_lanes = resolve_fleet_max_lanes(
         max_lanes,
@@ -1768,7 +1776,7 @@ def collect_hq_snapshot(
         fleet_hosts=fleet_hosts,
         proactive_summary=proactive_summary,
         dispatcher_summary=dispatcher_summary,
-        niche_researcher_summary=niche_researcher_summary,
+        niche_research_summary=niche_research_summary,
         config_summary=config_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,

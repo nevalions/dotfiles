@@ -3538,3 +3538,118 @@ test("summarizeBdError and beadsView surface Error line over leading bd Warning 
   assert.equal(info.lines[0], "cluster-agent: Error: no beads database found");
   assert.ok(info.lines.some((ln) => ln.includes("permissions 0755")), "expanded attention keeps chmod warning context");
 });
+
+test("config tab renders Niche Researcher telemetry, promotions, recent jobs, actions, and empty state", async () => {
+  const snap = {
+    ...SNAPSHOT,
+    hq_machine: "bay-claw",
+    niche_research: {
+      enabled: true,
+      paused: false,
+      worker_id: "worker-bay",
+      token_configured: true,
+      wake_pending: true,
+      next_scheduled_run_local: "2026-12-30 06:00 MSK",
+      next_scheduled_run_utc: "2026-12-30T03:00:00Z",
+      last_run_at: new Date(NOW * 1000 - 120000).toISOString(),
+      last_job_id: "nr-99",
+      last_ok: true,
+      config: {
+        enabled: true,
+        paused: false,
+        base_url: "https://niches.butakov.su",
+        default_region: "ES",
+        schedule_cron: "0 6 * * *",
+        schedule_tz: "Europe/Moscow",
+      },
+      last_crawl: {
+        job_id: "nr-99",
+        region_code: "ES",
+        source_health: "degraded",
+        signals_crawled: 17,
+        keywords_added: 5,
+        competitors_added: 3,
+        sources_ok: ["reddit_es", "meneame_es"],
+        sources_ok_count: 2,
+        crawl_errors: ["hn_benchmark:TimeoutError:slow"],
+        crawl_errors_count: 1,
+        duration_ms: 920,
+      },
+      promotions: {
+        total: 2,
+        recent: [
+          { issue_id: "nf-202", repo: "niche-finder", title: "VeriFactu SMB" },
+        ],
+      },
+      recent_jobs: [
+        {
+          job_id: "nr-99",
+          region_code: "ES",
+          ok: true,
+          opportunities_created: 3,
+          sources_ok_count: 2,
+          crawl_errors_count: 1,
+        },
+      ],
+    },
+  };
+
+  const { view, cx, sink, settle } = await boot(snap, { props: { tab: "config" } });
+  sink.handlers.length = 0;
+  const out = text(view.render(cx)[ELEMENT]);
+  assert.match(out, /Niche Researcher/);
+  assert.match(out, /niche-research active/);
+  assert.match(out, /2026-12-30 06:00 MSK/);
+  assert.match(out, /wake pending/);
+  assert.match(out, /degraded/);
+  assert.match(out, /17 signals/);
+  assert.match(out, /reddit_es, meneame_es/);
+  assert.match(out, /hn_benchmark:TimeoutError:slow/);
+  assert.match(out, /2 total/);
+  assert.match(out, /nf-202/);
+  assert.match(out, /VeriFactu SMB/);
+  assert.match(out, /nr-99/);
+
+  const clickAndCheck = async (labelPart, expectedArgs) => {
+    sink.handlers.length = 0;
+    view.render(cx);
+    sink.execs.length = 0;
+    const btn = sink.handlers.find((h) => h.kind === "on_click" && text(h.node).includes(labelPart));
+    assert.ok(btn, `expected button matching ${labelPart}`);
+    btn.fn({}, cx);
+    await settle();
+    const call = sink.execs.find((e) => e.args.includes("niche-research"));
+    assert.ok(call, `expected niche-research exec for ${labelPart}`);
+    assert.deepEqual(call.args, expectedArgs);
+  };
+
+  await clickAndCheck("Tick now", ["--on", "bay-claw", "niche-research", "tick"]);
+  const nrEnBtn = sink.handlers.find((h) => h.kind === "on_click" && h.node?.id === "btn-cfg-nr-en");
+  assert.ok(nrEnBtn, "expected cfg-nr-en button");
+  sink.execs.length = 0;
+  nrEnBtn.fn({}, cx);
+  await settle();
+  assert.deepEqual(sink.execs.find((e) => e.args.includes("niche-research"))?.args, [
+    "--on",
+    "bay-claw",
+    "niche-research",
+    "init",
+    "--disabled",
+  ]);
+  const nrPaBtn = sink.handlers.find((h) => h.kind === "on_click" && h.node?.id === "btn-cfg-nr-pa");
+  assert.ok(nrPaBtn, "expected cfg-nr-pa button");
+  sink.execs.length = 0;
+  nrPaBtn.fn({}, cx);
+  await settle();
+  assert.deepEqual(sink.execs.find((e) => e.args.includes("niche-research"))?.args, [
+    "--on",
+    "bay-claw",
+    "niche-research",
+    "pause",
+  ]);
+
+  const emptySnap = { ...SNAPSHOT, niche_research: null };
+  const bootedEmpty = await boot(emptySnap, { props: { tab: "config" } });
+  const emptyOut = text(bootedEmpty.view.render(bootedEmpty.cx)[ELEMENT]);
+  assert.match(emptyOut, /Niche Researcher config unavailable/);
+});

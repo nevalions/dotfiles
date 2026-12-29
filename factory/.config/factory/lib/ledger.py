@@ -7252,8 +7252,83 @@ def _attach_niche_promotion_methods() -> None:
         assert saved is not None
         return saved
 
+    def list_niche_promotions(self: FactoryLedger, *, limit: int = 20) -> list[dict[str, Any]]:
+        safe_limit = max(1, int(limit))
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM niche_promotions
+                    ORDER BY created_at DESC, idempotency_key DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        return [
+            {
+                "idempotency_key": str(row["idempotency_key"]),
+                "cluster_id": row["cluster_id"],
+                "repo": str(row["repo"] or ""),
+                "repo_path": str(row["repo_path"] or ""),
+                "issue_id": str(row["issue_id"] or ""),
+                "title": str(row["title"] or ""),
+                "requested_by": str(row["requested_by"] or ""),
+                "note": str(row["note"] or ""),
+                "payload": self._parse_json(row["payload_json"], {}),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def summarize_niche_promotions(self: FactoryLedger, *, recent_limit: int = 5) -> dict[str, Any]:
+        safe_limit = max(0, int(recent_limit))
+        try:
+            with self._connect() as conn:
+                total_row = conn.execute("SELECT COUNT(*) AS cnt FROM niche_promotions").fetchone()
+                total = int(total_row["cnt"]) if total_row is not None else 0
+                rows = (
+                    conn.execute(
+                        """
+                        SELECT idempotency_key, cluster_id, repo, issue_id, title, requested_by, created_at, updated_at
+                        FROM niche_promotions
+                        ORDER BY created_at DESC, idempotency_key DESC
+                        LIMIT ?
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+                    if safe_limit > 0
+                    else []
+                )
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {"total": 0, "recent": []}
+            raise
+        return {
+            "total": total,
+            "recent": [
+                {
+                    "idempotency_key": str(row["idempotency_key"]),
+                    "cluster_id": row["cluster_id"],
+                    "repo": str(row["repo"] or ""),
+                    "issue_id": str(row["issue_id"] or ""),
+                    "title": str(row["title"] or ""),
+                    "requested_by": str(row["requested_by"] or ""),
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            ],
+        }
+
     FactoryLedger.get_niche_promotion = get_niche_promotion  # type: ignore[attr-defined]
     FactoryLedger.record_niche_promotion = record_niche_promotion  # type: ignore[attr-defined]
+    FactoryLedger.list_niche_promotions = list_niche_promotions  # type: ignore[attr-defined]
+    FactoryLedger.summarize_niche_promotions = summarize_niche_promotions  # type: ignore[attr-defined]
 
 
 _attach_niche_promotion_methods()

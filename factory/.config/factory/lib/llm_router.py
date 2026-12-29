@@ -20,6 +20,7 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -85,6 +86,82 @@ def _has_socks_proxy(env: Mapping[str, str] | None = None) -> bool:
 def _curl_escape(value: str) -> str:
     cleaned = value.replace("\r", "").replace("\n", "")
     return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def request_bytes_with_socks_fallback(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    body_bytes: bytes | None = None,
+    max_bytes: int | None = None,
+    follow_redirects: bool = True,
+    max_redirs: int = 5,
+) -> bytes:
+    """Send an HTTP request returning raw bytes, falling back to curl when a SOCKS proxy is configured."""
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+    limit = int(max_bytes) if (max_bytes is not None and max_bytes >= 0) else None
+    if _has_socks_proxy() and shutil.which("curl"):
+        tmp_path: Path | None = None
+        try:
+            cfg_lines = [
+                f'url = "{_curl_escape(url)}"',
+                f'request = "{_curl_escape(method)}"',
+            ]
+            if body_bytes is not None:
+                with tempfile.NamedTemporaryFile(mode="wb", prefix="factory-http-", suffix=".bin", delete=False) as tf:
+                    tf.write(body_bytes)
+                    tmp_path = Path(tf.name)
+                os.chmod(tmp_path, 0o600)
+                cfg_lines.append(f'data-binary = "@{_curl_escape(str(tmp_path))}"')
+            for hk, hv in headers.items():
+                cfg_lines.append(f'header = "{_curl_escape(hk)}: {_curl_escape(hv)}"')
+            cmd = ["curl", "-sS", "--max-time", str(max(1.0, float(timeout)))]
+            if follow_redirects:
+                cmd.extend(["--location", "--max-redirs", str(max(0, int(max_redirs)))])
+            cmd.extend(["--proto", "=http,https", "--proto-redir", "=http,https", "-K", "-", "-w", "\n%{http_code}"])
+            proc = subprocess.run(
+                cmd,
+                input=("\n".join(cfg_lines) + "\n").encode("utf-8"),
+                capture_output=True,
+                text=False,
+                timeout=max(2.0, float(timeout) + 5.0),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(str(exc)) from exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        if proc.returncode != 0:
+            err_text = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise urllib.error.URLError(err_text or f"curl exited {proc.returncode}")
+        raw_body, _, code_bytes = proc.stdout.rpartition(b"\n")
+        try:
+            status_code = int(code_bytes.decode("ascii", errors="ignore").strip())
+        except ValueError:
+            status_code = 0
+        if limit is not None and len(raw_body) > limit:
+            raw_body = raw_body[:limit]
+        if status_code >= 400:
+            raise urllib.error.HTTPError(
+                url,
+                status_code,
+                f"HTTP {status_code}",
+                {},
+                io.BytesIO(raw_body),
+            )
+        return raw_body
+
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if limit is not None:
+            data = resp.read(limit + 1)
+            return data[:limit]
+        return resp.read()
 
 
 def request_json_with_socks_fallback(

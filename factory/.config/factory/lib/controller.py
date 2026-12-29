@@ -2485,6 +2485,7 @@ class FactoryController:
             "command(herdr notification show)",
             *HERDR_APP_ALLOW_RULES,
             "command(factory-ctl --max-lanes)",
+            "command(factory-ctl niche-research)",
             "command(factory-ctl status)",
             "command(factory-ctl progress)",
             "command(factory-ctl policy)",
@@ -2566,6 +2567,7 @@ class FactoryController:
             "command(factory-ctl release)",
             "command(factory-ctl kube-watch)",
             "command(factory-ctl thinker-watch)",
+            "command(factory-ctl niche-research)",
             "command(factory-ctl decide)",
             "command(factory-ctl --help)",
             "command(herdr space list)",
@@ -4555,12 +4557,30 @@ class FactoryController:
                         )
                     elif not res.get("skipped") and not self.dry_run and not getattr(self.ledger, "read_only", False):
                         try:
+                            crawl_tel = res.get("crawl_telemetry")
+                            is_ct = isinstance(crawl_tel, Mapping)
                             self.ledger.record_event(
                                 "niche_researcher_tick",
                                 {
                                     "job_id": str(res.get("job_id") or ""),
                                     "region_code": str(res.get("region_code") or ""),
                                     "opportunities_created": int(res.get("opportunities_created") or 0),
+                                    "signals_crawled": int(
+                                        crawl_tel.get("signals_crawled")
+                                        if is_ct and crawl_tel.get("signals_crawled") is not None
+                                        else (res.get("signals_crawled") or 0)
+                                    ),
+                                    "sources_ok_count": int(
+                                        crawl_tel.get("sources_ok_count")
+                                        if is_ct and crawl_tel.get("sources_ok_count") is not None
+                                        else len(res.get("sources_ok") or ())
+                                    ),
+                                    "crawl_errors_count": int(
+                                        crawl_tel.get("crawl_errors_count")
+                                        if is_ct and crawl_tel.get("crawl_errors_count") is not None
+                                        else len(res.get("crawl_errors") or ())
+                                    ),
+                                    "source_health": str(crawl_tel.get("source_health") or "") if is_ct else "",
                                 },
                             )
                         except Exception:

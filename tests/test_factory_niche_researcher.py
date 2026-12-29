@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 FACTORY_CFG = ROOT / "factory/.config/factory"
@@ -13,16 +19,21 @@ if str(FACTORY_CFG) not in sys.path:
     sys.path.insert(0, str(FACTORY_CFG))
 
 from lib.ledger import FactoryLedger  # noqa: E402
+from lib.llm_router import request_bytes_with_socks_fallback  # noqa: E402
 from lib.niche_researcher import (  # noqa: E402
+    MAX_CRAWL_BYTES,
+    USER_AGENT,
     CrawlBundle,
     NicheResearcher,
     NicheResearcherConfig,
     SuperCrawler,
+    _default_http_get,
     _ground_and_validate_opportunities,
     consume_research_wake_marker,
     has_research_wake_marker,
     load_niche_researcher_config,
     save_niche_researcher_config,
+    summarize_niche_researcher_state,
     write_research_wake_marker,
 )
 
@@ -573,131 +584,334 @@ class FactoryNicheResearcherTests(unittest.TestCase):
             self.assertEqual(api.fail_calls[0]["job_id"], "job-fail-1")
             self.assertIn("rc=1", api.fail_calls[0]["error_message"])
 
-    def test_super_crawler_proxy_fallback_and_crawl_telemetry(self) -> None:
-        import urllib.error
+    def test_request_bytes_with_socks_fallback_and_default_http_get(self) -> None:
+        with self.assertRaises(ValueError):
+            request_bytes_with_socks_fallback("GET", "file:///etc/passwd", {}, 5.0)
+        with self.assertRaises(ValueError):
+            request_bytes_with_socks_fallback("GET", "ftp://example.com/a", {}, 5.0)
 
-        direct_calls: list[str] = []
-        proxy_calls: list[str] = []
+        captured: list[dict] = []
 
-        def failing_direct(url: str, _timeout: float) -> bytes:
-            direct_calls.append(url)
-            if "api.github.com" in url:
-                raise urllib.error.URLError("direct egress blocked")
-            if "habr.com" in url:
-                return json.dumps(
-                    {
-                        "articleRefs": {
-                            "1": {
-                                "titleHtml": "Habr test signal",
-                                "statistics": {"score": 15, "commentsCount": 4, "readingCount": 500},
-                            }
-                        }
-                    }
-                ).encode("utf-8")
-            raise urllib.error.URLError("simulated source offline")
+        def fake_run(cmd, input=None, capture_output=False, text=False, timeout=None, check=False):
+            captured.append(
+                {
+                    "cmd": list(cmd),
+                    "input": input,
+                    "text": text,
+                    "timeout": timeout,
+                }
+            )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=b"0123456789abcdef\n200",
+                stderr=b"",
+            )
 
-        def ok_proxy(url: str, proxy_url: str, _timeout: float) -> bytes:
-            proxy_calls.append(f"{proxy_url}|{url}")
-            if "api.github.com" in url:
-                return json.dumps(
-                    {
-                        "items": [
-                            {
-                                "full_name": "indie/ru-tool",
-                                "html_url": "https://github.com/indie/ru-tool",
-                                "stargazers_count": 120,
-                                "open_issues_count": 14,
-                                "description": "Automation CLI",
-                            }
-                        ]
-                    }
-                ).encode("utf-8")
-            raise urllib.error.URLError("still offline")
+        with (
+            mock.patch.dict(os.environ, {"ALL_PROXY": "socks5h://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch("lib.llm_router.subprocess.run", side_effect=fake_run),
+        ):
+            data = request_bytes_with_socks_fallback(
+                "GET",
+                "https://example.com/feed?q=1",
+                {"User-Agent": "ua-test", "X-Custom": 'val"quote'},
+                9.0,
+                max_bytes=10,
+                max_redirs=3,
+            )
+            self.assertEqual(data, b"0123456789")
+            self.assertEqual(len(captured), 1)
+            call = captured[0]
+            self.assertFalse(call["text"])
+            cmd = call["cmd"]
+            self.assertIn("-K", cmd)
+            self.assertIn("--location", cmd)
+            self.assertIn("3", cmd)
+            self.assertIn("--proto", cmd)
+            self.assertIn("=http,https", cmd)
+            self.assertIn("--proto-redir", cmd)
+            self.assertNotIn("https://example.com/feed?q=1", cmd)
+            stdin_cfg = call["input"].decode("utf-8")
+            self.assertIn('url = "https://example.com/feed?q=1"', stdin_cfg)
+            self.assertIn('request = "GET"', stdin_cfg)
+            self.assertIn('header = "User-Agent: ua-test"', stdin_cfg)
+            self.assertIn('header = "X-Custom: val\\"quote"', stdin_cfg)
 
-        crawler = SuperCrawler(
-            timeout_s=5.0,
-            fetch_fn=failing_direct,
-            proxy_url="socks5h://100.64.0.2:1080",
-            proxy_fetch_fn=ok_proxy,
-        )
-        bundle = crawler.crawl(region_code="RU", focus_topic="automation")
-        self.assertTrue(bundle.proxy_fallback_used)
-        self.assertIn("github_competitors", bundle.proxy_fallback_sources or [])
-        self.assertIn("habr_api_ru", bundle.sources_ok)
-        self.assertIn("github_competitors", bundle.sources_ok)
-        self.assertTrue(any("github.com/indie/ru-tool" in s["url"] for s in bundle.signals))
-        self.assertTrue(len(proxy_calls) >= 1)
+            body = _default_http_get("https://habr.com/kek/v2/articles/", timeout_s=7.0)
+            self.assertEqual(body, b"0123456789abcdef")
+            default_cfg = captured[1]["input"].decode("utf-8")
+            self.assertIn(f'header = "User-Agent: {USER_AGENT}"', default_cfg)
+            self.assertIn('header = "Accept: application/json, application/xml, text/html;q=0.8, */*;q=0.5"', default_cfg)
 
-    def test_hq_snapshot_includes_niche_researcher_summary_and_tokens(self) -> None:
-        from lib.hq_snapshot import build_hq_snapshot
-        from lib.niche_researcher import summarize_niche_researcher_state
+        def fake_http_err(cmd, **_kw):
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"ERRBODY-TOO-LONG\n503", stderr=b"")
 
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch("lib.llm_router.subprocess.run", side_effect=fake_http_err),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                request_bytes_with_socks_fallback("GET", "https://example.com/err", {}, 5.0, max_bytes=7)
+            self.assertEqual(ctx.exception.code, 503)
+            self.assertEqual(ctx.exception.read(), b"ERRBODY")
+
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch(
+                "lib.llm_router.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="curl", timeout=5.0),
+            ),
+        ):
+            with self.assertRaises(TimeoutError):
+                request_bytes_with_socks_fallback("GET", "https://example.com/slow", {}, 5.0)
+
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, clear=False),
+            mock.patch("lib.llm_router.shutil.which", return_value="/usr/bin/curl"),
+            mock.patch(
+                "lib.llm_router.subprocess.run",
+                return_value=subprocess.CompletedProcess(["curl"], 7, stdout=b"", stderr=b"connect failed"),
+            ),
+        ):
+            with self.assertRaises(urllib.error.URLError) as ctx_url:
+                request_bytes_with_socks_fallback("GET", "https://example.com/down", {}, 5.0)
+            self.assertIn("connect failed", str(ctx_url.exception))
+
+        seen_req: list[urllib.request.Request] = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self, n=-1):
+                self.n = n
+                return b"x" * (MAX_CRAWL_BYTES + 100)
+
+        def fake_urlopen(req, timeout=None):
+            seen_req.append(req)
+            return _FakeResp()
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch("lib.llm_router.urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            out_bytes = _default_http_get("https://example.com/direct", timeout_s=6.0)
+            self.assertEqual(len(out_bytes), MAX_CRAWL_BYTES)
+            self.assertEqual(seen_req[0].get_header("User-agent"), USER_AGENT)
+            self.assertIn("application/json", seen_req[0].get_header("Accept"))
+
+    def test_crawl_telemetry_persisted_in_complete_job_state_ledger_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ledger = FactoryLedger(db_path=root / "state.db")
-            ledger.record_token_usage(
-                lane_id="rj_abc123",
-                scope="niche_researcher",
-                runtime="agy",
-                role="neon_researcher",
-                model="gemini-4-neon-xhigh",
-                input_tokens=4200,
-                output_tokens=1800,
-                reasoning_tokens=3100,
-                api_calls=1,
-                cost_usd=0.042,
-                source="agy_stream_json",
-            )
             cfg_path = root / "niche-researcher.json"
+            state_path = root / "state.json"
+            wake_path = root / "wake.json"
             save_niche_researcher_config(
                 NicheResearcherConfig(
                     enabled=True,
-                    default_region="RU",
-                    wake_file=str(root / "wake.json"),
-                    state_file=str(root / "state.json"),
+                    paused=False,
+                    worker_id="worker-tel",
+                    allow_scheduled_run=False,
+                    use_helium_triage=False,
+                    wake_file=str(wake_path),
+                    state_file=str(state_path),
                 ),
                 config_path=cfg_path,
             )
-            summary = summarize_niche_researcher_state(
+            ledger.record_niche_promotion(
+                idempotency_key="promo-1",
+                cluster_id=7,
+                repo="niche-finder",
+                repo_path="/home/linroot/code/niche-finder",
+                issue_id="nf-101",
+                title="Promote compliance SaaS",
+                requested_by="linroot",
+                note="high conviction",
+                payload={"score": 0.9},
+                now=1700000000.0,
+            )
+
+            many_errors = [f"vc_api_ru:TimeoutError:{'x' * 400}" if i == 0 else f"src_{i}:Err:msg_{i}" for i in range(25)]
+            bundle = CrawlBundle(
+                region_code="RU",
+                focus_topic="compliance",
+                signals=_make_signals(4),
+                keywords=[{"keyword": "152fz", "language": "ru", "source": "hh_ru"}],
+                competitors=[{"name": "Acme"}],
+                sources_ok=["habr_api_ru", "hh_ru_jobs"],
+                errors=many_errors,
+            )
+            api = _FakeApiClient(
+                lambda _kw: {
+                    "job": {"id": "job-tel-1", "region_code": "RU", "trigger": "manual"},
+                    "region_context": {},
+                }
+            )
+            clock = {"t": 1700000100.0}
+
+            def tick_clock() -> float:
+                clock["t"] += 0.25
+                return clock["t"]
+
+            def synth_ok(_prompt, *, model, timeout_s, env_path=None):
+                out = _make_stream_json(
+                    model=model,
+                    conv_id="conv-tel",
+                    payload={
+                        "result_summary": "ok",
+                        "opportunities": [
+                            {
+                                "title": "Opp 1",
+                                "slug": "opp-1",
+                                "dossier": {"evidence_citations": [{"title": "s0", "url": "https://example.com/signals/0"}]},
+                            }
+                        ],
+                    },
+                    input_tokens=100,
+                    output_tokens=50,
+                )
+                return 0, out, ""
+
+            researcher = NicheResearcher(
                 ledger,
                 config_path=cfg_path,
-                env={"NICHE_FINDER_API_TOKEN": "tok-1"},
+                api_client=api,
+                crawler=_FakeCrawler(bundle),
+                agy_runner=synth_ok,
+                env={"NICHE_FINDER_API_TOKEN": "super-secret-tok"},
+                now_fn=tick_clock,
             )
-            self.assertTrue(summary["enabled"])
-            self.assertEqual(summary["synthesis_model"], "gemini-4-neon-xhigh")
-            self.assertEqual(summary["token_usage"]["input_tokens"], 4200)
-            self.assertEqual(summary["token_usage"]["reasoning_tokens"], 3100)
-            self.assertAlmostEqual(summary["token_usage"]["cost_usd"], 0.042, places=6)
+            res = researcher.tick()
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(api.complete_calls), 1)
+            crawl_tel = api.complete_calls[0]["telemetry"]["crawl"]
+            self.assertEqual(crawl_tel["region_code"], "RU")
+            self.assertEqual(crawl_tel["signals_crawled"], 4)
+            self.assertEqual(crawl_tel["keywords_added"], 1)
+            self.assertEqual(crawl_tel["competitors_added"], 1)
+            self.assertEqual(crawl_tel["sources_ok"], ["habr_api_ru", "hh_ru_jobs"])
+            self.assertEqual(crawl_tel["sources_ok_count"], 2)
+            self.assertEqual(crawl_tel["crawl_errors_count"], 25)
+            self.assertEqual(len(crawl_tel["crawl_errors"]), 20)
+            self.assertEqual(len(crawl_tel["crawl_errors"][0]), 300)
+            self.assertEqual(crawl_tel["source_health"], "degraded")
+            self.assertGreaterEqual(crawl_tel["duration_ms"], 200)
 
-            snap = build_hq_snapshot(
-                beads_snapshot={"issues": [], "status_counts": {}, "errors": {}},
-                lanes=[],
-                releases=[],
-                events=[],
-                alerts=[],
-                stats_report=None,
-                niche_researcher_summary=summary,
+            saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("super-secret-tok", json.dumps(saved_state))
+            self.assertEqual(saved_state["last_crawl"]["job_id"], "job-tel-1")
+            self.assertEqual(saved_state["last_crawl"]["source_health"], "degraded")
+            self.assertEqual(saved_state["source_health"]["habr_api_ru"]["status"], "ok")
+            self.assertEqual(saved_state["source_health"]["habr_api_ru"]["ok_count"], 1)
+            self.assertEqual(saved_state["source_health"]["vc_api_ru"]["status"], "error")
+            self.assertEqual(saved_state["source_health"]["vc_api_ru"]["error_count"], 1)
+            recent0 = saved_state["recent_jobs"][0]
+            self.assertEqual(recent0["sources_ok_count"], 2)
+            self.assertEqual(recent0["crawl_errors_count"], 25)
+            self.assertEqual(recent0["source_health"], "degraded")
+            self.assertEqual(recent0["signals_crawled"], 4)
+
+            crawl_evs = ledger.list_events(kind="niche_researcher_crawl")
+            self.assertEqual(len(crawl_evs), 1)
+            self.assertEqual(crawl_evs[0].payload["job_id"], "job-tel-1")
+            self.assertEqual(crawl_evs[0].payload["source_health"], "degraded")
+
+            # Remove last_crawl from state JSON to verify ledger fallback
+            saved_state.pop("last_crawl", None)
+            state_path.write_text(json.dumps(saved_state), encoding="utf-8")
+            ro_ledger = FactoryLedger(db_path=root / "state.db", read_only=True)
+            summary = summarize_niche_researcher_state(
+                ro_ledger,
+                config_path=cfg_path,
+                env={"NICHE_FINDER_API_TOKEN": "super-secret-tok"},
+                now=clock["t"],
             )
-            self.assertIn("niche_researcher", snap)
-            self.assertEqual(snap["niche_researcher"]["default_region"], "RU")
-            self.assertEqual(snap["niche_researcher"]["token_usage"]["records"], 1)
+            self.assertNotIn("super-secret-tok", json.dumps(summary))
+            self.assertTrue(summary["token_configured"])
+            self.assertEqual(summary["last_crawl"]["job_id"], "job-tel-1")
+            self.assertEqual(summary["promotions"]["total"], 1)
+            self.assertEqual(summary["promotions"]["recent"][0]["issue_id"], "nf-101")
+            self.assertTrue(summary["last_ok"])
+            self.assertEqual(summary["last_job_id"], "job-tel-1")
 
-    def test_ceo_permissions_allow_readonly_niche_research_status_only(self) -> None:
-        import re
+            st = researcher.status()
+            self.assertEqual(st["last_crawl"]["job_id"], "job-tel-1")
+            self.assertEqual(st["promotions"]["total"], 1)
 
-        perms = json.loads((FACTORY_CFG / "permissions.json").read_text(encoding="utf-8"))
-        allow = perms["ceo"]["allow"]
-        self.assertIn("command(factory-ctl niche-research status)", allow)
-        regex_rules = [
-            r[len("command(regex:") : -1]
-            for r in allow
-            if r.startswith("command(regex:^factory-ctl") and r.endswith(")")
-        ]
-        self.assertEqual(len(regex_rules), 1)
-        pat = re.compile(regex_rules[0])
-        self.assertIsNotNone(pat.fullmatch("factory-ctl --on bay-claw niche-research status --remote"))
-        self.assertIsNone(pat.fullmatch("factory-ctl --on bay-claw niche-research run --region RU"))
-        self.assertIsNone(pat.fullmatch("factory-ctl --on bay-claw niche-research init --enable"))
+            # Downstream failure after Stage A crawl preserves crawl telemetry
+            api_fail = _FakeApiClient(
+                lambda _kw: {
+                    "job": {"id": "job-tel-fail", "region_code": "RU", "trigger": "manual"},
+                    "region_context": {},
+                }
+            )
+            fail_bundle = CrawlBundle(
+                region_code="RU",
+                focus_topic="ops",
+                signals=[],
+                keywords=[],
+                competitors=[],
+                sources_ok=[],
+                errors=["habr_api_ru:URLError:down"],
+            )
+            researcher_fail = NicheResearcher(
+                ledger,
+                config_path=cfg_path,
+                api_client=api_fail,
+                crawler=_FakeCrawler(fail_bundle),
+                agy_runner=lambda *_a, **_kw: (1, "", "boom"),
+                env={"NICHE_FINDER_API_TOKEN": "super-secret-tok"},
+                now_fn=tick_clock,
+            )
+            res_fail = researcher_fail.tick()
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["crawl_telemetry"]["source_health"], "failed")
+            after_fail_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_fail_state["last_crawl"]["job_id"], "job-tel-fail")
+            self.assertEqual(after_fail_state["last_crawl"]["source_health"], "failed")
+
+    def test_ceo_allowlist_and_prompt_parity_for_niche_research(self) -> None:
+        perms_path = FACTORY_CFG / "permissions.json"
+        perms = json.loads(perms_path.read_text(encoding="utf-8"))
+        ceo_allow = perms["ceo"]["allow"]
+        self.assertIn("command(factory-ctl niche-research)", ceo_allow)
+        on_regex_rules = [r for r in ceo_allow if r.startswith("command(regex:^factory-ctl(")]
+        self.assertEqual(len(on_regex_rules), 1)
+        pattern = on_regex_rules[0][len("command(regex:") : -1]
+        for good in (
+            "factory-ctl --on bay-claw niche-research status",
+            "factory-ctl --on bay-claw niche-research pause",
+            "factory-ctl --on bay-claw niche-research resume",
+            "factory-ctl --on bay-claw niche-research tick --dry-run",
+            "factory-ctl --on bay-claw niche-research run --region ES",
+        ):
+            self.assertIsNotNone(re.fullmatch(pattern, good), f"expected match for {good}")
+        for bad in (
+            "factory-ctl --on bay-claw niche-research status; rm -rf /",
+            "factory-ctl --on bay-claw niche-research status | cat",
+            "factory-ctl --on bay-claw niche-research status && id",
+            "factory-ctl --on bay-claw niche-research $(whoami)",
+        ):
+            self.assertIsNone(re.fullmatch(pattern, bad), f"expected reject for {bad}")
+
+        ctl_src = (FACTORY_CFG / "lib" / "controller.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(ctl_src.count('"command(factory-ctl niche-research)"'), 2)
+
+        ceo_prompt = (FACTORY_CFG / "prompts" / "ceo.md").read_text(encoding="utf-8")
+        self.assertIn("factory-ctl niche-research status|pause|resume|tick|run", ceo_prompt)
 
 
 if __name__ == "__main__":

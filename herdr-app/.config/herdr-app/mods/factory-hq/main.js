@@ -5979,6 +5979,7 @@ export default class FactoryHq extends View {
       proactive: p,
       fleet: { max_lanes: d.max_lanes ?? 4, resolved_max_lanes: d.max_lanes ?? 4 },
       kube_watch: null,
+      niche_research: null,
       releases: { auto_deploy_dev: false, auto_deploy_prod: false, bypass_risk_gates: false, auto_remediate_failures: false },
       gates: d.gates ?? {},
       hosts,
@@ -6499,6 +6500,26 @@ export default class FactoryHq extends View {
     const engineTone = !pEnabled ? t.dim : pPaused ? c.warn : c.ok;
     const kwLabel = !kw ? "n/a" : !kw.enabled ? "Disabled" : kw.paused ? "Paused" : "Active";
     const kwTone = !kw ? t.dim : !kw.enabled ? t.dim : kw.paused ? c.warn : c.ok;
+    const nr = this.data?.niche_research ?? null;
+    const nrCfg = nr?.config ?? cfg.niche_research ?? null;
+    const nrEnabled = Boolean(nr?.enabled ?? nrCfg?.enabled);
+    const nrPaused = Boolean(nr?.paused ?? nrCfg?.paused);
+    const nrPresent = Boolean(nr || nrCfg);
+    const nrLabel = !nrPresent ? "n/a" : !nrEnabled ? "Disabled" : nrPaused ? "Paused" : "Active";
+    const nrTone = !nrPresent ? t.dim : !nrEnabled ? t.dim : nrPaused ? c.warn : c.ok;
+    const nrCrawl = nr?.last_crawl && typeof nr.last_crawl === "object" ? nr.last_crawl : null;
+    const nrCrawlHealth = String(nrCrawl?.source_health || "");
+    const nrCrawlTone = nrCrawlHealth === "healthy" ? c.ok : nrCrawlHealth === "degraded" ? c.warn : nrCrawlHealth === "failed" ? c.alert : t.dim;
+    const nrSourcesOk = Array.isArray(nrCrawl?.sources_ok) ? nrCrawl.sources_ok : [];
+    const nrCrawlErrors = Array.isArray(nrCrawl?.crawl_errors) ? nrCrawl.crawl_errors : [];
+    const nrPromos = nr?.promotions && typeof nr.promotions === "object" ? nr.promotions : { total: 0, recent: [] };
+    const nrPromoRecent = Array.isArray(nrPromos.recent) ? nrPromos.recent.slice(0, 5) : [];
+    const nrRecentJobs = Array.isArray(nr?.recent_jobs) ? nr.recent_jobs.slice(0, 5) : [];
+    const nrRegion = String(nrCfg?.default_region || "RU");
+    const nrNextFire = String(nr?.next_scheduled_run_local || nr?.next_scheduled_run_utc || "—");
+    const nrCron = nrCfg?.schedule_cron ? `${nrCfg.schedule_cron}${nrCfg.schedule_tz ? ` ${nrCfg.schedule_tz}` : ""}` : "—";
+    const nrTokenOk = nr?.token_configured === true;
+    const nrSub = nrCrawlHealth ? `crawl ${nrCrawlHealth}` : nrCfg ? nrRegion : "not loaded";
 
     const toggleBtn = (id, label, on, subArgs, { onTone = c.ok, offTone = t.dim, confirm = false } = {}) =>
       this.button(t, id, `${on ? "●" : "○"} ${label}: ${on ? "ON" : "OFF"}`, {
@@ -6520,6 +6541,7 @@ export default class FactoryHq extends View {
             [`auto-deploy ${relLabel.toLowerCase()}`, relTone],
             `${hosts.length} host${hosts.length === 1 ? "" : "s"}`,
             [`kube-watch ${kwLabel.toLowerCase()}`, kw ? kwTone : null],
+            [`niche-research ${nrLabel.toLowerCase()}`, nrPresent ? nrTone : null],
             `gates ${activeGateCount}/${gateEntries.length}`,
             busy ? ["applying…", c.info] : null,
           ],
@@ -6534,6 +6556,7 @@ export default class FactoryHq extends View {
           .child(tile(t, "Auto-deploy", relLabel, { tone: relTone, sub: relBypass ? "risk bypass ON" : "risk gates ON" }))
           .child(tile(t, "Fleet auto cap", pMaxAuto, { sub: `${hosts.length} host${hosts.length === 1 ? "" : "s"}` }))
           .child(tile(t, "Kube-Watch", kwLabel, { tone: kwTone, sub: kw ? words(kw.mode || "propose") : "not loaded" }))
+          .child(tile(t, "Niche Research", nrLabel, { tone: nrTone, sub: nrSub }))
           .child(tile(t, "Jev gates", `${activeGateCount}/${gateEntries.length}`, { tone: activeGateCount ? c.ok : t.dim, sub: "active in gates.json" })),
       )
       .child(
@@ -7015,6 +7038,157 @@ export default class FactoryHq extends View {
                 : emptyState(t, "No Jev gates reported", "gates are read from ~/.config/factory/gates.json"),
             }),
           ),
+      )
+      .child(
+        card(t, {
+          title: "Niche Researcher",
+          accent: nrPresent ? (nrCrawlHealth ? nrCrawlTone : nrTone) : t.dim,
+          right: cardRight(t, nrCfg?.base_url ? String(nrCfg.base_url) : "~/.config/factory/niche-researcher.json"),
+          body: nrPresent
+            ? v_flex()
+                .gap(10)
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .flex_wrap()
+                    .items_center()
+                    .child(toggleBtn("cfg-nr-en", "Enabled", nrEnabled, ["niche-research", "init", nrEnabled ? "--disabled" : "--enable"]))
+                    .child(toggleBtn("cfg-nr-pa", "Paused", nrPaused, ["niche-research", nrPaused ? "resume" : "pause"], { onTone: c.warn }))
+                    .child(
+                      this.button(t, "cfg-nr-tick", "Tick now", {
+                        tone: c.info,
+                        disabled: busy,
+                        onClick: (_e, cx) => this.cfgAction("cfg-nr-tick", "Niche research tick", ["niche-research", "tick"], cx),
+                      }),
+                    )
+                    .child(div().w(6))
+                    .child(pill(`region ${nrRegion}`, c.info, { size: 10 }))
+                    .child(pill(nrTokenOk ? "token ok" : "token missing", nrTokenOk ? c.ok : c.warn, { size: 10 }))
+                    .when(Boolean(nr?.wake_pending), (el) => el.child(pill("wake pending", c.violet, { size: 10 }))),
+                )
+                .child(
+                  h_flex()
+                    .gap(12)
+                    .flex_wrap()
+                    .items_center()
+                    .text_size(11)
+                    .child(div().text_color(t.dim).child(`cron: ${nrCron}`))
+                    .child(div().text_color(t.foreground).child(`next: ${nrNextFire}`))
+                    .when(Boolean(nr?.last_run_at), (el) =>
+                      el.child(div().text_color(t.dim).child(`last run: ${fmtIsoAgo(nr.last_run_at)}`)),
+                    )
+                    .when(Boolean(nr?.worker_id), (el) => el.child(div().text_color(t.dim).child(`worker: ${nr.worker_id}`))),
+                )
+                .child(
+                  v_flex()
+                    .p(8)
+                    .gap(6)
+                    .rounded(6)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      h_flex()
+                        .gap(8)
+                        .flex_wrap()
+                        .items_center()
+                        .child(div().text_size(10).font_medium().text_color(t.dim).child("LAST CRAWL HEALTH"))
+                        .when(Boolean(nrCrawl), (el) =>
+                          el
+                            .child(pill(nrCrawlHealth || "unknown", nrCrawlTone, { size: 10 }))
+                            .child(div().text_size(11).text_color(t.foreground).child(`${num(nrCrawl.signals_crawled)} signals`))
+                            .child(div().text_size(11).text_color(t.dim).child(`${num(nrCrawl.keywords_added)} keywords`))
+                            .child(div().text_size(11).text_color(t.dim).child(`${num(nrCrawl.competitors_added)} competitors`))
+                            .child(div().text_size(11).text_color(c.ok).child(`${num(nrCrawl.sources_ok_count, nrSourcesOk.length)} ok`))
+                            .child(
+                              div()
+                                .text_size(11)
+                                .text_color(num(nrCrawl.crawl_errors_count, nrCrawlErrors.length) > 0 ? c.warn : t.dim)
+                                .child(`${num(nrCrawl.crawl_errors_count, nrCrawlErrors.length)} err`),
+                            )
+                            .when(nrCrawl.duration_ms !== undefined && nrCrawl.duration_ms !== null, (e2) =>
+                              e2.child(div().text_size(11).text_color(t.dim).child(`${num(nrCrawl.duration_ms)} ms`)),
+                            ),
+                        )
+                        .when(!nrCrawl, (el) => el.child(div().text_size(11).text_color(t.dim).child("No crawl telemetry recorded yet"))),
+                    )
+                    .when(nrSourcesOk.length > 0, (el) =>
+                      el.child(div().text_size(10).text_color(t.dim).child(`sources ok: ${nrSourcesOk.join(", ")}`)),
+                    )
+                    .when(nrCrawlErrors.length > 0, (el) =>
+                      el.child(
+                        div()
+                          .text_size(10)
+                          .text_color(c.warn)
+                          .child(`errors: ${nrCrawlErrors.slice(0, 3).map((err) => String(err).slice(0, 140)).join(" · ")}`),
+                      ),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .gap(12)
+                    .items_start()
+                    .flex_wrap()
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(220)
+                        .gap(4)
+                        .child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .child(div().text_size(10).font_medium().text_color(t.dim).child("PROMOTIONS"))
+                            .child(pill(`${num(nrPromos.total)} total`, num(nrPromos.total) > 0 ? c.violet : t.dim, { size: 10 })),
+                        )
+                        .when(nrPromoRecent.length === 0, (el) =>
+                          el.child(div().text_size(11).text_color(t.dim).child("No promotions recorded yet")),
+                        )
+                        .children(
+                          nrPromoRecent.map((pr, idx) =>
+                            h_flex()
+                              .id(`cfg-nr-promo-${idx}`)
+                              .gap(6)
+                              .text_size(11)
+                              .child(div().text_color(c.violet).child(String(pr.issue_id || pr.cluster_id || "promo")))
+                              .when(Boolean(pr.repo), (el) => el.child(div().text_color(t.dim).child(String(pr.repo))))
+                              .child(div().text_color(t.foreground).child(String(pr.title || pr.idempotency_key || ""))),
+                          ),
+                        ),
+                    )
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(260)
+                        .gap(4)
+                        .child(div().text_size(10).font_medium().text_color(t.dim).child("RECENT JOBS"))
+                        .when(nrRecentJobs.length === 0, (el) =>
+                          el.child(div().text_size(11).text_color(t.dim).child("No recent jobs recorded")),
+                        )
+                        .children(
+                          nrRecentJobs.map((job, idx) => {
+                            const jOk = Boolean(job.ok);
+                            const jErrCnt = num(job.crawl_errors_count);
+                            const jOkCnt = num(job.sources_ok_count);
+                            return h_flex()
+                              .id(`cfg-nr-job-${idx}`)
+                              .gap(6)
+                              .flex_wrap()
+                              .text_size(11)
+                              .child(pill(jOk ? "ok" : "err", jOk ? c.ok : c.alert, { size: 9 }))
+                              .child(div().text_color(t.foreground).child(String(job.region_code || "—")))
+                              .child(div().text_color(t.dim).child(`${num(job.opportunities_created)} opps`))
+                              .when(job.sources_ok_count !== undefined || job.crawl_errors_count !== undefined, (el) =>
+                                el.child(div().text_color(jErrCnt > 0 ? c.warn : t.dim).child(`${jOkCnt} src / ${jErrCnt} err`)),
+                              )
+                              .when(Boolean(job.job_id), (el) => el.child(div().text_color(t.dim).child(String(job.job_id))))
+                              .when(Boolean(job.error), (el) => el.child(div().text_color(c.warn).child(String(job.error).slice(0, 80))));
+                          }),
+                        ),
+                    ),
+                )
+            : emptyState(t, "Niche Researcher config unavailable", "run factory-ctl niche-research init to create it"),
+        }),
       );
   }
 }
