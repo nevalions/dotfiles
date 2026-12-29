@@ -20,6 +20,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .forgejo_pr import ForgejoAPIError, ForgejoClient, load_forgejo_token, parse_forgejo_remote
 from .herdr_client import HerdrClient
+from .kube_env import build_kubectl_env
 from .ledger import DEFAULT_DB_PATH, FactoryLedger, ReleaseRecord, is_watch_running
 from .repo_policy import resolve_repo_policy
 from .ssh_mux import (
@@ -1383,7 +1384,11 @@ def verify_stage_rollout(
     kubectl_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> RolloutCheckResult:
     """Read-only kubectl check of Flux Kustomization(s) and app namespace workloads."""
-    run = kubectl_runner or (lambda args: _run_cmd(["kubectl", *args], timeout=15.0))
+    if kubectl_runner is not None:
+        run = kubectl_runner
+    else:
+        kubectl_env = build_kubectl_env()
+        run = lambda args: _run_cmd(["kubectl", *args], timeout=15.0, env=kubectl_env)
     targets: list[dict[str, str]] = [
         {
             "cluster": str(stage.get("cluster") or "bay"),

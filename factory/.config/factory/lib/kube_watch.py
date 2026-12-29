@@ -42,6 +42,7 @@ from .forgejo_pr import (
     parse_forgejo_remote,
 )
 from .jev_questions import FactoryJevRouter
+from .kube_env import build_kubectl_env
 from .ledger import FactoryLedger, KubeWatchItem, LaneRecord
 from .llm_router import FlashRouter, load_flash_providers_from_config
 from .proactive import DEFAULT_AUTO_SPAWN_LABEL, TERMINAL_LANE_STATUSES, canonical_dedupe_key
@@ -1140,7 +1141,8 @@ def fetch_alertmanager_alerts(
         isolated_env = {**os.environ, "KUBECONFIG": str(kc_path)}
         run = lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0, env=isolated_env)
     else:
-        run = lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0)
+        default_env = build_kubectl_env()
+        run = lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0, env=default_env)
 
     raw_path = (
         f"/api/v1/namespaces/{cfg.alertmanager_namespace}/services/"
@@ -2538,7 +2540,11 @@ def inspect_kube_workload(
         return {"skipped": True, "reason": "invalid_label_selector", "read_only": True, "secrets_excluded": True}
 
     clamped_tail = max(1, min(200, int(tail_lines)))
-    run = kubectl_runner or (lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0))
+    if kubectl_runner is not None:
+        run = kubectl_runner
+    else:
+        default_env = build_kubectl_env()
+        run = lambda args: _default_cmd_runner(["kubectl", *args], timeout=15.0, env=default_env)
     tokens = _safe_match_tokens(target, alert_labels)
     errors: list[str] = []
 

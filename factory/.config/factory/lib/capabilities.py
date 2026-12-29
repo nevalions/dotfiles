@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from .beads import discover_local_bead_repos
 from .git_freshness import RepoFreshness, probe_local_repo_freshness, probe_repo_freshness
 from .herdr_backends import _probe_hc
+from .kube_env import build_kubectl_env
 from .repo_policy import RepoPolicy, effective_delivery_mode, resolve_repo_policy
 
 DEFAULT_MIN_FREE_RAM_GB = 3.0
@@ -521,6 +522,7 @@ def list_kube_contexts(
                 text=True,
                 timeout=3.0,
                 check=False,
+                env=build_kubectl_env(),
             )
     except (OSError, subprocess.SubprocessError):
         return ()
