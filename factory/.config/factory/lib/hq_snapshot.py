@@ -1248,6 +1248,7 @@ def build_hq_snapshot(
     fleet_hosts: Sequence[Mapping[str, Any]] | None = None,
     proactive_summary: Mapping[str, Any] | None = None,
     dispatcher_summary: Mapping[str, Any] | None = None,
+    niche_researcher_summary: Mapping[str, Any] | None = None,
     config_summary: Mapping[str, Any] | None = None,
     ceo_blocked: bool = False,
     ceo_detail: str = "",
@@ -1494,6 +1495,9 @@ def build_hq_snapshot(
         },
         "proactive": proactive_out,
         "dispatcher": _jsonable(dispatcher_summary) if dispatcher_summary is not None else None,
+        "niche_researcher": (
+            _jsonable(niche_researcher_summary) if niche_researcher_summary is not None else None
+        ),
         "autospawn_repos": autospawn_repos,
         "config": _jsonable(config_summary) if config_summary is not None else None,
         "errors": dict(errors or {}),
@@ -1730,6 +1734,13 @@ def collect_hq_snapshot(
             dispatcher_summary = summarize_dispatcher_state(ledger)
         except Exception as exc:
             errors["dispatcher"] = f"{type(exc).__name__}: {exc}"
+    niche_researcher_summary = None
+    try:
+        from .niche_researcher import summarize_niche_researcher_state
+
+        niche_researcher_summary = summarize_niche_researcher_state(ledger)
+    except Exception as exc:
+        errors["niche_researcher"] = f"{type(exc).__name__}: {exc}"
 
     effective_max_lanes = resolve_fleet_max_lanes(
         max_lanes,
@@ -1757,6 +1768,7 @@ def collect_hq_snapshot(
         fleet_hosts=fleet_hosts,
         proactive_summary=proactive_summary,
         dispatcher_summary=dispatcher_summary,
+        niche_researcher_summary=niche_researcher_summary,
         config_summary=config_summary,
         ceo_blocked=ceo_blocked,
         ceo_detail=ceo_detail,

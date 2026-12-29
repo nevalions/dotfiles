@@ -573,6 +573,132 @@ class FactoryNicheResearcherTests(unittest.TestCase):
             self.assertEqual(api.fail_calls[0]["job_id"], "job-fail-1")
             self.assertIn("rc=1", api.fail_calls[0]["error_message"])
 
+    def test_super_crawler_proxy_fallback_and_crawl_telemetry(self) -> None:
+        import urllib.error
+
+        direct_calls: list[str] = []
+        proxy_calls: list[str] = []
+
+        def failing_direct(url: str, _timeout: float) -> bytes:
+            direct_calls.append(url)
+            if "api.github.com" in url:
+                raise urllib.error.URLError("direct egress blocked")
+            if "habr.com" in url:
+                return json.dumps(
+                    {
+                        "articleRefs": {
+                            "1": {
+                                "titleHtml": "Habr test signal",
+                                "statistics": {"score": 15, "commentsCount": 4, "readingCount": 500},
+                            }
+                        }
+                    }
+                ).encode("utf-8")
+            raise urllib.error.URLError("simulated source offline")
+
+        def ok_proxy(url: str, proxy_url: str, _timeout: float) -> bytes:
+            proxy_calls.append(f"{proxy_url}|{url}")
+            if "api.github.com" in url:
+                return json.dumps(
+                    {
+                        "items": [
+                            {
+                                "full_name": "indie/ru-tool",
+                                "html_url": "https://github.com/indie/ru-tool",
+                                "stargazers_count": 120,
+                                "open_issues_count": 14,
+                                "description": "Automation CLI",
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+            raise urllib.error.URLError("still offline")
+
+        crawler = SuperCrawler(
+            timeout_s=5.0,
+            fetch_fn=failing_direct,
+            proxy_url="socks5h://100.64.0.2:1080",
+            proxy_fetch_fn=ok_proxy,
+        )
+        bundle = crawler.crawl(region_code="RU", focus_topic="automation")
+        self.assertTrue(bundle.proxy_fallback_used)
+        self.assertIn("github_competitors", bundle.proxy_fallback_sources or [])
+        self.assertIn("habr_api_ru", bundle.sources_ok)
+        self.assertIn("github_competitors", bundle.sources_ok)
+        self.assertTrue(any("github.com/indie/ru-tool" in s["url"] for s in bundle.signals))
+        self.assertTrue(len(proxy_calls) >= 1)
+
+    def test_hq_snapshot_includes_niche_researcher_summary_and_tokens(self) -> None:
+        from lib.hq_snapshot import build_hq_snapshot
+        from lib.niche_researcher import summarize_niche_researcher_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = FactoryLedger(db_path=root / "state.db")
+            ledger.record_token_usage(
+                lane_id="rj_abc123",
+                scope="niche_researcher",
+                runtime="agy",
+                role="neon_researcher",
+                model="gemini-4-neon-xhigh",
+                input_tokens=4200,
+                output_tokens=1800,
+                reasoning_tokens=3100,
+                api_calls=1,
+                cost_usd=0.042,
+                source="agy_stream_json",
+            )
+            cfg_path = root / "niche-researcher.json"
+            save_niche_researcher_config(
+                NicheResearcherConfig(
+                    enabled=True,
+                    default_region="RU",
+                    wake_file=str(root / "wake.json"),
+                    state_file=str(root / "state.json"),
+                ),
+                config_path=cfg_path,
+            )
+            summary = summarize_niche_researcher_state(
+                ledger,
+                config_path=cfg_path,
+                env={"NICHE_FINDER_API_TOKEN": "tok-1"},
+            )
+            self.assertTrue(summary["enabled"])
+            self.assertEqual(summary["synthesis_model"], "gemini-4-neon-xhigh")
+            self.assertEqual(summary["token_usage"]["input_tokens"], 4200)
+            self.assertEqual(summary["token_usage"]["reasoning_tokens"], 3100)
+            self.assertAlmostEqual(summary["token_usage"]["cost_usd"], 0.042, places=6)
+
+            snap = build_hq_snapshot(
+                beads_snapshot={"issues": [], "status_counts": {}, "errors": {}},
+                lanes=[],
+                releases=[],
+                events=[],
+                alerts=[],
+                stats_report=None,
+                niche_researcher_summary=summary,
+            )
+            self.assertIn("niche_researcher", snap)
+            self.assertEqual(snap["niche_researcher"]["default_region"], "RU")
+            self.assertEqual(snap["niche_researcher"]["token_usage"]["records"], 1)
+
+    def test_ceo_permissions_allow_readonly_niche_research_status_only(self) -> None:
+        import re
+
+        perms = json.loads((FACTORY_CFG / "permissions.json").read_text(encoding="utf-8"))
+        allow = perms["ceo"]["allow"]
+        self.assertIn("command(factory-ctl niche-research status)", allow)
+        regex_rules = [
+            r[len("command(regex:") : -1]
+            for r in allow
+            if r.startswith("command(regex:^factory-ctl") and r.endswith(")")
+        ]
+        self.assertEqual(len(regex_rules), 1)
+        pat = re.compile(regex_rules[0])
+        self.assertIsNotNone(pat.fullmatch("factory-ctl --on bay-claw niche-research status --remote"))
+        self.assertIsNone(pat.fullmatch("factory-ctl --on bay-claw niche-research run --region RU"))
+        self.assertIsNone(pat.fullmatch("factory-ctl --on bay-claw niche-research init --enable"))
+
 
 if __name__ == "__main__":
     unittest.main()
