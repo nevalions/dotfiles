@@ -95,6 +95,11 @@ class TestFactoryRepoInit(unittest.TestCase):
                 "nf-2zx",
                 "--default-branch",
                 "trunk",
+                "--no-onboard",
+                "--subdomain",
+                "wine",
+                "--repo-init-config",
+                "/tmp/repo-init.json",
                 "--dry-run",
                 "--json",
             ]
@@ -105,8 +110,14 @@ class TestFactoryRepoInit(unittest.TestCase):
         self.assertEqual(args2.token_file, "/tmp/tok")
         self.assertEqual(args2.issue, "nf-2zx")
         self.assertEqual(args2.default_branch, "trunk")
+        self.assertFalse(args2.onboard)
+        self.assertEqual(args2.subdomain, "wine")
+        self.assertEqual(args2.repo_init_config, "/tmp/repo-init.json")
         self.assertTrue(args2.dry_run)
         self.assertTrue(args2.json)
+        self.assertIsNone(args.onboard)
+        self.assertIsNone(args.subdomain)
+        self.assertIsNone(args.repo_init_config)
 
     def test_invalid_slugs_rejected(self) -> None:
         for bad_name, bad_owner in (
@@ -177,10 +188,19 @@ class TestFactoryRepoInit(unittest.TestCase):
             self.assertTrue(payload["git_commit"]["dry_run"])
             self.assertTrue(payload["git_push"]["dry_run"])
             self.assertTrue(payload["bd_dolt_push"]["dry_run"])
+            self.assertTrue(payload["onboarding"]["enabled"])
+            self.assertTrue(payload["onboarding"]["dry_run"])
+            self.assertEqual(payload["onboarding"]["fqdn"], "standalone-demo.butakov.su")
+            self.assertEqual(
+                [t["target"] for t in payload["onboarding"]["targets"]],
+                ["ci-images", "ansible", "kube-lvl47", "new-repo"],
+            )
 
     def test_happy_path_runs_all_stages_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            fake_home = tmp / "home"
+            fake_home.mkdir()
             db_path = tmp / "state.db"
             repo_dir = tmp / "wine-quota"
             repo_dir.mkdir()
@@ -217,6 +237,7 @@ class TestFactoryRepoInit(unittest.TestCase):
             )
             buf = io.StringIO()
             with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
                 mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
                 mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=self._fake_herdr()),
@@ -232,6 +253,7 @@ class TestFactoryRepoInit(unittest.TestCase):
                         str(repo_dir),
                         "--token-file",
                         "/tmp/custom-tok",
+                        "--no-onboard",
                         "--json",
                     ]
                 )
@@ -260,6 +282,8 @@ class TestFactoryRepoInit(unittest.TestCase):
     def test_existing_repo_does_not_commit_unrelated_dirty_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            fake_home = tmp / "home"
+            fake_home.mkdir()
             db_path = tmp / "state.db"
             repo_dir = tmp / "existing-repo"
             repo_dir.mkdir()
@@ -283,13 +307,23 @@ class TestFactoryRepoInit(unittest.TestCase):
             )
             buf = io.StringIO()
             with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
                 mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
                 mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=self._fake_herdr()),
                 contextlib.redirect_stdout(buf),
             ):
                 rc = self.ctl_mod.main(
-                    ["--db", str(db_path), "repo-init", "existing-repo", "--repo-dir", str(repo_dir), "--json"]
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "existing-repo",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--no-onboard",
+                        "--json",
+                    ]
                 )
 
             self.assertEqual(rc, 0)
@@ -515,14 +549,28 @@ class TestFactoryRepoInit(unittest.TestCase):
                 provision_peer=lambda peer: {"peer_id": peer, "workspace_id": "ws", "card_count": 0}
             )
             buf_ok = io.StringIO()
+            fake_home = tmp / "home"
+            fake_home.mkdir()
             with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
                 mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
                 mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
                 mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
                 contextlib.redirect_stdout(buf_ok),
             ):
                 rc_ok = self.ctl_mod.main(
-                    ["--db", str(db_path), "repo-init", "org-app", "--owner", "myorg", "--repo-dir", str(repo_dir), "--json"]
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "org-app",
+                        "--owner",
+                        "myorg",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--no-onboard",
+                        "--json",
+                    ]
                 )
             self.assertEqual(rc_ok, 0)
             ok_payload = json.loads(buf_ok.getvalue())
@@ -602,8 +650,18 @@ class TestFactoryRepoInit(unittest.TestCase):
         self.assertIn("~/.config/forgejo/token-repo-admin", scrubbed)
         self.assertIn("--token-file", scrubbed)
         self.assertIsNone(classify_repo_init_blocker(stage="validate", error="Invalid slug"))
-        self.assertIsNone(classify_repo_init_blocker(stage="honcho_provision", error="403 unauthorized"))
-        self.assertIsNone(classify_repo_init_blocker(stage="git_commit", error="nothing to commit"))
+        self.assertEqual(
+            classify_repo_init_blocker(stage="honcho_provision", error="HTTP 403 unauthorized"),
+            {"reason_code": "honcho_provision_failed", "http_status": 403, "required_scopes": []},
+        )
+        self.assertEqual(
+            classify_repo_init_blocker(stage="git_commit", error="nothing to commit"),
+            {"reason_code": "git_commit_failed", "http_status": None, "required_scopes": []},
+        )
+        self.assertEqual(
+            classify_repo_init_blocker(stage="onboard", error="ansible: dolt locked"),
+            {"reason_code": "onboard_beads_failed", "http_status": None, "required_scopes": []},
+        )
 
     def test_remote_on_node_forwarding_uses_long_timeout(self) -> None:
         captured: dict[str, Any] = {}
@@ -641,6 +699,10 @@ class TestFactoryRepoInit(unittest.TestCase):
 
         self.assertIsNotNone(compiled.match("factory-ctl --on archlinux repo-init wine-quota --dry-run --json"))
         self.assertIsNotNone(compiled.match("factory-ctl --on bay-claw repo-init demo --no-private"))
+        self.assertIsNotNone(
+            compiled.match("factory-ctl --on bay-claw repo-init demo --no-onboard --subdomain mydemo --json")
+        )
+        self.assertIsNotNone(compiled.match("factory-ctl --on archlinux repo-init demo --onboard"))
         for bad_cmd in (
             "factory-ctl --on archlinux repo-init wine-quota; rm -rf /",
             "factory-ctl --on archlinux repo-init wine-quota && id",
@@ -675,12 +737,413 @@ class TestFactoryRepoInit(unittest.TestCase):
 
         ceo_text = CEO_PROMPT_PATH.read_text(encoding="utf-8")
         proactive_text = PROACTIVE_PROMPT_PATH.read_text(encoding="utf-8")
-        for text in (ceo_text, proactive_text):
+        skill_text = (ROOT / "codex-skills/.agents/skills/repo-init/SKILL.md").read_text(encoding="utf-8")
+        for text in (ceo_text, proactive_text, skill_text):
             self.assertIn("repo-init", text)
             self.assertIn("repo_init_blocked", text)
             self.assertIn("repo-init:<owner>/<name>", text)
+            self.assertIn("repo-init.json", text)
+            self.assertIn("--no-onboard", text)
+            self.assertIn("--subdomain", text)
+            self.assertIn("ci-images", text)
+            self.assertIn("ansible", text)
+            self.assertIn("kube-lvl47", text)
+            self.assertIn("honcho_provision", text)
+            self.assertIn("git_commit", text)
+        for text in (ceo_text, proactive_text):
             self.assertIn("Thinker", text)
             self.assertIn("Niche Finder", text)
+
+    def test_end_to_end_onboarding_idempotency_and_post_onboard_dolt_push(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            fake_home.mkdir()
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "wine-quota"
+            ci_dir = tmp / "ci-images"
+            ans_dir = tmp / "ansible"
+            kube_dir = tmp / "kube-lvl47"
+            for d in (repo_dir, ci_dir, ans_dir, kube_dir):
+                d.mkdir()
+            cfg_path = tmp / "repo-init.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "auto_onboard": True,
+                        "default_domain": "butakov.su",
+                        "onboard_repos": {
+                            "ci-images": str(ci_dir),
+                            "ansible": str(ans_dir),
+                            "kube-lvl47": str(kube_dir),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store: dict[str, list[types.SimpleNamespace]] = {
+                str(d.resolve()): [] for d in (repo_dir, ci_dir, ans_dir, kube_dir)
+            }
+            seq = {"n": 0}
+            dolt_pushes: list[str] = []
+
+            def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == sys.executable:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"dry_run": false}', stderr="")
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="abc\n", stderr="")
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:3] == ["bd", "dolt", "push"]:
+                    dolt_pushes.append(str(kwargs.get("cwd")))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            def fake_list(path: Path) -> tuple[list[types.SimpleNamespace], str | None]:
+                return (list(store[str(Path(path).resolve())]), None)
+
+            def fake_create(path: Path, title: str, **kwargs: object) -> types.SimpleNamespace:
+                seq["n"] += 1
+                item = types.SimpleNamespace(
+                    id=f"ob-{seq['n']}",
+                    title=title,
+                    status="open",
+                    description=str(kwargs.get("description") or ""),
+                )
+                store[str(Path(path).resolve())].append(item)
+                return item
+
+            fake_honcho = types.SimpleNamespace(
+                provision_peer=lambda peer: {"peer_id": peer, "workspace_id": "ws", "card_count": 0}
+            )
+            orig_run_onboard = self.ctl_mod.run_repo_init_onboarding
+
+            def patched_onboard(**kw: Any) -> dict[str, Any]:
+                return orig_run_onboard(**kw, list_open_fn=fake_list, create_bead_fn=fake_create)
+
+            buf1 = io.StringIO()
+            buf2 = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=self._fake_herdr()),
+                mock.patch.object(self.ctl_mod, "run_repo_init_onboarding", side_effect=patched_onboard),
+            ):
+                with contextlib.redirect_stdout(buf1):
+                    rc1 = self.ctl_mod.main(
+                        [
+                            "--db",
+                            str(db_path),
+                            "repo-init",
+                            "wine-quota",
+                            "--repo-dir",
+                            str(repo_dir),
+                            "--repo-init-config",
+                            str(cfg_path),
+                            "--subdomain",
+                            "wine",
+                            "--json",
+                        ]
+                    )
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = self.ctl_mod.main(
+                        [
+                            "--db",
+                            str(db_path),
+                            "repo-init",
+                            "wine-quota",
+                            "--repo-dir",
+                            str(repo_dir),
+                            "--repo-init-config",
+                            str(cfg_path),
+                            "--subdomain",
+                            "wine",
+                            "--json",
+                        ]
+                    )
+
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            p1 = json.loads(buf1.getvalue())
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p1["onboarding"]["created_count"], 4)
+            self.assertEqual(p1["onboarding"]["fqdn"], "wine.butakov.su")
+            self.assertTrue(p1["onboarding"]["new_repo_dolt_push"]["ok"])
+            self.assertEqual(len(dolt_pushes), 3)
+            self.assertEqual(p2["onboarding"]["created_count"], 0)
+            self.assertEqual(p2["onboarding"]["existing_count"], 4)
+
+    def test_opt_out_and_onboard_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            fake_home.mkdir()
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "dotfiles"
+            repo_dir.mkdir()
+            cfg_path = tmp / "repo-init.json"
+            cfg_path.write_text(json.dumps({"auto_onboard": False}), encoding="utf-8")
+
+            buf_off = io.StringIO()
+            buf_on = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(
+                    self.ctl_mod,
+                    "run_repo_init_onboarding",
+                    wraps=self.ctl_mod.run_repo_init_onboarding,
+                ) as spy_onboard,
+            ):
+                with contextlib.redirect_stdout(buf_off):
+                    rc_off = self.ctl_mod.main(
+                        [
+                            "--db",
+                            str(db_path),
+                            "repo-init",
+                            "dotfiles",
+                            "--repo-dir",
+                            str(repo_dir),
+                            "--repo-init-config",
+                            str(cfg_path),
+                            "--dry-run",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc_off, 0)
+                self.assertEqual(spy_onboard.call_count, 0)
+                p_off = json.loads(buf_off.getvalue())
+                self.assertFalse(p_off["onboarding"]["enabled"])
+                self.assertEqual(p_off["onboarding"]["reason"], "config_disabled")
+
+                with contextlib.redirect_stdout(buf_on):
+                    rc_on = self.ctl_mod.main(
+                        [
+                            "--db",
+                            str(db_path),
+                            "repo-init",
+                            "dotfiles",
+                            "--repo-dir",
+                            str(repo_dir),
+                            "--repo-init-config",
+                            str(cfg_path),
+                            "--onboard",
+                            "--dry-run",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc_on, 0)
+                self.assertEqual(spy_onboard.call_count, 1)
+                p_on = json.loads(buf_on.getvalue())
+                self.assertTrue(p_on["onboarding"]["enabled"])
+
+    def test_widened_failure_alerts_scrub_secrets_and_auto_resolve_on_retry(self) -> None:
+        honcho_secret = "honcho-super-secret-777"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            fake_home.mkdir()
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "alert-demo"
+            ci_dir = tmp / "ci-images"
+            ans_dir = tmp / "ansible"
+            kube_dir = tmp / "kube-lvl47"
+            for d in (repo_dir, ci_dir, ans_dir, kube_dir):
+                d.mkdir()
+            cfg_path = tmp / "repo-init.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "auto_onboard": True,
+                        "onboard_repos": {
+                            "ci-images": str(ci_dir),
+                            "ansible": str(ans_dir),
+                            "kube-lvl47": str(kube_dir),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_herdr = self._fake_herdr()
+
+            def ok_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == sys.executable:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"dry_run": false}', stderr="")
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="abc\n", stderr="")
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            bad_honcho = types.SimpleNamespace(
+                provision_peer=lambda _p: (_ for _ in ()).throw(
+                    RuntimeError(f"Honcho HTTP 500 with HONCHO_API_KEY={honcho_secret}")
+                )
+            )
+            buf_honcho = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home), "HONCHO_API_KEY": honcho_secret}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=bad_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                contextlib.redirect_stdout(buf_honcho),
+            ):
+                rc_h = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "alert-demo",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--repo-init-config",
+                        str(cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_h, 1)
+            self.assertNotIn(honcho_secret, buf_honcho.getvalue())
+            ph = json.loads(buf_honcho.getvalue())
+            self.assertEqual(ph["stage"], "honcho_provision")
+            self.assertEqual(ph["alert"]["reason_code"], "honcho_provision_failed")
+
+            ledger = FactoryLedger(db_path=db_path)
+            open_alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(open_alerts), 1)
+            self.assertNotIn(honcho_secret, open_alerts[0].body or "")
+            decisions = build_pending_decisions(
+                alerts=open_alerts,
+                lanes=[],
+                decision_readiness_fn=lambda **_kw: {"action": "route_to_proactive"},
+            )
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(decisions[0]["source"], REPO_INIT_ALERT_SOURCE)
+
+            def fail_commit(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == sys.executable:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"dry_run": false}', stderr="")
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="no HEAD")
+                if cmd[:2] == ["git", "add"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="git lock held")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            ok_honcho = types.SimpleNamespace(
+                provision_peer=lambda peer: {"peer_id": peer, "workspace_id": "ws", "card_count": 0}
+            )
+            buf_commit = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fail_commit),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                contextlib.redirect_stdout(buf_commit),
+            ):
+                rc_c = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "alert-demo",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--repo-init-config",
+                        str(cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_c, 1)
+            pc = json.loads(buf_commit.getvalue())
+            self.assertEqual(pc["stage"], "git_commit")
+            self.assertEqual(pc["alert"]["reason_code"], "git_commit_failed")
+            self.assertFalse(pc["alert"]["created"])
+
+            store: dict[str, list[types.SimpleNamespace]] = {
+                str(d.resolve()): [] for d in (repo_dir, ci_dir, ans_dir, kube_dir)
+            }
+            seq = {"n": 0}
+            fail_ansible = {"flag": True}
+            orig_run_onboard = self.ctl_mod.run_repo_init_onboarding
+
+            def fake_list(path: Path) -> tuple[list[types.SimpleNamespace], str | None]:
+                if fail_ansible["flag"] and Path(path).resolve() == ans_dir.resolve():
+                    return ([], "ansible dolt unavailable")
+                return (list(store[str(Path(path).resolve())]), None)
+
+            def fake_create(path: Path, title: str, **kwargs: object) -> types.SimpleNamespace:
+                seq["n"] += 1
+                item = types.SimpleNamespace(
+                    id=f"rt-{seq['n']}",
+                    title=title,
+                    status="open",
+                    description=str(kwargs.get("description") or ""),
+                )
+                store[str(Path(path).resolve())].append(item)
+                return item
+
+            def patched_onboard(**kw: Any) -> dict[str, Any]:
+                return orig_run_onboard(**kw, list_open_fn=fake_list, create_bead_fn=fake_create)
+
+            buf_ob_fail = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(self.ctl_mod, "run_repo_init_onboarding", side_effect=patched_onboard),
+                contextlib.redirect_stdout(buf_ob_fail),
+            ):
+                rc_of = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "alert-demo",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--repo-init-config",
+                        str(cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_of, 1)
+            pof = json.loads(buf_ob_fail.getvalue())
+            self.assertEqual(pof["stage"], "onboard")
+            self.assertEqual(pof["alert"]["reason_code"], "onboard_beads_failed")
+            self.assertEqual(pof["onboarding"]["failed_targets"], ["ansible"])
+            self.assertEqual(pof["onboarding"]["created_count"], 3)
+            self.assertEqual(len(ledger.list_alerts(open_only=True)), 1)
+
+            fail_ansible["flag"] = False
+            buf_ob_ok = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(self.ctl_mod, "run_repo_init_onboarding", side_effect=patched_onboard),
+                contextlib.redirect_stdout(buf_ob_ok),
+            ):
+                rc_ok = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "alert-demo",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--repo-init-config",
+                        str(cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            pok = json.loads(buf_ob_ok.getvalue())
+            self.assertEqual(pok["onboarding"]["created_count"], 1)
+            self.assertEqual(pok["onboarding"]["existing_count"], 3)
+            self.assertEqual(pok["resolved_alerts"], 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            self.assertEqual(ledger.list_alerts(open_only=False)[0].resolved_by, "repo_init_ok")
 
 
 if __name__ == "__main__":

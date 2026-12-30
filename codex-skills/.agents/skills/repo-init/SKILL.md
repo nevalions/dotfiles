@@ -7,7 +7,21 @@ description: Use when bootstrapping a new repo, adding Forgejo remote creation, 
 
 This skill is a checklist, not authorization. Confirm the user asked to create the repository, remote, or Beads wiring before running mutating flags (`--create-remote`, `--init-beads`). Never commit, push, or print API tokens without explicit authorization.
 
-## Workflow
+## Automated Factory Wrapper (`factory-ctl repo-init`)
+
+Preferred end-to-end entrypoint across Factory lanes and local machines:
+
+```bash
+factory-ctl [--on <node>] repo-init <name> [--owner nevalions] [--repo-dir <path>] \
+  [--private|--no-private] [--onboard|--no-onboard] [--subdomain <label>] \
+  [--repo-init-config <path>] [--issue <id>] [--dry-run] [--json]
+```
+
+- **Persistent onboarding config (`~/.config/factory/repo-init.json`):** runtime user config (not stowed inside `dotfiles`), defaulting to `auto_onboard: true`, `default_domain: "butakov.su"`, `edge_target: "edge.<default_domain>."`, `onboard_targets: ["ci-images", "ansible", "kube-lvl47", "new-repo"]`, `skip_repos: ["dotfiles", "ansible", "ci-images", "kube-lvl47"]`, `labels: ["auto-factory", "onboarding", "repo-init"]`, and `subdomain_policy` (`overrides`, `strip_prefixes`, `strip_suffixes`). Overridable with `onboard_repos` (per-target path or `false`) and CLI flags `--onboard` / `--no-onboard` / `--subdomain`.
+- **Automatic idempotent cross-repo onboarding beads:** after `repo-init.py`, `honcho-provision`, initial commit, `git push`, and `bd dolt push` succeed, `factory-ctl repo-init` checks open Beads in each target repo (fail-closed if listing fails) and creates linked `auto-factory` onboarding beads in dependency order (`ci-images` -> `ansible` -> `kube-lvl47` -> new repo), then pushes the new repo's Dolt ref when a new-repo bead was created.
+- **Persistent failure alerting (`repo_init_blocked`):** failures in `repo_init`, `honcho_provision`, `git_commit`, `git_push`, `bd_dolt_push`, or cross-repo `onboard` raise a deduped persistent `source=repo_init_blocked` (`dedupe_key=repo-init:<owner>/<name>`, `sound=request`) Decisions alert with scrubbed errors; a subsequent clean retry auto-resolves it (`resolved_by=repo_init_ok`).
+
+## Manual / Script Workflow
 
 1. **Dry-run first.** Preview exact local and remote actions without touching disk, Git config, or Forgejo:
    ```bash

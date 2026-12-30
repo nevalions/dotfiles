@@ -13,7 +13,9 @@ DEFAULT_FORGEJO_OWNER = "nevalions"
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:token|bearer)\s+)\S+")
 _URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@")
-_KEY_VALUE_SECRET_RE = re.compile(r"(?i)(?<!-)\b(access_token|api_key|forgejo_token)(\s*[=:]\s*)\S+")
+_KEY_VALUE_SECRET_RE = re.compile(
+    r"(?i)(?<!-)\b(access_token|api_key|honcho_api_key|forgejo_token)(\s*[=:]\s*)\S+"
+)
 _REQUIRED_SCOPES_RE = re.compile(r"required scope\(s\)\s*:\s*\[([^\]]+)\]", re.IGNORECASE)
 _HTTP_STATUS_RE = re.compile(r"\bhttp\s+(\d{3})\b", re.IGNORECASE)
 _KNOWN_SCOPES: tuple[str, ...] = (
@@ -162,6 +164,27 @@ def classify_repo_init_blocker(
             }
         return None
 
+    if norm_stage == "honcho_provision":
+        return {
+            "reason_code": "honcho_provision_failed",
+            "http_status": _extract_http_status(err, payload),
+            "required_scopes": [],
+        }
+
+    if norm_stage == "git_commit":
+        return {
+            "reason_code": "git_commit_failed",
+            "http_status": None,
+            "required_scopes": [],
+        }
+
+    if norm_stage == "onboard":
+        return {
+            "reason_code": "onboard_beads_failed",
+            "http_status": None,
+            "required_scopes": [],
+        }
+
     return None
 
 
@@ -181,12 +204,17 @@ def build_repo_init_blocked_alert(
     action_id: str = "",
     thought_id: str = "",
     handoff_title: str = "",
+    subdomain: str = "",
+    onboard_failed_targets: Sequence[str] = (),
+    onboard_enabled: bool | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     clean_owner = str(owner or "").strip()
     clean_name = str(name or "").strip()
     clean_issue = str(issue_id or "").strip()
     clean_reason = str(reason_code or "missing_remote_repo").strip()
+    clean_subdomain = str(subdomain or "").strip()
+    failed_targets = [str(t).strip() for t in onboard_failed_targets if str(t).strip()]
     repo_slug = f"{clean_owner}/{clean_name}"
     dedupe_key = repo_init_dedupe_key(clean_owner, clean_name)
     base = (web_base or DEFAULT_FORGEJO_WEB_BASE).rstrip("/")
@@ -201,11 +229,16 @@ def build_repo_init_blocked_alert(
         retry_parts.append("--no-private")
     if default_branch and default_branch != "main":
         retry_parts.extend(["--default-branch", str(default_branch)])
+    if clean_subdomain:
+        retry_parts.extend(["--subdomain", clean_subdomain])
+    if onboard_enabled is False:
+        retry_parts.append("--no-onboard")
     if clean_issue:
         retry_parts.extend(["--issue", clean_issue])
     retry_parts.append("--json")
     retry_cmd = " ".join(shlex.quote(part) for part in retry_parts)
 
+    target_dir = str(repo_dir) if repo_dir else f"~/code/{clean_name}"
     if clean_reason == "forgejo_scope_403":
         scope_label = ", ".join(scopes) if scopes else "write:user / write:organization"
         one_time_action = (
@@ -213,29 +246,58 @@ def build_repo_init_blocked_alert(
             f"or provision ~/.config/forgejo/token-repo-admin (chmod 600) with required scope(s) [{scope_label}]"
         )
         raw_title = f"Repo bootstrap blocked (Forgejo 403): {repo_slug}"
+        retry_option = f"1) (Recommended) Retry repo-init after Forgejo repo/token is ready: {retry_cmd}"
     elif clean_reason == "repo_missing_beads":
-        target_dir = str(repo_dir) if repo_dir else f"~/code/{clean_name}"
         one_time_action = (
             f"Create empty Forgejo repo {repo_slug} at {create_url} if missing and "
             f"initialize Beads in {target_dir} via {retry_cmd}"
         )
         raw_title = f"Repo bootstrap blocked (missing .beads): {repo_slug}"
+        retry_option = f"1) (Recommended) Retry repo-init after Forgejo repo/token is ready: {retry_cmd}"
     elif clean_reason == "repo_not_cloned":
         one_time_action = (
             f"Create empty Forgejo repo {repo_slug} at {create_url} (no auto-init) "
             f"and ensure ~/.config/forgejo/token-repo-admin exists before retrying repo-init"
         )
         raw_title = f"Repo bootstrap blocked (not cloned): {repo_slug}"
+        retry_option = f"1) (Recommended) Retry repo-init after Forgejo repo/token is ready: {retry_cmd}"
+    elif clean_reason == "honcho_provision_failed":
+        one_time_action = (
+            f"Check Honcho API connectivity and HONCHO_API_KEY configuration, "
+            f"then retry repo-init for {repo_slug} (idempotent)"
+        )
+        raw_title = f"Repo bootstrap blocked (Honcho provision failed): {repo_slug}"
+        retry_option = f"1) (Recommended) Retry repo-init after Honcho access is fixed (idempotent): {retry_cmd}"
+    elif clean_reason == "git_commit_failed":
+        one_time_action = (
+            f"Inspect git status, hooks, and author identity in {target_dir} and resolve the commit error "
+            f"before retrying repo-init for {repo_slug} (idempotent)"
+        )
+        raw_title = f"Repo bootstrap blocked (git commit failed): {repo_slug}"
+        retry_option = f"1) (Recommended) Retry repo-init after fixing git commit state (idempotent): {retry_cmd}"
+    elif clean_reason == "onboard_beads_failed":
+        targets_label = ", ".join(failed_targets) if failed_targets else "target repo(s)"
+        one_time_action = (
+            f"Fix Beads access/sync for failed onboarding target(s) [{targets_label}], "
+            f"then retry repo-init for {repo_slug} (idempotent — existing open beads are skipped)"
+        )
+        raw_title = f"Repo onboarding blocked ({targets_label}): {repo_slug}"
+        retry_option = (
+            f"1) (Recommended) Retry repo-init to create only missing onboarding beads (idempotent): {retry_cmd}"
+        )
     else:
         one_time_action = (
             f"Create empty Forgejo repo {repo_slug} at {create_url} (no auto-init) "
             f"and ensure ~/.config/forgejo/token-repo-admin exists with repository access"
         )
         raw_title = f"Repo bootstrap blocked (missing remote): {repo_slug}"
+        retry_option = f"1) (Recommended) Retry repo-init after Forgejo repo/token is ready: {retry_cmd}"
 
     context_parts: list[str] = []
     if http_status is not None:
         context_parts.append(f"HTTP {http_status}")
+    if failed_targets:
+        context_parts.append(f"failed_targets={','.join(failed_targets)}")
     if handoff_title:
         context_parts.append(f"handoff={scrub_repo_init_secrets(handoff_title, extra_secrets)[:120]}")
     if action_id:
@@ -256,7 +318,7 @@ def build_repo_init_blocked_alert(
             f"Context: {context}",
             f"Action: {one_time_action}",
             "Options:",
-            f"1) (Recommended) Retry repo-init after Forgejo repo/token is ready: {retry_cmd}",
+            retry_option,
             "2) Redirect handoff to an existing onboarded repository instead",
             f"3) Dismiss / cancel standalone repo bootstrap for {repo_slug}",
             "Recommended: Option 1",
