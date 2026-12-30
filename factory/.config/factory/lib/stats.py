@@ -13,7 +13,14 @@ from typing import Any, Mapping, Sequence
 
 from .experiments import compute_experiment_stats, load_experiments_config
 from .jev_questions import DEFAULT_CALIBRATION_LOG, load_gate_modes
-from .ledger import AgentTaskRecord, FactoryLedger, LaneRecord, PermissionRequestRecord, TokenUsageRecord
+from .ledger import (
+    AgentTaskRecord,
+    FactoryLedger,
+    LaneRecord,
+    PermissionRequestRecord,
+    TokenUsageRecord,
+    compute_model_breakdown,
+)
 from .permissions_stats import compute_permission_stats
 from .progress import ProgressSnapshot
 from .telemetry import (
@@ -992,6 +999,7 @@ def compute_stats(
     extra_lanes: Sequence[LaneRecord] | None = None,
     extra_token_usage: Sequence[TokenUsageRecord] | None = None,
     extra_permission_requests: Sequence[PermissionRequestRecord] | None = None,
+    extra_verdicts: Sequence[Mapping[str, Any]] | None = None,
     herdr_agents: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute pipeline KPIs, stage timings, breakdowns, and optional Jev gate telemetry."""
@@ -1057,11 +1065,38 @@ def compute_stats(
     ]
     by_verdict: dict[str, int] = {}
     cap_exceeded_count = 0
+    seen_verdict_event_ids: set[str] = set()
+    total_verdicts = 0
     for ev in verdict_events:
+        ev_id = ev.payload.get("event_id") if isinstance(ev.payload, Mapping) else None
+        if ev_id is not None and str(ev_id):
+            key = str(ev_id)
+            if key in seen_verdict_event_ids:
+                continue
+            seen_verdict_event_ids.add(key)
+        total_verdicts += 1
         v = str(ev.payload.get("verdict") or "UNKNOWN")
         by_verdict[v] = by_verdict.get(v, 0) + 1
         if ev.payload.get("cap_exceeded"):
             cap_exceeded_count += 1
+    if extra_verdicts:
+        for rv in extra_verdicts:
+            if not isinstance(rv, Mapping):
+                continue
+            rv_lane_id = rv.get("lane_id")
+            if rv_lane_id not in lane_ids:
+                continue
+            ev_id = rv.get("event_id")
+            if ev_id is not None and str(ev_id):
+                key = str(ev_id)
+                if key in seen_verdict_event_ids:
+                    continue
+                seen_verdict_event_ids.add(key)
+            total_verdicts += 1
+            v = str(rv.get("verdict") or "UNKNOWN")
+            by_verdict[v] = by_verdict.get(v, 0) + 1
+            if rv.get("cap_exceeded"):
+                cap_exceeded_count += 1
 
     fp_decomp = _compute_first_pass_decomposition(ledger, lanes, lane_ids)
 
@@ -1118,7 +1153,7 @@ def compute_stats(
         },
         "stages": _compute_stage_stats(ledger, lanes),
         "verdicts": {
-            "total": len(verdict_events),
+            "total": total_verdicts,
             "by_verdict": by_verdict,
             "cap_exceeded_count": cap_exceeded_count,
         },
@@ -1138,7 +1173,7 @@ def compute_stats(
         "advisor": advisor_runs[0].to_dict() if advisor_runs else None,
         "breakdowns": {
             "repo": _compute_breakdown_rows(lanes, lambda ln: ln.repo_name),
-            "model": _compute_breakdown_rows(lanes, lambda ln: ln.builder_model),
+            "model": compute_model_breakdown(lanes),
             "delivery_mode": _compute_breakdown_rows(lanes, lambda ln: ln.delivery_mode),
             "lanes": _compute_breakdown_rows(lanes, lambda ln: ln.lane_count),
             "pipeline_version": _compute_breakdown_rows(lanes, lambda ln: ln.pipeline_version or "unversioned"),

@@ -13,6 +13,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -188,6 +189,29 @@ def load_gate_modes(config_path: Path | None = None) -> dict[str, bool]:
             for key in modes:
                 modes[key] = key in enabled
     return modes
+
+
+def load_shadow_disabled_gates(config_path: Path | None = None) -> frozenset[str]:
+    """Read optional `shadow_disabled_gates` list from `gates.json` with env override."""
+    disabled: set[str] = set()
+    path = config_path or DEFAULT_CONFIG_PATH
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_list = data.get("shadow_disabled_gates")
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if isinstance(item, str) and item.strip():
+                            disabled.add(item.strip())
+        except (OSError, ValueError):
+            pass
+    if "FACTORY_JEV_SHADOW_DISABLED_GATES" in os.environ:
+        env_override = os.environ.get("FACTORY_JEV_SHADOW_DISABLED_GATES", "").strip()
+        if not env_override or env_override.lower() == "none":
+            return frozenset()
+        return frozenset(item.strip() for item in env_override.split(",") if item.strip())
+    return frozenset(disabled)
 
 
 def save_gate_modes(modes: Mapping[str, bool], config_path: Path | None = None) -> Path:
@@ -696,6 +720,90 @@ def load_shadow_cooldown_seconds(default: float = DEFAULT_SHADOW_COOLDOWN_SECOND
     return max(0.0, val)
 
 
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_SINGLE_RE = re.compile(r"\x1b[@-Z\\-_]")
+_BOX_DRAWING_ONLY_RE = re.compile(r"^[\s─━│┃┌┐└┘├┤┬┴┼╭╮╯╰═║╔╗╚╝╠╣╦╩╬\-=_*•·]+$")
+_PROGRESS_BAR_RE = re.compile(r"\[\s*[░▓█▒]{2,}")
+_SPINNER_ONLY_RE = re.compile(r"^[\s⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷◐◓◑◒|/\\-]+$")
+_SPINNER_PREFIX_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷◐◓◑◒](?:\s|$)")
+_ELAPSED_TIMER_RE = re.compile(
+    r"\b(?:\d+h\s*\d+m(?:\s*\d+(?:\.\d+)?s)?|\d+h\s*\d+(?:\.\d+)?s|\d+m\s*\d+(?:\.\d+)?s|\d+(?:\.\d+)?s)\b",
+    re.IGNORECASE,
+)
+_TIMER_ONLY_LINE_RE = re.compile(
+    r"^[\s()\[\]·•:,-]*(?:elapsed\s*:?\s*)?<t>[\s()\[\]·•:,-]*$",
+    re.IGNORECASE,
+)
+_TUI_CHROME_SUBSTRINGS: tuple[str, ...] = (
+    "factory | ",
+    "esc to cancel",
+    "? for shortcuts",
+)
+_DOCS_OR_TESTS_SUFFIXES: tuple[str, ...] = (".md", ".rst", ".txt", ".adoc")
+
+
+def _normalize_shadow_output_for_fingerprint(text: str, *, max_chars: int = 1500) -> str:
+    """Normalize volatile TUI output for shadow cache fingerprinting only."""
+    if not text:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_SINGLE_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    kept: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if any(marker in low for marker in _TUI_CHROME_SUBSTRINGS):
+            continue
+        if _BOX_DRAWING_ONLY_RE.match(line):
+            continue
+        if _SPINNER_ONLY_RE.match(line) or _SPINNER_PREFIX_RE.match(line):
+            continue
+        if _PROGRESS_BAR_RE.search(line):
+            continue
+        line = _ELAPSED_TIMER_RE.sub("<t>", line)
+        if _TIMER_ONLY_LINE_RE.match(line):
+            continue
+        kept.append(" ".join(line.split()))
+    normalized = "\n".join(kept)
+    if max_chars > 0 and len(normalized) > max_chars:
+        return normalized[-max_chars:]
+    return normalized
+
+
+def _is_docs_or_tests_only(changed_paths: Sequence[str]) -> bool:
+    """Return True when changed_paths is non-empty and every path is strictly docs or tests."""
+    paths = [str(p).strip().replace("\\", "/") for p in changed_paths if str(p).strip()]
+    if not paths:
+        return False
+    for path in paths:
+        low = path.lower().lstrip("./")
+        base = low.rsplit("/", 1)[-1]
+        is_doc = (
+            low.startswith("docs/")
+            or "/docs/" in low
+            or base.endswith(_DOCS_OR_TESTS_SUFFIXES)
+        )
+        is_test = (
+            low.startswith("tests/")
+            or "/tests/" in low
+            or base.startswith("test_")
+            or base.endswith("_test.py")
+            or base.endswith(".test.js")
+            or base.endswith(".test.mjs")
+            or base.endswith(".test.ts")
+            or base.endswith(".spec.js")
+            or base.endswith(".spec.ts")
+        )
+        if not (is_doc or is_test):
+            return False
+    return True
+
+
 def shadow_input_fingerprint(gate_name: str, payload: Any) -> str:
     """Compute a deterministic SHA-256 fingerprint for a gate's canonical input payload."""
     canonical = json.dumps(
@@ -858,6 +966,7 @@ class FactoryJevRouter:
         jev_client: Any | None = None,
         sink: Any | None = None,
         active_gates: Mapping[str, bool] | None = None,
+        shadow_disabled_gates: Sequence[str] | frozenset[str] | set[str] | None = None,
         calibration_log: Path | None = None,
         env_path: Path | None = None,
         model: str | None = None,
@@ -871,6 +980,12 @@ class FactoryJevRouter:
     ) -> None:
         self.jg = load_jevgate()
         self.active_gates = dict(active_gates) if active_gates is not None else load_gate_modes()
+        if shadow_disabled_gates is not None:
+            self.shadow_disabled_gates = frozenset(
+                str(g).strip() for g in shadow_disabled_gates if isinstance(g, str) and str(g).strip()
+            )
+        else:
+            self.shadow_disabled_gates = load_shadow_disabled_gates()
         self.sink = sink if sink is not None else self.jg.JsonlSink(calibration_log or DEFAULT_CALIBRATION_LOG)
         self._shadow_cooldown_override: float | None = (
             max(0.0, float(shadow_cooldown_seconds)) if shadow_cooldown_seconds is not None else None
@@ -1105,6 +1220,18 @@ class FactoryJevRouter:
                 unsure_keys=unsure,
                 probabilities=probs,
                 cached=False,
+            )
+
+        if gate_name in self.shadow_disabled_gates:
+            inc = incumbent_fn()
+            return GateResult(
+                gate=gate_name,
+                active=False,
+                decision=inc,
+                candidate=copy.deepcopy(inc),
+                unsure_keys=(),
+                probabilities={},
+                cached=True,
             )
 
         shadow_jev = self.candidate_jev if self.candidate_jev is not None else None
@@ -1384,7 +1511,7 @@ class FactoryJevRouter:
                 "lane_id": lane_id,
                 "lanes": lanes,
                 "blocker": dict(blocker),
-                "recent_output": recent_output[-3000:],
+                "recent_output": _normalize_shadow_output_for_fingerprint(recent_output[-3000:]),
             },
         )
 
@@ -1420,13 +1547,20 @@ class FactoryJevRouter:
             )
             keys = tuple(qs.keys())
             unsure, probs = self._extract_meta(v, keys, 0.7)
-            risk_keys = (
+            core_risk_keys = (
                 "changes_auth_or_access",
                 "changes_public_behavior",
                 "touches_persisted_data",
-                "changes_deployment_or_config",
             )
-            high_risk = any(v[k].at(0.7) is True for k in risk_keys)
+            risk_keys = core_risk_keys + ("changes_deployment_or_config",)
+            deploy_only_on_docs_or_tests = (
+                v["changes_deployment_or_config"].at(0.7) is True
+                and not any(v[k].at(0.7) is True for k in core_risk_keys)
+                and _is_docs_or_tests_only(changed_paths)
+            )
+            high_risk = any(v[k].at(0.7) is True for k in core_risk_keys) or (
+                v["changes_deployment_or_config"].at(0.7) is True and not deploy_only_on_docs_or_tests
+            )
             any_unsettled = any(v[k].at(0.7) is None for k in risk_keys)
             matches = v["matches_stated_issue"].at(0.7)
 

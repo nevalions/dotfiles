@@ -81,7 +81,13 @@
       "command(factory-ctl agy-watch errors)",
       "command(factory-ctl agy-smoke)",
       "command(factory-ctl jev-watch status)",
-      "command(regex:^factory-ctl( +(--on +[A-Za-z0-9._-]+|--max-lanes +[0-9]+|--db +[^;&|`$<>\\r\\n ]+|--backend +(tui|app)))+ +(fleet|proactive|kube-watch|thinker-watch|niche-research|spawn|repo-init|flash-bump|status|config +show|progress|policy|preflight|ci-logs|ci-wait|clear-blocker|approve-done|cleanup|cancel|hold|unhold|wiki|wiki-lock|drain|resume|stats|permissions|beads-watch|advise|hq-snapshot|release|skills|experiments|agent|notify|alert|bead|decide|schedule +(list|status)|agy-watch +(status|errors)|agy-smoke|jev-watch +status)( +[^;&|`$<>\\r\\n]+)?$)",
+      "command(factory-ctl dispatcher status)",
+      "command(factory-ctl dispatcher list)",
+      "command(factory-ctl deployments --list)",
+      "command(factory-ctl graphs)",
+      "command(factory-ctl agents)",
+      "command(factory-ctl jev status)",
+      "command(regex:^factory-ctl( +(--on +[A-Za-z0-9._-]+|--max-lanes +[0-9]+|--db +[^;&|`$<>\\r\\n ]+|--backend +(tui|app)))+ +(fleet|proactive|kube-watch|thinker-watch|niche-research|spawn|repo-init|flash-bump|status|config +show|progress|policy|preflight|ci-logs|ci-wait|clear-blocker|approve-done|cleanup|cancel|hold|unhold|wiki|wiki-lock|drain|resume|stats|permissions|beads-watch|advise|hq-snapshot|release|skills|experiments|agent|notify|alert|bead|decide|schedule +(list|status)|agy-watch +(status|errors)|agy-smoke|jev-watch +status|dispatcher +(status|list)|deployments +--list|graphs|agents|jev +status)( +[^;&|`$<>\\r\\n]+)?$)",
       "command(bd show)",
       "command(bd list)",
       "command(bd ready)",
@@ -515,7 +521,18 @@
         "command(docker push)",
         "command(./init/render-repo-variables.sh)",
         "command(bash init/render-repo-variables.sh)",
-        "command(init/render-repo-variables.sh)"
+        "command(init/render-repo-variables.sh)",
+        "command(regex:^(bash +)?(\\./)?init/env-setup\\.sh +repo-variables( +(--dry-run|--verify))?$)"
+      ]
+    },
+    "statsboards-backend": {
+      "allow": [
+        "command(regex:^docker +stop +statsboards-backend-[A-Za-z0-9._-]+-postgres_test-[0-9]+$)"
+      ]
+    },
+    "portfolio": {
+      "allow": [
+        "command(regex:^ln +-s +({home}/code/portfolio/node_modules|\\$HOME/code/portfolio/node_modules) +node_modules$)"
       ]
     },
     "ansible": {

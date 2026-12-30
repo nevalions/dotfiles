@@ -377,6 +377,23 @@ _NON_COMMAND_TOKENS: frozenset[str] = frozenset(
         "edit",
         "write",
         "read",
+        "from",
+        "that",
+        "this",
+        "the",
+        "commands",
+        "command",
+        "mutates",
+        "outside",
+        "sandbox",
+        "bypass",
+        "tool",
+        "action",
+        "running",
+        "run",
+        "start",
+        "starts",
+        "with",
     }
 )
 _KNOWN_COMMAND_STARTS: frozenset[str] = _MULTI_WORD_CLIS | frozenset(
@@ -883,6 +900,8 @@ def _is_safe_suggested_rule(rule: str, *, raw_action: str = "", role: str = "") 
         low = inner.lower()
         raw_low = " ".join(raw_check.lower().split()) if raw_check else low
         first = low.split()[0]
+        if not _is_plausible_command_exe(first):
+            return False
         if first in _UNSAFE_COMMANDS:
             return False
         parts = low.split()

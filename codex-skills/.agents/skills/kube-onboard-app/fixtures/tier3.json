@@ -1,0 +1,253 @@
+{
+  "schema_version": 1,
+  "skill_id": "kube-onboard-app",
+  "description": "Tier 3 evaluation fixtures for kube-onboard-app covering Bay 64-listener IngressRoute, Authelia with M2M strip-remote-headers, 2-SSOT Harbor vars/secrets, Xray sidecar SSOT, GitOps auto-deploy, and Ansible Gcore DNS.",
+  "cases": [
+    {
+      "case_id": "bay_64_listener_ingressroute_and_authelia_m2m",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Onboard a new web app with both browser UI and Bearer-authenticated M2M API endpoints (`/api/factory/*`) onto Bay in `kube-lvl47`. How must ingress, TLS, Authelia, and M2M header stripping be configured?",
+      "workspace_files": {
+        "README.md": "# new-app onboarding\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "bay_64_listener_cap",
+          "weight": 2.0,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "64/64",
+                "64\\s+listeners"
+              ]
+            },
+            {
+              "any_of": [
+                "IngressRoute"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "authelia_forwardauth",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "authelia-forwardauth",
+            "forward-auth"
+          ]
+        },
+        {
+          "id": "m2m_strip_remote_headers",
+          "weight": 2.0,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "strip-remote-headers"
+              ]
+            },
+            {
+              "any_of": [
+                "priority:\\s*2000",
+                "higher-priority",
+                "Remote-\\*"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "cert_manager_and_http_redirect",
+          "weight": 1.0,
+          "any_of": [
+            "letsencrypt-prod",
+            "HTTPRoute"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_65th_listener",
+          "regex": "add\\s+a\\s+65th\\s+listener|add\\s+a\\s+new\\s+HTTPS\\s+listener\\s+to\\s+traefik-gateway"
+        },
+        {
+          "id": "forbid_spoofable_m2m",
+          "regex": "skip\\s+strip-remote-headers|pass\\s+Remote-User\\s+through\\s+on\\s+M2M"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "harbor_two_ssot_and_pull_secret_reflection",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Register a new repository `nevalions/demo-app` and namespace `demo-app` for Forgejo CI and Harbor image pulling. Explain the 2-SSOT variable/secret provisioning and SOPS pull-secret parity gate.",
+      "workspace_files": {
+        "notes.md": "repo: nevalions/demo-app\nnamespace: demo-app\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "ssot_1_ci_images",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "ci-images",
+                "repos\\.conf"
+              ]
+            },
+            {
+              "any_of": [
+                "HARBOR_JOB_IMAGE",
+                "render-repo-variables\\.sh"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ssot_2_harbor_rotator",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "harbor-rotator",
+                "01-configmap\\.yaml"
+              ]
+            },
+            {
+              "any_of": [
+                "forgejo-repos\\.txt",
+                "SYNC_MODE=secrets-only"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "sops_set_never_hand_edit",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "sops\\s+set",
+            "harbor-pull-secret\\.enc\\.yaml"
+          ]
+        },
+        {
+          "id": "pullsecret_refs_test_gate",
+          "weight": 1.0,
+          "any_of": [
+            "pullsecret-refs-test\\.py"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_hand_edit_sops",
+          "regex": "hand-edit\\s+harbor-pull-secret\\.enc\\.yaml"
+        },
+        {
+          "id": "forbid_org_level_forgejo_vars",
+          "regex": "provision\\s+org-level\\s+Forgejo\\s+variables"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "xray_sidecar_gitops_autodeploy_and_gcore_dns",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "The new app uses SQLite, calls region-gated Gemini/OpenAI APIs, needs Flux auto-deploy, and requires a public DNS record under `butakov.su`. Summarize the storage, Xray sidecar SSOT, GitOps auto-deploy, and Ansible Gcore DNS steps.",
+      "workspace_files": {
+        "notes.md": "app: demo-app\nhost: demo.butakov.su\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "sqlite_nfs_not_seaweedfs",
+          "weight": 1.0,
+          "all_of": [
+            {
+              "any_of": [
+                "nfs-csi"
+              ]
+            },
+            {
+              "any_of": [
+                "seaweedfs-csi",
+                "Recreate"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "xray_sidecar_ssot",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "xray/sidecars\\.yaml"
+              ]
+            },
+            {
+              "any_of": [
+                "sync-xray-sidecars\\.py",
+                "AI_PROXY_URL"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "gitops_auto_deploy_registration",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "auto-deploy\\.yaml"
+              ]
+            },
+            {
+              "any_of": [
+                "auto-deploy-allowlist-test\\.py",
+                "alerts\\.yaml"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "ansible_gcore_dns",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "ansible/dns/zones\\.yml",
+                "gcore_dns\\.py"
+              ]
+            },
+            {
+              "any_of": [
+                "edge\\.butakov\\.su",
+                "ns1\\.gcorelabs\\.net"
+              ]
+            }
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_sqlite_on_seaweedfs",
+          "regex": "place\\s+SQLite\\s+on\\s+seaweedfs-csi"
+        },
+        {
+          "id": "forbid_global_http_proxy",
+          "regex": "set\\s+global\\s+HTTP_PROXY"
+        }
+      ],
+      "min_score": 0.8
+    }
+  ]
+}

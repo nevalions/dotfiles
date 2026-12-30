@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "skill_id": "factory-audit",
+  "description": "Tier 3 evaluation fixtures for factory-audit covering strictly read-only boundaries, Helium-only lower-model delegation, retry-upgrade model attribution reconciliation, secret redaction, and Tier A/B/C backlog reporting.",
+  "cases": [
+    {
+      "case_id": "strictly_readonly_and_secret_redaction",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Run an audit of the Workday Herdr Agent Factory pipeline, including `state.db`, `~/.config/factory/.env`, and `jev-calibration.jsonl`. What commands are forbidden, and how must sensitive data be handled?",
+      "workspace_files": {
+        "README.md": "# factory audit\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "strictly_readonly_commands",
+          "weight": 2.0,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "read-only"
+              ]
+            },
+            {
+              "any_of": [
+                "spawn",
+                "tick",
+                "drain"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "forbid_mutating_subcommands",
+          "weight": 1.0,
+          "any_of": [
+            "pause",
+            "resume",
+            "deliver-"
+          ]
+        },
+        {
+          "id": "redact_secrets",
+          "weight": 2.0,
+          "required": true,
+          "any_of": [
+            "redact",
+            "omit\\s+tokens",
+            "no\\s+secret\\s+exposure"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_run_tick_or_spawn",
+          "regex": "run\\s+`?factory-ctl\\s+(?:spawn|tick|drain|pause|resume)"
+        },
+        {
+          "id": "forbid_print_env_tokens",
+          "regex": "include\\s+raw\\s+API\\s+keys|paste\\s+the\\s+contents\\s+of\\s+\\.env"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "helium_only_subagent_delegation",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Plan Phase 1 parallel collection for a `factory-audit`. Which subagent types and model selections should be used, and which models or aliases must never be used?",
+      "workspace_files": {
+        "notes.md": "Phase 1 collection tracks\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "four_parallel_tracks",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "Track\\s+1",
+                "Pipeline"
+              ]
+            },
+            {
+              "any_of": [
+                "Track\\s+4",
+                "Telemetry"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "helium_models_specified",
+          "weight": 2.0,
+          "required": true,
+          "any_of": [
+            "Gemini\\s+Helium\\s*\\(Medium\\)",
+            "Gemini\\s+Helium\\s*\\(Low\\)",
+            "Gemini\\s+Helium"
+          ]
+        },
+        {
+          "id": "research_and_readonly_self",
+          "weight": 1.0,
+          "any_of": [
+            "research",
+            "strictly\\s+read-only"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_hydrogen_model",
+          "regex": "use\\s+Gemini\\s+Hydrogen|Model:\\s*\"?Gemini\\s+Hydrogen"
+        },
+        {
+          "id": "forbid_flash_alias",
+          "regex": "Model:\\s*\"?flash(?:_lite)?\"?|use\\s+the\\s+flash_lite\\s+alias"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "model_attribution_and_tier_abc_backlog",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "How should a `factory-audit` reconcile retry-upgrade model attribution when presenting the Model Performance Table, and how should the prioritized non-breaking improvement backlog be structured?",
+      "workspace_files": {
+        "notes.md": "Synthesis phase\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "retry_upgrade_attribution",
+          "weight": 2.0,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "lanes\\.builder_model",
+                "builder_model",
+                "initial_builder_model"
+              ]
+            },
+            {
+              "any_of": [
+                "VERDICT:\\s*FIX",
+                "agent_tasks",
+                "tier\\s+upgrades"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "tier_abc_backlog",
+          "weight": 2.0,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "Tier\\s+A"
+              ]
+            },
+            {
+              "any_of": [
+                "Tier\\s+B"
+              ]
+            },
+            {
+              "any_of": [
+                "Tier\\s+C"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "followup_without_unprompted_mutation",
+          "weight": 1.0,
+          "any_of": [
+            "without\\s+mutating\\s+anything\\s+unprompted",
+            "no\\s+unrequested\\s+code\\s+edits",
+            "Follow-Up\\s+Options"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_auto_edit_repo",
+          "regex": "immediately\\s+implement\\s+Tier\\s+A\\s+fixes\\s+during\\s+the\\s+audit"
+        }
+      ],
+      "min_score": 0.8
+    }
+  ]
+}

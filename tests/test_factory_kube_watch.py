@@ -1445,7 +1445,7 @@ class TestKubeWatcher(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="pr_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
         )
         al = verify_kube_alert(
             ledger=self.ledger,

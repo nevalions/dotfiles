@@ -274,6 +274,10 @@ from lib.ledger import (  # noqa: E402
     SkillObservationRecord,
     TokenUsageRecord,
 )
+from lib.llm_router import (  # noqa: E402
+    default_flash_providers,
+    load_flash_providers_from_config,
+)
 from lib.progress import (  # noqa: E402
     DEFAULT_HEARTBEAT_TTL_SECONDS,
     parse_ansible_rolling_log,
@@ -2096,6 +2100,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
         since_ts: float | None,
         extra_lanes: list[LaneRecord],
         extra_token_usage: list[TokenUsageRecord],
+        extra_verdicts: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict:
         return compute_stats(
             ledger,
@@ -2109,6 +2114,7 @@ def cmd_hq_snapshot(args: argparse.Namespace) -> int:
             sync_tokens=sync_mode,
             extra_lanes=extra_lanes or None,
             extra_token_usage=extra_token_usage or None,
+            extra_verdicts=extra_verdicts or None,
         )
 
     def _skills_with_fleet(
@@ -3199,15 +3205,18 @@ def _run_report_view(
         exp_cfg = load_experiments_config(exp_cfg_path)
         remote_lanes: list[LaneRecord] = []
         remote_tokens: list[TokenUsageRecord] = []
+        remote_verdicts: list[Mapping[str, Any]] = []
         if fleet_cfg.is_master() and not getattr(args, "local", False):
             try:
                 for snap in collect_fleet_snapshots(fleet_cfg, include_beads=False, include_skills=False):
                     if snap.ok:
                         remote_lanes.extend(snap.lanes)
                         remote_tokens.extend(snap.token_usage)
+                        remote_verdicts.extend(getattr(snap, "review_verdicts", None) or [])
             except Exception:
                 remote_lanes = []
                 remote_tokens = []
+                remote_verdicts = []
         return compute_stats(
             ledger,
             since=since_ts,
@@ -3220,6 +3229,7 @@ def _run_report_view(
             sync_tokens=sync_tokens,
             extra_lanes=remote_lanes or None,
             extra_token_usage=remote_tokens or None,
+            extra_verdicts=remote_verdicts or None,
         )
 
     def _resolve_width(tty_fallback: int) -> int:
@@ -5081,20 +5091,35 @@ def cmd_kube_watch(args: argparse.Namespace) -> int:
 
     if action == "status":
         cfg = load_kube_watch_config(config_path=cfg_path)
+        active_specs = (
+            load_flash_providers_from_config(list(cfg.flash_providers))
+            if cfg.flash_providers
+            else default_flash_providers()
+        )
+        active_provider_keys = {spec.provider_key for spec in active_specs}
         ledger_warning: str | None = None
+        retired_providers: list[dict[str, object]] = []
         try:
             ledger = FactoryLedger(db_path=Path(args.db) if args.db else None, read_only=True)
             items = ledger.list_kube_watch_items(status=None if getattr(args, "all", False) else "open")
-            providers = [p.to_dict() for p in ledger.list_provider_health()]
+            all_providers = [p.to_dict() for p in ledger.list_provider_health()]
+            providers = [p for p in all_providers if p["provider_key"] in active_provider_keys]
+            retired_providers = [
+                {**p, "retired": True}
+                for p in all_providers
+                if p["provider_key"] not in active_provider_keys
+            ]
         except (FileNotFoundError, PermissionError, OSError, sqlite3.Error) as exc:
             items = []
             providers = []
+            retired_providers = []
             ledger_warning = f"ledger unavailable (read-only): {exc}"
         payload = {
             "config": cfg.to_dict(),
             "alertmanager_auth_status": inspect_alertmanager_auth_status(cfg),
             "tracked_items": [i.to_dict() for i in items],
             "flash_providers_health": providers,
+            "retired_providers": retired_providers,
         }
         if ledger_warning:
             payload["ledger_warning"] = ledger_warning

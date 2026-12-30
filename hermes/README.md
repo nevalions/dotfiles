@@ -119,15 +119,15 @@ nothing and only reports where an unforced install would fail closed.
 |---------|-------|-------|
 | `dotfiles-sync` | deepseek-v4.1-flash (opencode-go) | dotfiles-sync (+ shared-skill references via `skills.external_dirs`) |
 | `beads-coordinator` | gpt-6-luna (openai-codex) | beads-coordination |
-| `bot-creator` | gpt-6-astra (openai-codex) | create-hermes-bot |
+| `bot-creator` | gpt-6-astra (openai-codex) | create-hermes-bot, pipeline-contract |
 | `cluster-operator` | gpt-6.1-sol (openai-codex) | cluster-operations |
 | `commiter` | deepseek-v4.1-flash (opencode-go) | — |
 | `feature-wiki` | gpt-6.1-sol (openai-codex) | feature-wiki |
-| `git-puller` | deepseek-v4.1-flash (opencode-go) | — |
+| `git-puller` | deepseek-v4.1-flash (opencode-go) | git-freshness |
 | `orchestrator` | gpt-6-astra (openai-codex) | orchestration |
 | `repo-scout` | deepseek-v4.1-flash (opencode-go) | — |
-| `skill-creator` | gpt-6.1-sol (openai-codex) | — |
-| `wiki-skill` | gpt-6.1-sol (openai-codex) | — |
+| `skill-creator` | gpt-6.1-sol (openai-codex) | bot-delegation, repo-memory-to-honcho |
+| `wiki-skill` | gpt-6.1-sol (openai-codex) | obsidian |
 
 `dotfiles-sync`'s `config.base.yaml` references shared skills owned by other
 profiles through `skills.external_dirs` (home-relative paths; `~` expansion

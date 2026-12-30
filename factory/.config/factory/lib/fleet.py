@@ -216,6 +216,7 @@ class RemoteHostSnapshot:
     skill_evaluations: list[SkillEvaluationRecord] = field(default_factory=list)
     permission_requests: list[PermissionRequestRecord] = field(default_factory=list)
     agy_startup_errors: list[AgyStartupErrorRecord] = field(default_factory=list)
+    review_verdicts: list[dict[str, Any]] = field(default_factory=list)
     agy_version: str = ""
     dotfiles_sha: str = ""
     host_resources: dict[str, Any] = field(default_factory=dict)
@@ -1091,6 +1092,20 @@ def build_local_snapshot(
         r.to_dict()
         for r in ledger.list_agy_startup_errors(since=ref_now - 7 * 86400, limit=300)
     ]
+    review_verdicts = (
+        [
+            {
+                "event_id": ev.id,
+                "lane_id": ev.lane_id,
+                "ts": ev.created_at,
+                "verdict": str((ev.payload or {}).get("verdict") or ""),
+                "cap_exceeded": bool((ev.payload or {}).get("cap_exceeded", False)),
+            }
+            for ev in ledger.list_events(kind="review_verdict")[-500:]
+        ]
+        if include_tokens
+        else []
+    )
 
     progress_out: dict[str, dict[str, Any]] = {}
     for ln in lanes:
@@ -1195,6 +1210,7 @@ def build_local_snapshot(
         "skill_evaluations": skill_evaluations,
         "permission_requests": permission_requests,
         "agy_startup_errors": agy_startup_errors,
+        "review_verdicts": review_verdicts,
         "beads_snapshot": beads_payload,
     }
 
@@ -1261,6 +1277,12 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         for item in (payload.get("agy_startup_errors") or [])
         if isinstance(item, Mapping)
     ]
+    raw_review_verdicts = payload.get("review_verdicts")
+    review_verdicts = (
+        [dict(item) for item in raw_review_verdicts if isinstance(item, Mapping)]
+        if isinstance(raw_review_verdicts, Sequence) and not isinstance(raw_review_verdicts, (str, bytes))
+        else []
+    )
 
     raw_statuses = payload.get("agent_statuses") or {}
     agent_statuses: dict[str, str] = {}
@@ -1362,6 +1384,7 @@ def deserialize_remote_snapshot(machine: str, payload: Mapping[str, Any], *, sta
         skill_evaluations=skill_evaluations,
         permission_requests=permission_requests,
         agy_startup_errors=agy_startup_errors,
+        review_verdicts=review_verdicts,
         agy_version=str(payload.get("agy_version") or "").strip(),
         dotfiles_sha=str(payload.get("dotfiles_sha") or "").strip(),
         host_resources=dict(payload.get("host_resources") or {}) if isinstance(payload.get("host_resources"), Mapping) else {},
@@ -3504,6 +3527,15 @@ def sync_local_dotfiles(
     )
     branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "HEAD"
     default_branch = _resolve_dotfiles_default_branch(repo)
+    head_before_res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        timeout=timeout_s,
+        check=False,
+    )
+    head_before = head_before_res.stdout.strip() if head_before_res.returncode == 0 else ""
 
     pulled = False
     pull_skipped = ""
@@ -3732,6 +3764,41 @@ def sync_local_dotfiles(
         if (not dry_run and ensure_services)
         else {"services": {}, "linger": None, "warnings": []}
     )
+    services_need_restart: list[str] = []
+    warnings_out = list(svc_info["warnings"])
+    if not dry_run and head_before and head_sha and head_before != head_sha:
+        diff_res = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--name-only", f"{head_before}..{head_sha}"],
+            capture_output=True,
+            text=True,
+            env=git_env,
+            timeout=timeout_s,
+            check=False,
+        )
+        if diff_res.returncode == 0:
+            changed_files = [
+                line.strip()
+                for line in (diff_res.stdout or "").splitlines()
+                if line.strip()
+            ]
+            factory_code_changed = any(
+                path.startswith("factory/.config/factory/")
+                or path == "factory/.local/bin/factory-ctl"
+                for path in changed_files
+            )
+            if factory_code_changed:
+                svc_map = svc_info["services"] or {}
+                services_need_restart = [
+                    unit
+                    for unit in ("factory-watch.service", "factory-api.service")
+                    if svc_map.get(unit) == "already_active"
+                ]
+                if services_need_restart:
+                    warnings_out.append(
+                        f"factory code updated ({head_before[:7]}..{head_sha[:7]}) "
+                        f"while {', '.join(services_need_restart)} remained already_active; "
+                        f"restart to load new code"
+                    )
     failed = len(conflicts)
     return {
         "ok": failed == 0,
@@ -3747,8 +3814,9 @@ def sync_local_dotfiles(
         "skipped": skipped_tools,
         "conflicts": conflicts,
         "services": svc_info["services"],
+        "services_need_restart": services_need_restart,
         "linger": svc_info["linger"],
-        "warnings": svc_info["warnings"],
+        "warnings": warnings_out,
         "failed": failed,
     }
 

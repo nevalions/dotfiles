@@ -1387,7 +1387,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
 
             def fake_auditor(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
                 audit_state["calls"] += 1
-                return {"model": "gemini-4-hydrogen-high", "verdict": audit_state["verdict"], "reason": "test_verdict"}
+                return {"model": "gemini-helium-xhigh", "verdict": audit_state["verdict"], "reason": "test_verdict"}
 
             ctl = FactoryController(
                 ledger=ledger,
@@ -1625,7 +1625,7 @@ class TestDisposableTwoWorktreeSmoke(unittest.TestCase):
                 prompts_dir=PROMPTS_DIR,
                 dry_run=True,
                 cleanup_auditor=lambda *_a, **_kw: {
-                    "model": "gemini-4-hydrogen-high",
+                    "model": "gemini-helium-xhigh",
                     "verdict": "APPROVE",
                     "reason": "verified_v2",
                     "transient": False,
@@ -1923,7 +1923,7 @@ class TestFactoryStats(unittest.TestCase):
                 delivery_mode="local-only",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             ledger.update_lane(done_lane.lane_id, stage="done", status="DONE", first_pass_accept=1, completed_at=done_lane.created_at + 120.0)
 
@@ -1939,7 +1939,7 @@ class TestFactoryStats(unittest.TestCase):
                 delivery_mode="local-only",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             ledger.update_lane(aborted_lane.lane_id, stage="implement", status="CLEANED", completed_at=None)
 
@@ -1975,7 +1975,7 @@ class TestFactoryStats(unittest.TestCase):
                 delivery_mode="local-only",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             ledger.update_lane(ln1.lane_id, stage="done", status="DONE", first_pass_accept=1, completed_at=ln1.created_at + 60.0)
 
@@ -1991,7 +1991,7 @@ class TestFactoryStats(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=3,
-                builder_model="gemini-4-hydrogen-low",
+                builder_model="gemini-helium-medium",
             )
 
             rows = [
@@ -2574,7 +2574,7 @@ class TestBeadDetailAndSnapshot(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             beads_snap = {
                 "repos_scanned": 2,
@@ -2639,7 +2639,7 @@ class TestHqTui(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="local_squash_no_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
             workspace_id="w1",
             orch_pane="p1",
             brain_pane="p2",
@@ -2814,7 +2814,7 @@ class TestHqTui(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="local_squash_no_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
             workspace_id="w-old",
             orch_pane="p1",
             brain_pane="p2",
@@ -2847,7 +2847,7 @@ class TestHqTui(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="local_squash_no_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
             workspace_id="w-new",
             orch_pane="p4",
             brain_pane="p5",
@@ -3156,7 +3156,7 @@ class TestHqTui(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             ledger.update_lane("dotfiles-g1", status="DONE", stage="done", completed_at=1060.0)
             state.stats_report = compute_stats(ledger, repo="dotfiles", include_jev=False)
@@ -3245,7 +3245,7 @@ class TestHqTui(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 pipeline_version="pv1234567890",
                 experiments={"exp_model": "control"},
             )
@@ -3466,7 +3466,7 @@ class TestHqDashboard(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="local_squash_no_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
             workspace_id="w1",
             orch_pane="p1",
             brain_pane="p2",
@@ -3547,7 +3547,7 @@ class TestHqDashboard(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="local_squash_no_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
         )
         ledger.update_lane(ln_done.lane_id, status="DONE", stage="done", completed_at=1080.0)
         stats_report = compute_stats(ledger, include_jev=False)
@@ -3988,7 +3988,7 @@ class TestResponsiveBoard(unittest.TestCase):
                     delivery_mode="deliver",
                     delivery_style="local_squash_no_ci",
                     lane_count=2,
-                    builder_model="gemini-4-hydrogen-medium",
+                    builder_model="gemini-helium-high",
                 )
                 ledger.update_lane(lane_id, blocker_summary="waiting on long blocker " + ("z" * 40))
 
@@ -4050,7 +4050,7 @@ class TestResponsiveBoard(unittest.TestCase):
                     delivery_mode="deliver",
                     delivery_style="local_squash_no_ci",
                     lane_count=2,
-                    builder_model="gemini-4-hydrogen-medium",
+                    builder_model="gemini-helium-high",
                 )
                 ledger.update_lane(
                     lane_id,
@@ -4114,7 +4114,7 @@ class TestLedgerMigrationsAndTelemetry(unittest.TestCase):
                     delivery_mode, delivery_style, lane_count, builder_model, stage, status, created_at, updated_at
                 ) VALUES (
                     'dotfiles-old', 'old', '/tmp/r', 'dotfiles', '/tmp/w', 'factory/old', 'main', 'abc',
-                    'deliver', 'local_squash_no_ci', 2, 'gemini-4-hydrogen-medium', 'done', 'DONE', 100.0, 200.0
+                    'deliver', 'local_squash_no_ci', 2, 'gemini-helium-high', 'done', 'DONE', 100.0, 200.0
                 );
                 """
             )
@@ -4144,7 +4144,7 @@ class TestLedgerMigrationsAndTelemetry(unittest.TestCase):
                         json.dumps(
                             {
                                 "type": "PLANNER_RESPONSE",
-                                "model": "gemini-4-hydrogen-medium",
+                                "model": "gemini-helium-high",
                                 "usage": {
                                     "prompt_tokens": 1000,
                                     "prompt_tokens_details": {"cached_tokens": 400},
@@ -4156,7 +4156,7 @@ class TestLedgerMigrationsAndTelemetry(unittest.TestCase):
                         json.dumps(
                             {
                                 "type": "PLANNER_RESPONSE",
-                                "model": "gemini-4-hydrogen-medium",
+                                "model": "gemini-helium-high",
                                 "usage": {
                                     "input_tokens": 200,
                                     "cache_read_tokens": 100,
@@ -4191,7 +4191,7 @@ class TestLedgerMigrationsAndTelemetry(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 brain_pane="pane-brain",
                 build_pane="pane-build",
             )
@@ -4316,7 +4316,7 @@ class TestFailedRunsAndCancel(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             t1 = ledger.start_agent_task(lane_id=ln1.lane_id, role="build", stage="implement", action="implement", model=ln1.builder_model)
             cancelled = ctl.cancel_lane(ln1.lane_id, reason="user_aborted")
@@ -4338,7 +4338,7 @@ class TestFailedRunsAndCancel(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             ledger.update_lane(ln2.lane_id, status="CLEANED", stage="review", completed_at=None)
             self.assertEqual(classify_failure_category("repair_cap_exceeded: rounds=7"), "repair_cap_exceeded")
@@ -4398,7 +4398,7 @@ class TestFailedRunsAndCancel(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 workspace_id="ws-clean",
             )
             res_clean = ctl.cancel_lane(ln_clean.lane_id, reason="stale_alert")
@@ -4428,7 +4428,7 @@ class TestFailedRunsAndCancel(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 workspace_id="ws-dirty",
             )
             res_dirty = ctl.cancel_lane(ln_dirty.lane_id, reason="user_aborted")
@@ -4457,8 +4457,8 @@ class TestExperimentsAB(unittest.TestCase):
                                 "enabled": True,
                                 "repos": ["dotfiles"],
                                 "variants": [
-                                    {"name": "control", "weight": 1, "value": "gemini-4-hydrogen-medium"},
-                                    {"name": "fast", "weight": 1, "value": "gemini-4-hydrogen-low"},
+                                    {"name": "control", "weight": 1, "value": "gemini-helium-high"},
+                                    {"name": "fast", "weight": 1, "value": "gemini-helium-medium"},
                                 ],
                             },
                             {
@@ -4516,7 +4516,7 @@ class TestExperimentsAB(unittest.TestCase):
                 config=cfg,
                 overrides={"exp_model": "fast", "exp_gate": "on"},
             )
-            self.assertEqual(overridden["effects"]["builder_model"], "gemini-4-hydrogen-low")
+            self.assertEqual(overridden["effects"]["builder_model"], "gemini-helium-medium")
             self.assertTrue(overridden["effects"]["jev_gates"]["diff_risk"])
 
             pdir = root / "prompts"
@@ -4544,7 +4544,7 @@ class TestExperimentsAB(unittest.TestCase):
                         delivery_mode="deliver",
                         delivery_style="local_squash_no_ci",
                         lane_count=2,
-                        builder_model="gemini-4-hydrogen-medium",
+                        builder_model="gemini-helium-high",
                         workspace_id=None,
                         orch_pane=None,
                         brain_pane=None,
@@ -4804,7 +4804,7 @@ class TestAdvisorAndGate7(unittest.TestCase):
                     delivery_mode="deliver",
                     delivery_style="local_squash_no_ci",
                     lane_count=2,
-                    builder_model="gemini-4-hydrogen-medium",
+                    builder_model="gemini-helium-high",
                 )
                 ledger.update_lane(ln.lane_id, status="NEEDS_CEO", failure_category="review_blocked", blocker_summary="brain_review_blocked")
 
@@ -5083,7 +5083,7 @@ class TestFactoryCtlCliSmoke(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 pipeline_version="pv_cli_1",
                 experiments={"exp_demo": "control"},
             )
@@ -5311,7 +5311,7 @@ class TestFactoryGraphs(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             with ledger._connect() as conn:
                 conn.execute("UPDATE lanes SET created_at = 1000.0 WHERE lane_id = ?", ("dotfiles-t1",))
@@ -5334,7 +5334,7 @@ class TestFactoryGraphs(unittest.TestCase):
                 scope="lane_agent",
                 runtime="agy",
                 role="builder",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 session_id="s1",
                 status="observed",
                 input_tokens=1000,
@@ -5370,7 +5370,7 @@ class TestFactoryGraphs(unittest.TestCase):
                 scope="lane_agent",
                 runtime="agy",
                 role="brain",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 session_id="s3",
                 status="unobserved",
                 source="test",
@@ -5425,7 +5425,7 @@ class TestFactoryGraphs(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             with zero_ledger._connect() as conn:
                 conn.execute(
@@ -5464,7 +5464,7 @@ class TestHerdrSidebarStatsAndManifest(unittest.TestCase):
             delivery_mode="deliver",
             delivery_style="local_squash_no_ci",
             lane_count=2,
-            builder_model="gemini-4-hydrogen-medium",
+            builder_model="gemini-helium-high",
             workspace_id="w9",
             orch_pane=None,
             brain_pane="w9:p1",
@@ -10794,7 +10794,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
             child_log.write_text(
                 "\n".join(
                     [
-                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-low", "tool_calls": [{"name": "read_file", "args": {"Path": str(sk_other_md)}}]}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-helium-medium", "tool_calls": [{"name": "read_file", "args": {"Path": str(sk_other_md)}}]}),
                         json.dumps({"type": "GENERIC", "status": "DONE", "content": canary}),
                     ]
                 )
@@ -10812,7 +10812,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                         json.dumps(
                             {
                                 "type": "PLANNER_RESPONSE",
-                                "model": "gemini-4-hydrogen-medium",
+                                "model": "gemini-helium-high",
                                 "created_at": "2026-12-02T09:00:00+03:00",
                                 "input_tokens": 100,
                                 "cache_read_tokens": 40,
@@ -10869,7 +10869,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=1,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 build_pane="pane-1",
             )
             ledger.update_lane(lane.lane_id, status="DONE", repair_rounds=1)
@@ -10919,7 +10919,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                 source="fixture",
                 runtime="agy",
                 role="build",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 session_hash="old-sess",
                 skill_id="old-skill",
                 evidence_kind="loaded",
@@ -10951,7 +10951,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=1,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             for st, expected in (("DONE", "pass"), ("CLEANED", "pass"), ("BLOCKED_LANE", "fail"), ("CANCELLED", "fail"), ("RUN", "unknown")):
                 ledger.update_lane(lane.lane_id, status=st)
@@ -10997,7 +10997,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
             log_active.write_text(
                 "\n".join(
                     [
-                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium", "tool_calls": [{"name": "read_file", "args": {"Path": str(sk_md)}}]}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-helium-high", "tool_calls": [{"name": "read_file", "args": {"Path": str(sk_md)}}]}),
                         json.dumps({"type": "GENERIC", "status": "DONE", "content": "ok"}),
                     ]
                 )
@@ -11018,7 +11018,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=1,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 build_pane="p1",
             )
             ledger.update_lane(ln_done.lane_id, status="CLEANED")
@@ -11034,7 +11034,7 @@ class TestSkillTranscriptObserverAndPrivacy(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=1,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 build_pane="p2",
             )
             agents = [{"name": "build-lane-active-1", "pane_id": "p2", "agent_session": {"kind": "id", "value": sid_active}}]
@@ -11108,7 +11108,7 @@ class TestSkillReportMultiSkillAndTuiPty(unittest.TestCase):
                 source="live",
                 runtime="agy",
                 role="build",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 measurement_status="observed",
                 outcome="pass",
                 elapsed_ms=1500,
@@ -11124,7 +11124,7 @@ class TestSkillReportMultiSkillAndTuiPty(unittest.TestCase):
                     source="live",
                     runtime="agy",
                     role="build",
-                    model="gemini-4-hydrogen-medium",
+                    model="gemini-helium-high",
                     session_hash="sess-1",
                     skill_id=sk,
                     skill_revision="rev1",
@@ -11144,7 +11144,7 @@ class TestSkillReportMultiSkillAndTuiPty(unittest.TestCase):
                 source="fixture",
                 runtime="agy",
                 role="eval",
-                model="gemini-4-hydrogen-low",
+                model="gemini-helium-medium",
                 measurement_status="unobserved",
                 outcome="unknown",
             )
@@ -11398,7 +11398,7 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
                 cases=cases,
                 adapter=agy_adapter,
                 runtime="agy",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 effort="medium",
                 reps=2,
                 rubric_evaluator=lambda _c, _t: "rubric_ok",
@@ -11420,7 +11420,7 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
                 cases=cases,
                 adapter=agy_adapter,
                 runtime="agy",
-                model="gemini-4-hydrogen-high",
+                model="gemini-helium-xhigh",
                 effort="high",
                 reps=1,
                 explicit_invocation=True,
@@ -11433,7 +11433,7 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
                 cases=cases,
                 adapter=agy_adapter,
                 runtime="agy",
-                model="gemini-4-hydrogen-low",
+                model="gemini-helium-medium",
                 effort="low",
                 max_calls=1,
             )
@@ -11459,7 +11459,7 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
             self.assertEqual(len(sk_row["tier3"]["by_model"]), 2)
             seg_lines, _ = render_skills_segments(rep, 100, expanded_keys=frozenset({"check-agents@pilotrev1"}))
             rendered = "\n".join("".join(t for t, _ in ln) for ln in seg_lines)
-            self.assertIn("gemini-4-hydrogen-high", rendered)
+            self.assertIn("gemini-helium-xhigh", rendered)
             self.assertIn("nv [BLOCKED]", rendered)
 
             cli_off = subprocess.run(
@@ -11535,14 +11535,14 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
             real_md = os.path.realpath(sk_md)
             sk_idx = {real_md: {"skill_id": "check-agents", "skill_revision": "rev9", "tier": "workspace"}}
             stream_lines = [
-                json.dumps({"event": "init", "conversation_id": "c-1", "init": {"model": "gemini-4-hydrogen-medium"}}),
+                json.dumps({"event": "init", "conversation_id": "c-1", "init": {"model": "gemini-helium-high"}}),
                 json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "read_file", "tool_info": {"name": "read_file", "parameters": {"Path": str(sk_md)}}}}),
                 json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "read_file", "duration_seconds": 0.2, "tool_info": {"name": "read_file", "parameters": {"Path": str(sk_md)}, "output": "5 lines"}}}),
                 json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "duration_seconds": 1.5, "usage": {"input_tokens": 100, "cache_read_tokens": 20, "output_tokens": 30, "thinking_tokens": 12}}}),
                 json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Final answer OK"}}),
             ]
             parsed = parse_agy_stream_json(stream_lines, sk_idx)
-            self.assertEqual(parsed["model"], "gemini-4-hydrogen-medium")
+            self.assertEqual(parsed["model"], "gemini-helium-high")
             self.assertEqual(parsed["elapsed_ms"], 1500)
             self.assertEqual(parsed["tool_calls"], 1)
             self.assertEqual(parsed["loaded_skill_ids"], ["check-agents"])
@@ -11559,7 +11559,7 @@ class TestSkillEvalTiersAndPilot(unittest.TestCase):
             agy = AgyHeadlessEvalAdapter(runner=fake_runner)
             res = agy.run_prompt(
                 prompt="hi",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 effort="medium",
                 home_dir=root / "home",
                 workspace_dir=root / "ws",
@@ -11625,13 +11625,13 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 audit_calls += 1
                 if audit_calls <= 4:
                     return {
-                        "model": "gemini-4-hydrogen-high",
+                        "model": "gemini-helium-xhigh",
                         "verdict": "HOLD",
                         "reason": "agy exit 1: Eligibility check failed",
                         "transient": True,
                     }
                 return {
-                    "model": "gemini-4-hydrogen-high",
+                    "model": "gemini-helium-xhigh",
                     "verdict": "APPROVE",
                     "reason": "safe_to_clean",
                     "transient": False,
@@ -11731,7 +11731,7 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 nonlocal audit_calls
                 audit_calls += 1
                 return {
-                    "model": "gemini-4-hydrogen-high",
+                    "model": "gemini-helium-xhigh",
                     "verdict": "HOLD",
                     "reason": "unpushed commit found",
                     "transient": False,
@@ -11976,7 +11976,7 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 prompts_dir=PROMPTS_DIR,
                 dry_run=True,
                 cleanup_auditor=lambda *_a, **_kw: {
-                    "model": "gemini-4-hydrogen-high",
+                    "model": "gemini-helium-xhigh",
                     "verdict": "HOLD",
                     "reason": "unpushed commit found",
                     "transient": False,
@@ -12025,7 +12025,7 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 prompts_dir=PROMPTS_DIR,
                 dry_run=True,
                 cleanup_auditor=lambda *_a, **_kw: {
-                    "model": "gemini-4-hydrogen-high",
+                    "model": "gemini-helium-xhigh",
                     "verdict": "APPROVE",
                     "reason": "ok",
                     "transient": False,
@@ -12106,7 +12106,7 @@ class TestCleanupHoldSelfHeal(unittest.TestCase):
                 prompts_dir=PROMPTS_DIR,
                 dry_run=True,
                 cleanup_auditor=lambda *_a, **_kw: {
-                    "model": "gemini-4-hydrogen-high",
+                    "model": "gemini-helium-xhigh",
                     "verdict": "APPROVE",
                     "reason": "ok",
                     "transient": False,
@@ -14892,7 +14892,7 @@ class TestPostCapReviewSyncAndParseReviewScoping(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=2,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
                 brain_pane="w1:p1",
                 build_pane="w1:p2",
             )
@@ -15749,7 +15749,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=3,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             brain_dir = root / "brain"
             for sid, model_name, role_file in (
@@ -15808,7 +15808,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=1,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
 
             parent_t = brain_dir / "parent-1" / ".system_generated" / "logs" / "transcript.jsonl"
@@ -15824,7 +15824,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                         json.dumps(
                             {
                                 "type": "PLANNER_RESPONSE",
-                                "model": "gemini-4-hydrogen-medium",
+                                "model": "gemini-helium-high",
                                 "usage": {"input_tokens": 10, "output_tokens": 5},
                                 "tool_calls": [
                                     {"id": "s1", "name": "invoke_subagent", "args": {}},
@@ -15942,7 +15942,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 json.dumps(
                     {
                         "type": "PLANNER_RESPONSE",
-                        "model": "gemini-4-hydrogen-medium",
+                        "model": "gemini-helium-high",
                         "usage": {"input_tokens": 40, "output_tokens": 8},
                     }
                 )
@@ -15994,7 +15994,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
 
             stream_cleanup = "\n".join(
                 [
-                    json.dumps({"event": "init", "conversation_id": "clean-conv-1", "init": {"model": "gemini-4-hydrogen-high"}}),
+                    json.dumps({"event": "init", "conversation_id": "clean-conv-1", "init": {"model": "gemini-helium-xhigh"}}),
                     json.dumps(
                         {
                             "event": "step_update",
@@ -16024,9 +16024,9 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
         from lib import skills_eval as se_mod
 
         for model in (
-            "gemini-4-hydrogen-low",
-            "gemini-4-hydrogen-medium",
-            "gemini-4-hydrogen-high",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
             "gemini-4-neon-xhigh",
             "claude-opus-5-5-high",
             "gemini-pro-orchestrator",
@@ -16043,7 +16043,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
         self.assertEqual(jq_mod.agy_model_args("", "high"), [])
 
         pane_suffixed = ctl_mod._build_agy_pane_args(
-            model="gemini-4-hydrogen-high",
+            model="gemini-helium-xhigh",
             effort="high",
             settings_path="/tmp/pane.json",
         )
@@ -16060,7 +16060,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
         self.assertNotIn("--log-file", pane_base)
 
         pane_logged = ctl_mod._build_agy_pane_args(
-            model="gemini-4-hydrogen-high",
+            model="gemini-helium-xhigh",
             effort="high",
             settings_path="/tmp/pane.json",
             log_file="/tmp/agy/log/cli-factory-build-1.log",
@@ -16205,7 +16205,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
                 adapter = se_mod.AgyHeadlessEvalAdapter(runner=fake_runner)
                 adapter.run_prompt(
                     prompt="hi",
-                    model="gemini-4-hydrogen-medium",
+                    model="gemini-helium-high",
                     effort="medium",
                     home_dir=home_dir,
                     workspace_dir=ws_dir,
@@ -16324,7 +16324,7 @@ class AgyTrackingAndTokenScopesTests(unittest.TestCase):
             ctl._record_cold_audit_token_usage(
                 "lane-cold-1",
                 role="cleanup",
-                model="gemini-4-hydrogen-high",
+                model="gemini-helium-xhigh",
                 session_id="clean-conv-9",
                 usage={"input_tokens": 77, "output_tokens": 11},
                 api_calls=1,
@@ -17366,7 +17366,7 @@ class TestStartupBlockedRecovery(unittest.TestCase):
                     wt_path=repo,
                     root_pane="p-brain",
                     lane_count=2,
-                    builder_model="gemini-4-hydrogen-medium",
+                    builder_model="gemini-helium-high",
                     builder_effort="medium",
                     repo_name="repo",
                     repo_root=repo,

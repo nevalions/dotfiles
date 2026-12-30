@@ -36,7 +36,6 @@ from lib.skills_inventory import _load_skill_entry
 
 KUBE_BUMP_DIR = WORKTREE_ROOT / "codex-skills" / ".agents" / "skills" / "kube-bump-and-deploy"
 CHECK_AGENTS_DIR = WORKTREE_ROOT / "codex-skills" / ".agents" / "skills" / "check-agents"
-HONCHO_SAVE_DIR = WORKTREE_ROOT / "codex-skills" / ".agents" / "skills" / "honcho-save"
 FACTORY_CTL = WORKTREE_ROOT / "factory" / ".local" / "bin" / "factory-ctl"
 
 
@@ -389,7 +388,7 @@ class TestDeclarativeTier3Fixtures(unittest.TestCase):
                 cases=None,
                 adapter=AgyHeadlessEvalAdapter(runner=fake_agy_runner),
                 runtime="agy",
-                model="gemini-4-hydrogen-medium",
+                model="gemini-helium-high",
                 effort="medium",
                 reps=1,
                 max_calls=20,
@@ -437,13 +436,19 @@ class TestDeclarativeTier3Fixtures(unittest.TestCase):
             self.assertTrue(all("no AGENTS.md files present" not in m for m in seen_user_msgs))
 
     def test_fail_closed_when_skill_has_no_tier3_fixture(self) -> None:
-        entry = _skill_entry_from_dir(HONCHO_SAVE_DIR)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            pilot_dir = root / "skills" / "unfixtured-pilot"
+            pilot_dir.mkdir(parents=True)
+            (pilot_dir / "SKILL.md").write_text(
+                "---\nname: unfixtured-pilot\ndescription: Use when testing fail-closed Tier 3 resolution.\n---\nBody.\n",
+                encoding="utf-8",
+            )
+            entry = _skill_entry_from_dir(pilot_dir)
             with self.assertRaises(Tier3FixtureNotFoundError) as ctx:
                 resolve_tier3_fixtures(entry, root / "cases")
             msg = str(ctx.exception)
-            self.assertIn("honcho-save", msg)
+            self.assertIn("unfixtured-pilot", msg)
             self.assertIn("fixtures/tier3.json", msg)
 
             with self.assertRaises(Tier3FixtureNotFoundError):

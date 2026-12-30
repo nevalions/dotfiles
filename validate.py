@@ -35,14 +35,22 @@ def _validate_skills():
     from lib.skills_eval import run_tier1_static
     from lib.skills_inventory import _load_skill_entry
 
-    skill_roots = (
+    flat_skill_roots = [
         ROOT / "codex-skills/.agents/skills",
         ROOT / "claude-skills/.claude/skills",
-    )
+    ]
+    if (ROOT / "pi").is_dir():
+        flat_skill_roots.append(ROOT / "pi/.pi/agent/skills")
+    if (ROOT / "kimi").is_dir():
+        flat_skill_roots.append(ROOT / "kimi/.kimi-code/skills")
+    recursive_skill_roots = []
+    if (ROOT / "hermes").is_dir():
+        recursive_skill_roots.append(ROOT / "hermes/.hermes/skills")
+        recursive_skill_roots.extend(sorted((ROOT / "hermes/profiles").glob("*/skills")))
     skill_mds = []
     ok = True
 
-    for skill_root in skill_roots:
+    for skill_root in flat_skill_roots:
         if not skill_root.is_dir():
             print(f"Missing skills directory: {skill_root}", file=sys.stderr)
             ok = False
@@ -78,6 +86,26 @@ def _validate_skills():
                     ok = False
                     continue
                 skill_mds.append((skill_root, skill_md))
+
+    for skill_root in recursive_skill_roots:
+        if not skill_root.is_dir():
+            print(f"Missing skills directory: {skill_root}", file=sys.stderr)
+            ok = False
+            continue
+        for nested in sorted(skill_root.rglob("*")):
+            if nested.is_symlink():
+                try:
+                    nested.resolve(strict=True)
+                except OSError as exc:
+                    print(f"Broken nested symlink {nested}: {exc}", file=sys.stderr)
+                    ok = False
+        found = sorted(p for p in skill_root.rglob("SKILL.md") if p.is_file())
+        if not found:
+            print(f"No SKILL.md files found under: {skill_root}", file=sys.stderr)
+            ok = False
+            continue
+        for skill_md in found:
+            skill_mds.append((skill_root, skill_md))
 
     if not skill_mds:
         print("No SKILL.md files found to validate", file=sys.stderr)

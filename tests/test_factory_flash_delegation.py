@@ -138,7 +138,7 @@ class TestFlashCleanupAudit(unittest.TestCase):
             )
             agy_stdout = "\n".join(
                 [
-                    json.dumps({"event": "init", "conversation_id": "agy-fb-1", "init": {"model": "gemini-4-hydrogen-high"}}),
+                    json.dumps({"event": "init", "conversation_id": "agy-fb-1", "init": {"model": "gemini-helium-xhigh"}}),
                     json.dumps({"event": "result", "result": {"response": "CLEANUP_VERDICT: APPROVE\nREASON: agy verified"}}),
                 ]
             )
@@ -149,7 +149,7 @@ class TestFlashCleanupAudit(unittest.TestCase):
                 res = run_cleanup_audit(base, summary={"lane_id": "lane-2"}, dry_run=False, flash_router=router_hold)
             self.assertEqual(m_sub.call_count, 1)
             self.assertEqual(res["verdict"], "APPROVE")
-            self.assertEqual(res["model"], "gemini-4-hydrogen-high")
+            self.assertEqual(res["model"], "gemini-helium-xhigh")
             self.assertEqual(res["flash_fallback"]["verdict"], "HOLD")
 
     def test_controller_done_cleanup_does_not_double_record_flash_usage(self) -> None:

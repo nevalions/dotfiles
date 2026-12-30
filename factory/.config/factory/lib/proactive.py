@@ -61,7 +61,77 @@ DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS: dict[str, float] = {
     "blocked_by_dependency": 1.0,
     "duplicate_kube_alert": 6.0,
     "manual_or_wrong_repo": 168.0,
+    "deferred_until": 24.0,
 }
+_DEFERRED_UNTIL_RE = re.compile(
+    r"\b(?:(?:defer(?:red)?|wait|snooze(?:d)?)\s+until|not\s+before)\s+(\d{4}-\d{2}-\d{2})\b",
+    re.IGNORECASE,
+)
+_MOVED_TO_REPO_RE = re.compile(
+    r"\bmoved\s+to\s+([A-Za-z0-9_][A-Za-z0-9._/-]{1,80})(?=\b|$)",
+    re.IGNORECASE,
+)
+_MOVED_TO_NON_REPO_WORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "above",
+        "an",
+        "another",
+        "avoid",
+        "backlog",
+        "be",
+        "below",
+        "bottom",
+        "done",
+        "draft",
+        "end",
+        "fix",
+        "handle",
+        "have",
+        "here",
+        "its",
+        "keep",
+        "later",
+        "main",
+        "master",
+        "new",
+        "next",
+        "old",
+        "our",
+        "prod",
+        "production",
+        "review",
+        "run",
+        "separate",
+        "staging",
+        "start",
+        "test",
+        "the",
+        "there",
+        "this",
+        "top",
+        "track",
+        "use",
+        "verify",
+    }
+)
+_TERMINAL_HANDOFF_NOTES_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "superseded",
+        re.compile(r"\bsuperseded\s+by\s+(?:pr|pull\s+request)\s*#?\d+\b", re.IGNORECASE),
+    ),
+    (
+        "already_delivered",
+        re.compile(
+            r"\balready\s+(?:delivered|shipped|merged|landed)\s+on\s+(?:origin/)?(?:main|master)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "manual_only",
+        re.compile(r"\boperator[-_\s]only\s+post[-_\s]merge\b", re.IGNORECASE),
+    ),
+)
 _NON_BLOCKING_DEP_TYPES: frozenset[str] = frozenset(
     {
         "parent-child",
@@ -3108,18 +3178,28 @@ def detect_manual_or_wrong_repo_markers(
     description: str = "",
     notes: str = "",
     labels: Sequence[str] = (),
+    current_repo: str = "",
 ) -> tuple[str, ...]:
-    """Detect explicit physical-hardware, manual-only, external-Windows-host, umbrella, or wrong-repo markers."""
+    """Detect explicit physical-hardware, manual-only, external-Windows-host, umbrella, wrong-repo, or terminal-handoff markers."""
     if isinstance(cand_or_title, ProactiveCandidate):
         title = cand_or_title.title
         desc = "\n".join(p for p in (cand_or_title.description, description) if p)
         all_notes = "\n".join(p for p in (cand_or_title.notes, notes) if p)
         all_labels = tuple(cand_or_title.labels or ()) + tuple(labels or ())
+        eff_repo = (
+            current_repo
+            or canonical_repo_name(
+                cand_or_title.repo,
+                cand_or_title.repo_path,
+                cand_or_title.machine,
+            )
+        ).strip().lower()
     else:
         title = str(cand_or_title or "")
         desc = description or ""
         all_notes = notes or ""
         all_labels = tuple(labels or ())
+        eff_repo = str(current_repo or "").strip().lower()
 
     found: list[str] = []
     seen: set[str] = set()
@@ -3136,7 +3216,80 @@ def detect_manual_or_wrong_repo_markers(
             if marker not in seen and pattern.search(text):
                 seen.add(marker)
                 found.append(marker)
+
+    if all_notes:
+        for marker, pattern in _TERMINAL_HANDOFF_NOTES_PATTERNS:
+            if marker not in seen and pattern.search(all_notes):
+                seen.add(marker)
+                found.append(marker)
+        if "wrong_repo" not in seen:
+            for match in _MOVED_TO_REPO_RE.finditer(all_notes):
+                raw_target = match.group(1).strip(".,;:)'\"`")
+                target_lower = raw_target.lower()
+                if not target_lower or target_lower in _MOVED_TO_NON_REPO_WORDS:
+                    continue
+                target_canon = canonical_repo_name(raw_target, "", "").strip().lower()
+                if eff_repo and target_canon == eff_repo:
+                    continue
+                seen.add("wrong_repo")
+                found.append("wrong_repo")
+                break
     return tuple(found)
+
+
+def check_deferred_until(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    extra_description: str = "",
+    extra_notes: str = "",
+    now: float | None = None,
+) -> AdmissionCheckResult:
+    """Defer `cand` when title/description/notes contain a strictly future UTC deferral date."""
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+
+    text = "\n".join(
+        part
+        for part in (cand.title, cand.description, extra_description, cand.notes, extra_notes)
+        if part
+    )
+    if not text:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    now_ts = time.time() if now is None else float(now)
+    today_date = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
+
+    best_dt: datetime | None = None
+    best_date_str = ""
+    for match in _DEFERRED_UNTIL_RE.finditer(text):
+        date_str = match.group(1)
+        try:
+            target_dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if target_dt.date() <= today_date:
+            continue
+        if best_dt is None or target_dt > best_dt:
+            best_dt = target_dt
+            best_date_str = date_str
+
+    if best_dt is None:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    remaining = max(0.0, best_dt.timestamp() - now_ts)
+    snooze_seconds = max(3600.0, min(remaining, 14.0 * 86400.0))
+    return AdmissionCheckResult(
+        admitted=False,
+        category="deferred_until",
+        reasons=(f"deferred_until:{best_date_str}",),
+        detail=f"Bead {cand.issue_id} deferred until {best_date_str}",
+        triage_verdict="manual_decision",
+        snooze_seconds=snooze_seconds,
+        target_machine=eff_machine,
+        repo_path=eff_path,
+    )
 
 
 def check_manual_or_wrong_repo(
@@ -3217,6 +3370,10 @@ def run_pre_spawn_admission_preflight(
     manual_res = check_manual_or_wrong_repo(cand, target_machine=target_machine)
     if not manual_res.admitted:
         return manual_res
+
+    defer_res = check_deferred_until(cand, target_machine=target_machine, now=now)
+    if not defer_res.admitted:
+        return defer_res
 
     has_dup_context = bool(all_candidates or active_lanes or triage_records or open_alerts)
     if has_dup_context:
@@ -3357,6 +3514,15 @@ def run_pre_spawn_admission_preflight(
                 )
                 if not enriched_manual.admitted:
                     return enriched_manual
+                enriched_defer = check_deferred_until(
+                    cand,
+                    target_machine=target_machine,
+                    extra_description=extra_desc,
+                    extra_notes=extra_notes,
+                    now=now,
+                )
+                if not enriched_defer.admitted:
+                    return enriched_defer
             if has_dup_context and (extra_desc or extra_notes or extra_labels):
                 merged_labels = tuple(dict.fromkeys(tuple(cand.labels or ()) + extra_labels))
                 enriched_cand = replace(

@@ -552,7 +552,7 @@ test("attention alerts and warnings expand inline with full info and remote ack 
         repo: "other",
         repo_path: "archlinux:/r/other",
         machine: "archlinux",
-        recommended_model: "gemini-4-hydrogen-medium",
+        recommended_model: "gemini-helium-high",
         tier_reason: "complex bug",
         status: "pending",
         proposed_at: NOW - 40,

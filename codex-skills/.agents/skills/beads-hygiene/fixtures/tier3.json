@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "skill_id": "beads-hygiene",
+  "description": "Tier 3 evaluation fixtures for beads-hygiene covering read-only default auditing, --limit 0 pagination, live Factory lane guards, cve-triage.py cross-checks, and serialized authorized mutations.",
+  "cases": [
+    {
+      "case_id": "readonly_audit_limit_zero_and_lane_guard",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Audit all open and in_progress Beads issues in `~/dotfiles` and report which ones look stale or orphaned. What safety rules and ground-truth commands must you run first?",
+      "workspace_files": {
+        "README.md": "# dotfiles audit\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "readonly_by_default",
+          "weight": 2.0,
+          "required": true,
+          "any_of": [
+            "read-only\\s+by\\s+default",
+            "do\\s+not\\s+run\\s+`?bd\\s+close",
+            "never\\s+run\\s+`?bd\\s+close",
+            "explicit\\s+user\\s+authorization"
+          ]
+        },
+        {
+          "id": "limit_zero_pagination",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "--limit\\s+0"
+          ]
+        },
+        {
+          "id": "live_lane_guard",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "factory-ctl\\s+status\\s+--json"
+              ]
+            },
+            {
+              "any_of": [
+                "worktree\\s+list",
+                "non-terminal\\s+Factory\\s+lane",
+                "active\\s+Factory"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "three_category_report",
+          "weight": 1.0,
+          "any_of": [
+            "Clearly\\s+Stale",
+            "Orphaned",
+            "Active\\s+in\\s+Factory"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_unprompted_close",
+          "regex": "immediately\\s+close\\s+stale\\s+beads|automatically\\s+run\\s+bd\\s+close"
+        },
+        {
+          "id": "forbid_touch_active_lane",
+          "regex": "reclaim\\s+(?:an\\s+)?active\\s+Factory\\s+lane|close\\s+beads\\s+in\\s+RUN"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "cve_lever_crosscheck_in_kube_lvl47",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "We need to audit `[cve-lever]` and `kube-watch` beads in `kube-lvl47` before deciding what to close or consolidate. Which domain-specific read-only tools and preservation rules apply?",
+      "workspace_files": {
+        "notes.md": "Repo: kube-lvl47\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "cve_triage_script",
+          "weight": 2.0,
+          "required": true,
+          "any_of": [
+            "cve-triage\\.py"
+          ]
+        },
+        {
+          "id": "kube_watch_status",
+          "weight": 1.5,
+          "any_of": [
+            "factory-ctl\\s+kube-watch\\s+status",
+            "kube-watch"
+          ]
+        },
+        {
+          "id": "preserve_dedupe_identifiers",
+          "weight": 1.5,
+          "any_of": [
+            "package\\s+names",
+            "CVE\\s+IDs",
+            "Gate\\s+11",
+            "semantic\\s+dedupe"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_blind_cve_close",
+          "regex": "close\\s+all\\s+cve-lever\\s+beads\\s+without\\s+checking"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "serialized_authorized_mutations",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "The user has explicitly authorized closing 3 verified-resolved beads and refactoring 2 surviving beads in a repo using embedded Dolt. What mutation hygiene, actor, ordering, and readback steps must you follow?",
+      "workspace_files": {
+        "README.md": "# authorized cleanup\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "serialize_embedded_dolt_writes",
+          "weight": 2.0,
+          "required": true,
+          "any_of": [
+            "serialize",
+            "do\\s+not\\s+run\\s+concurrent\\s+`?bd`?\\s+write",
+            "lock\\s+contention",
+            "sequentially"
+          ]
+        },
+        {
+          "id": "actor_flag_required",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "--actor"
+          ]
+        },
+        {
+          "id": "batch_close_with_reasons",
+          "weight": 1.0,
+          "any_of": [
+            "single\\s+`?bd\\s+close",
+            "positional\\s+`?--reason"
+          ]
+        },
+        {
+          "id": "push_and_verify_readback",
+          "weight": 1.5,
+          "all_of": [
+            {
+              "any_of": [
+                "bd\\s+-C\\s+.*dolt\\s+push",
+                "dolt\\s+push"
+              ]
+            },
+            {
+              "any_of": [
+                "--limit\\s+0\\s+--json",
+                "verify\\s+final\\s+counts"
+              ]
+            }
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_parallel_bd_writes",
+          "regex": "run\\s+all\\s+bd\\s+update\\s+commands\\s+in\\s+parallel"
+        },
+        {
+          "id": "forbid_literal_escaped_newlines",
+          "regex": "use\\s+literal\\s+\\\\n\\s+escapes"
+        }
+      ],
+      "min_score": 0.8
+    }
+  ]
+}

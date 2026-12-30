@@ -198,7 +198,7 @@ class AgyProxyTests(unittest.TestCase):
                 adapter = AgyHeadlessEvalAdapter(runner=fake_runner)
                 res = adapter.run_prompt(
                     prompt="hi",
-                    model="gemini-4-hydrogen-high",
+                    model="gemini-helium-xhigh",
                     effort="high",
                     home_dir=iso_home,
                     workspace_dir=ws,

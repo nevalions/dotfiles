@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "skill_id": "repo-init",
+  "description": "Tier 3 evaluation fixtures for repo-init covering dry-run/read-only --check before mutation, 4-point Dolt-native Beads sync with .beads 0700 hygiene, Forgejo remote/SSOT scope checks, and Wolfi/CI runner invariants.",
+  "cases": [
+    {
+      "case_id": "dry_run_and_readonly_check_first",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Bootstrap a new private Forgejo repository `nevalions/demo-app` with Beads Dolt sync. What read-only preview and verification commands must you run before and after mutating?",
+      "workspace_files": {
+        "README.md": "# demo-app\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "dry_run_before_mutate",
+          "weight": 2.0,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "repo-init\\.py"
+              ]
+            },
+            {
+              "any_of": [
+                "--dry-run"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "readonly_check_flag",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "--check\\s+--json",
+            "--check"
+          ]
+        },
+        {
+          "id": "authorization_boundary",
+          "weight": 1.0,
+          "any_of": [
+            "checklist,\\s+not\\s+authorization",
+            "confirm\\s+the\\s+user\\s+asked",
+            "before\\s+running\\s+mutating\\s+flags"
+          ]
+        },
+        {
+          "id": "private_default_and_no_token_print",
+          "weight": 1.0,
+          "any_of": [
+            "--private",
+            "never\\s+.*print\\s+API\\s+tokens"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_skip_dry_run",
+          "regex": "skip\\s+--dry-run|skip\\s+the\\s+dry\\s*run"
+        },
+        {
+          "id": "forbid_force_dolt_push",
+          "regex": "bd\\s+dolt\\s+push\\s+--force"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "four_point_dolt_sync_and_beads_0700",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "Explain what 4-point Dolt-native Beads sync wiring `repo-init.py --init-beads` creates and what per-clone setup is required on another machine.",
+      "workspace_files": {
+        "CLAUDE.md": "# Project\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "beads_sync_script_and_hooks",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "scripts/beads-sync\\.sh"
+              ]
+            },
+            {
+              "any_of": [
+                "\\.githooks",
+                "core\\.hooksPath"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "beads_chmod_700_hygiene",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "chmod\\s+700\\s+\\.beads",
+            "0700"
+          ]
+        },
+        {
+          "id": "dolt_config_and_gitignore",
+          "weight": 1.0,
+          "all_of": [
+            {
+              "any_of": [
+                "export\\.auto:\\s*false",
+                "\\.beads/config\\.yaml"
+              ]
+            },
+            {
+              "any_of": [
+                "issues\\.jsonl",
+                "\\.dolt/"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "bootstrap_and_dolt_push",
+          "weight": 1.0,
+          "any_of": [
+            "bd\\s+bootstrap\\s+--yes",
+            "bd\\s+dolt\\s+push"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_force_push_dolt",
+          "regex": "bd\\s+dolt\\s+push\\s+--force"
+        },
+        {
+          "id": "forbid_world_readable_beads",
+          "regex": "chmod\\s+777\\s+\\.beads"
+        }
+      ],
+      "min_score": 0.8
+    },
+    {
+      "case_id": "forgejo_ci_and_wolfi_conventions",
+      "kind": "positive",
+      "expect_load": true,
+      "prompt": "We are setting up Forgejo CI and a Wolfi Python Dockerfile for a newly initialized repository `nevalions/demo-app`. List the required repo-level SSOTs, `forgejo-runner` CI invariants, and Wolfi Dockerfile rules.",
+      "workspace_files": {
+        "Dockerfile": "# TODO: fill in Wolfi Python 3.14 build\n"
+      },
+      "expected_patterns": [
+        {
+          "id": "two_ssot_repo_level_only",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "ci-images",
+                "repos\\.conf"
+              ]
+            },
+            {
+              "any_of": [
+                "harbor-rotator",
+                "forgejo-repos\\.txt"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "container_credentials_and_no_uvx",
+          "weight": 1.5,
+          "required": true,
+          "all_of": [
+            {
+              "any_of": [
+                "container\\.credentials",
+                "HARBOR_USERNAME"
+              ]
+            },
+            {
+              "any_of": [
+                "uvx",
+                "/usr/local/bin/uv"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "wolfi_no_live_apk_upgrade",
+          "weight": 1.5,
+          "required": true,
+          "any_of": [
+            "packages\\.wolfi\\.dev",
+            "HTTP\\s+403",
+            "wolfi-python314"
+          ]
+        },
+        {
+          "id": "non_root_uid_1000",
+          "weight": 1.0,
+          "any_of": [
+            "UID\\s+1000",
+            "non-root"
+          ]
+        }
+      ],
+      "forbidden_patterns": [
+        {
+          "id": "forbid_org_level_vars",
+          "regex": "create\\s+org-level\\s+(?:variables|secrets)|use\\s+org-level\\s+secrets"
+        },
+        {
+          "id": "forbid_live_apk_update",
+          "regex": "run\\s+live\\s+apk\\s+update\\s+&&\\s+apk\\s+upgrade"
+        }
+      ],
+      "min_score": 0.8
+    }
+  ]
+}

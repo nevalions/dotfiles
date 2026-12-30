@@ -212,7 +212,7 @@ class TestDf1CleanupHardGateUnmergedHead(unittest.TestCase):
             ledger.update_lane(lane.lane_id, stage="done", status="DONE", completed_at=1000.0)
 
             ctl.cleanup_auditor = lambda *_a, **_kw: {
-                "model": "gemini-4-hydrogen-high",
+                "model": "gemini-helium-xhigh",
                 "verdict": "APPROVE",
                 "reason": "auditor_approved",
                 "transient": False,
@@ -259,7 +259,7 @@ class TestDf1TeardownRetainsWithoutBaseSha(unittest.TestCase):
                 delivery_mode="deliver",
                 delivery_style="local_squash_no_ci",
                 lane_count=1,
-                builder_model="gemini-4-hydrogen-medium",
+                builder_model="gemini-helium-high",
             )
             ctl = FactoryController(ledger=ledger, herdr=FakeHerdr(), prompts_dir=PROMPTS_DIR, dry_run=True)
 
@@ -437,7 +437,7 @@ class TestDf1CleanupSquashAndHardGate(unittest.TestCase):
 
             def approve_auditor(_wt: Path, *, summary: dict[str, Any], **_kw: Any) -> dict[str, Any]:
                 audits.append(summary)
-                return {"model": "gemini-4-hydrogen-high", "verdict": "APPROVE", "reason": "ok", "transient": False}
+                return {"model": "gemini-helium-xhigh", "verdict": "APPROVE", "reason": "ok", "transient": False}
 
             ctl.cleanup_auditor = approve_auditor
             result = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
@@ -552,7 +552,7 @@ class TestDf1CleanupSquashAndHardGate(unittest.TestCase):
 
             def approve_auditor(_wt: Path, *, summary: dict[str, Any], **_kw: Any) -> dict[str, Any]:
                 audits.append(summary)
-                return {"model": "gemini-4-hydrogen-high", "verdict": "APPROVE", "reason": "ok", "transient": False}
+                return {"model": "gemini-helium-xhigh", "verdict": "APPROVE", "reason": "ok", "transient": False}
 
             ctl.cleanup_auditor = approve_auditor
             result = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
@@ -600,7 +600,7 @@ class TestDf1CleanupSquashAndHardGate(unittest.TestCase):
             def approve_auditor(*_a: Any, **_kw: Any) -> dict[str, Any]:
                 nonlocal auditor_calls
                 auditor_calls += 1
-                return {"model": "gemini-4-hydrogen-high", "verdict": "APPROVE", "reason": "ok", "transient": False}
+                return {"model": "gemini-helium-xhigh", "verdict": "APPROVE", "reason": "ok", "transient": False}
 
             ctl.cleanup_auditor = approve_auditor
             r1 = ctl._process_done_cleanup(ledger.get_lane(lane.lane_id))
