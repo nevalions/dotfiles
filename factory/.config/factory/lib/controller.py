@@ -10498,10 +10498,22 @@ class FactoryController:
                             first_task.get("job_name")
                             or (failed_list[0] if failed_list else "ci")
                         )
-                        try:
-                            exit_code = int(first_task.get("exit_code") or 1)
-                        except (TypeError, ValueError):
-                            exit_code = 1
+                        from .forgejo_logs import _FAILED_TASK_STATUSES
+
+                        raw_exit = first_task.get("exit_code")
+                        task_status = str(first_task.get("status") or "").strip().lower()
+                        fallback_exit: int | None = (
+                            1 if (not task_status or task_status in _FAILED_TASK_STATUSES) else None
+                        )
+                        if isinstance(raw_exit, bool):
+                            exit_code: int | None = fallback_exit
+                        elif raw_exit is not None:
+                            try:
+                                exit_code = int(raw_exit)
+                            except (TypeError, ValueError):
+                                exit_code = fallback_exit
+                        else:
+                            exit_code = fallback_exit
                         cand_doc = read_json(fdir / "candidate.json") or {}
                         changed_paths = [str(p) for p in (cand_doc.get("files_changed") or []) if str(p).strip()]
                         auto_fixes_used = sum(

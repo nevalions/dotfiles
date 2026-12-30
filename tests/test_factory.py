@@ -9130,6 +9130,373 @@ class TestForgejoLogsAndCiFailureRouter(unittest.TestCase):
             self.assertIn("ci_failure_path", replayed[0])
             self.assertIn("deadline exceeded on runner", replayed[0]["ci_failure_summary"])
 
+    def test_forgejo_logs_exit_code_preservation_and_defaults(self) -> None:
+        from lib.ci_bridge import CIBridgeError
+        from lib.forgejo_logs import (
+            collect_ci_failure_report,
+            extract_ci_failure_summary,
+            fetch_task_summary_from_ci_bridge,
+            format_ci_failure_report,
+        )
+
+        class StubBridge:
+            def __init__(self, summary: dict[str, Any] | Exception, log: dict[str, Any] | Exception | None = None) -> None:
+                self._summary = summary
+                self._log = log
+
+            def get_task_summary(self, repo: str, task_id: int, *, tail: int = 80) -> dict[str, Any]:
+                if isinstance(self._summary, Exception):
+                    raise self._summary
+                return dict(self._summary)
+
+            def get_task_log(self, repo: str, task_id: int, *, max_bytes: int = 262144) -> dict[str, Any]:
+                if isinstance(self._log, Exception):
+                    raise self._log
+                if self._log is None:
+                    raise CIBridgeError("log_not_found")
+                return dict(self._log)
+
+        for status in ("success", "failure", None):
+            diag, _ref, err = fetch_task_summary_from_ci_bridge(
+                "nevalions/demo",
+                101,
+                task_status=status,
+                bridge_client=StubBridge({"exit_code": 0, "summary_text": "ok"}),  # type: ignore[arg-type]
+            )
+            self.assertIsNone(err)
+            assert diag is not None
+            self.assertEqual(diag["exit_code"], 0)
+
+            diag2, _ref, err2 = fetch_task_summary_from_ci_bridge(
+                "nevalions/demo",
+                102,
+                task_status=status,
+                bridge_client=StubBridge({"exit_code": 2, "summary_text": "rc2"}),  # type: ignore[arg-type]
+            )
+            self.assertIsNone(err2)
+            assert diag2 is not None
+            self.assertEqual(diag2["exit_code"], 2)
+
+        for bad_exit in (None, "__OMIT__", "bad", True, False):
+            for status in ("success", "skipped", None):
+                payload: dict[str, Any] = {"summary_text": "s"}
+                if bad_exit != "__OMIT__":
+                    payload["exit_code"] = bad_exit
+                diag, _ref, err = fetch_task_summary_from_ci_bridge(
+                    "nevalions/demo",
+                    103,
+                    task_status=status,
+                    bridge_client=StubBridge(payload),  # type: ignore[arg-type]
+                )
+                self.assertIsNone(err)
+                assert diag is not None
+                self.assertIsNone(diag["exit_code"], f"expected None for status={status!r} raw={bad_exit!r}")
+
+            payload_ok: dict[str, Any] = {"status": "success", "summary_text": "s"}
+            if bad_exit != "__OMIT__":
+                payload_ok["exit_code"] = bad_exit
+            diag_ok, _ref, err_ok = fetch_task_summary_from_ci_bridge(
+                "nevalions/demo",
+                104,
+                task_status=None,
+                bridge_client=StubBridge(payload_ok),  # type: ignore[arg-type]
+            )
+            self.assertIsNone(err_ok)
+            assert diag_ok is not None
+            self.assertIsNone(diag_ok["exit_code"])
+
+            for fail_status in ("failure", "error", "cancelled", "timed_out"):
+                payload_fail: dict[str, Any] = {"summary_text": "f"}
+                if bad_exit != "__OMIT__":
+                    payload_fail["exit_code"] = bad_exit
+                diag_f, _ref, err_f = fetch_task_summary_from_ci_bridge(
+                    "nevalions/demo",
+                    105,
+                    task_status=fail_status,
+                    bridge_client=StubBridge(payload_fail),  # type: ignore[arg-type]
+                )
+                self.assertIsNone(err_f)
+                assert diag_f is not None
+                self.assertEqual(diag_f["exit_code"], 1, f"expected 1 for status={fail_status!r} raw={bad_exit!r}")
+
+                payload_fb: dict[str, Any] = {"status": fail_status, "summary_text": "f"}
+                if bad_exit != "__OMIT__":
+                    payload_fb["exit_code"] = bad_exit
+                diag_fb, _ref, err_fb = fetch_task_summary_from_ci_bridge(
+                    "nevalions/demo",
+                    106,
+                    task_status=None,
+                    bridge_client=StubBridge(payload_fb),  # type: ignore[arg-type]
+                )
+                self.assertIsNone(err_fb)
+                assert diag_fb is not None
+                self.assertEqual(diag_fb["exit_code"], 1)
+
+        diag_prec, _ref, _err = fetch_task_summary_from_ci_bridge(
+            "nevalions/demo",
+            107,
+            task_status="success",
+            bridge_client=StubBridge({"status": "failure", "exit_code": None}),  # type: ignore[arg-type]
+        )
+        assert diag_prec is not None
+        self.assertIsNone(diag_prec["exit_code"])
+
+        diag_blank, _ref, _err = fetch_task_summary_from_ci_bridge(
+            "nevalions/demo",
+            108,
+            task_status="   ",
+            bridge_client=StubBridge({"status": "failure", "exit_code": None}),  # type: ignore[arg-type]
+        )
+        assert diag_blank is not None
+        self.assertEqual(diag_blank["exit_code"], 1)
+
+        diag_prec_fail, _ref, _err = fetch_task_summary_from_ci_bridge(
+            "nevalions/demo",
+            109,
+            task_status="failure",
+            bridge_client=StubBridge({"status": "success", "exit_code": None}),  # type: ignore[arg-type]
+        )
+        assert diag_prec_fail is not None
+        self.assertEqual(diag_prec_fail["exit_code"], 1)
+
+        ok_log = "\n".join(
+            [
+                "⭐ Run Checks",
+                "all green",
+                "  ✅  Success - Checks",
+                "⚙️ [runner]: exitcode '0': success",
+                "⭐ Run Post actions/checkout@v4",
+                "  ✅  Success - Post actions/checkout@v4",
+            ]
+        )
+        res_ok = extract_ci_failure_summary(ok_log, task_status="success")
+        self.assertEqual(res_ok["exit_code"], 0)
+        self.assertNotIn("Exit code:", res_ok["summary_text"])
+
+        res_ok_none = extract_ci_failure_summary("⭐ Run Checks\nall green\n  ✅  Success - Checks", task_status="success")
+        self.assertIsNone(res_ok_none["exit_code"])
+
+        ok_noisy_with_zero = "\n".join(
+            [
+                "⭐ Run Continue-on-error step",
+                "tool returned exit code 1",
+                "⚙️ [runner]: exitcode '1': ignored",
+                "  ✅  Success - Continue-on-error step",
+                "⚙️ [runner]: exitcode '0': success",
+                "⭐ Run Post actions/checkout@v4",
+                "  ✅  Success - Post actions/checkout@v4",
+            ]
+        )
+        res_noisy_0 = extract_ci_failure_summary(ok_noisy_with_zero, task_status="success")
+        self.assertEqual(res_noisy_0["exit_code"], 0)
+        self.assertIsNone(res_noisy_0["failed_step"])
+        self.assertIn("Post actions/checkout@v4", res_noisy_0["tail"])
+        self.assertNotIn("Exit code: 1", res_noisy_0["summary_text"])
+
+        ok_noisy_no_zero = "\n".join(
+            [
+                "⭐ Run Continue-on-error step",
+                "tool returned exit code 1",
+                "⚙️ [runner]: exitcode '1': ignored",
+                "  ✅  Success - Continue-on-error step",
+                "⭐ Run Post actions/checkout@v4",
+                "  ✅  Success - Post actions/checkout@v4",
+            ]
+        )
+        res_noisy_none = extract_ci_failure_summary(ok_noisy_no_zero, task_status="success")
+        self.assertIsNone(res_noisy_none["exit_code"])
+        self.assertIsNone(res_noisy_none["failed_step"])
+        self.assertIn("Post actions/checkout@v4", res_noisy_none["tail"])
+        self.assertNotIn("Exit code: 1", res_noisy_none["summary_text"])
+
+        fail_after_zero = "\n".join(
+            [
+                "⭐ Run Prep",
+                "⚙️ [runner]: exitcode '0': success",
+                "  ✅  Success - Prep",
+                "⭐ Run Broken",
+                "boom",
+            ]
+        )
+        res_fail_default = extract_ci_failure_summary(fail_after_zero, task_status="failure")
+        self.assertEqual(res_fail_default["exit_code"], 1)
+        self.assertNotIn("Exit code: 0", res_fail_default["summary_text"])
+
+        fail_rc2 = "\n".join(
+            [
+                "⭐ Run Broken",
+                "⚙️ [runner]: exitcode '2': failure",
+            ]
+        )
+        res_fail_rc2 = extract_ci_failure_summary(fail_rc2, task_status="failure")
+        self.assertEqual(res_fail_rc2["exit_code"], 2)
+        self.assertIn("Exit code: 2", res_fail_rc2["summary_text"])
+
+        self.assertEqual(extract_ci_failure_summary(ok_log, task_status=None)["exit_code"], 0)
+        self.assertIsNone(
+            extract_ci_failure_summary("⭐ Run Checks\nall green\n  ✅  Success - Checks", task_status=None)["exit_code"]
+        )
+        self.assertEqual(
+            extract_ci_failure_summary("⭐ Run Checks\n❌ Failure - Checks", task_status=None)["exit_code"],
+            1,
+        )
+
+        class MultiTaskClient:
+            def __init__(self, rows: list[dict[str, Any]]) -> None:
+                self._rows = rows
+
+            def list_action_tasks(self, repo: str, *, limit: int = 50, page: int = 1) -> list[dict[str, Any]]:
+                return list(self._rows) if page == 1 else []
+
+        ok_row = {
+            "id": 96531,
+            "run_number": 900,
+            "name": "verify",
+            "status": "success",
+            "head_sha": "196fc3a505df",
+            "url": "",
+        }
+        fail_row = {
+            "id": 96532,
+            "run_number": 900,
+            "name": "build",
+            "status": "failure",
+            "head_sha": "196fc3a505df",
+            "url": "",
+        }
+
+        rep_ok_unavail = collect_ci_failure_report(
+            repo_slug="nevalions/wine-quota",
+            client=MultiTaskClient([ok_row]),  # type: ignore[arg-type]
+            include_all_statuses=True,
+            allow_runner_fallback=False,
+            bridge_client=StubBridge(CIBridgeError("not_found"), CIBridgeError("not_found")),  # type: ignore[arg-type]
+        )
+        self.assertIsNone(rep_ok_unavail["failed_tasks"][0]["exit_code"])
+        formatted_ok_unavail = format_ci_failure_report(rep_ok_unavail)
+        self.assertNotIn("exit=", formatted_ok_unavail)
+
+        rep_ok_log = collect_ci_failure_report(
+            repo_slug="nevalions/wine-quota",
+            client=MultiTaskClient([ok_row]),  # type: ignore[arg-type]
+            include_all_statuses=True,
+            include_full_log=True,
+            allow_runner_fallback=False,
+            bridge_client=StubBridge(CIBridgeError("no_summary"), {"log": ok_log}),  # type: ignore[arg-type]
+        )
+        self.assertEqual(rep_ok_log["failed_tasks"][0]["exit_code"], 0)
+        self.assertIn("exit=0", format_ci_failure_report(rep_ok_log))
+
+        rep_ok_sum_none = collect_ci_failure_report(
+            repo_slug="nevalions/wine-quota",
+            client=MultiTaskClient([ok_row]),  # type: ignore[arg-type]
+            include_all_statuses=True,
+            allow_runner_fallback=False,
+            bridge_client=StubBridge({"exit_code": None, "summary_text": "passed checks"}),  # type: ignore[arg-type]
+        )
+        self.assertIsNone(rep_ok_sum_none["failed_tasks"][0]["exit_code"])
+        self.assertIn("=== verify (run #900, task 96531) ===", rep_ok_sum_none["combined_summary"])
+        self.assertNotIn("exit=", rep_ok_sum_none["combined_summary"])
+
+        rep_fail_unavail = collect_ci_failure_report(
+            repo_slug="nevalions/wine-quota",
+            client=MultiTaskClient([fail_row]),  # type: ignore[arg-type]
+            allow_runner_fallback=False,
+            bridge_client=StubBridge(CIBridgeError("not_found"), CIBridgeError("not_found")),  # type: ignore[arg-type]
+        )
+        self.assertEqual(rep_fail_unavail["failed_tasks"][0]["exit_code"], 1)
+        self.assertIn("exit=1", format_ci_failure_report(rep_fail_unavail))
+
+    def test_controller_gate5_preserves_exit_code_zero_and_none(self) -> None:
+        cases: list[tuple[dict[str, Any], int | None]] = [
+            ({"task_id": 1, "job_name": "j", "status": "success", "exit_code": 0}, 0),
+            ({"task_id": 2, "job_name": "j", "status": "failure", "exit_code": 0}, 0),
+            ({"task_id": 3, "job_name": "j", "exit_code": 0}, 0),
+            ({"task_id": 4, "job_name": "j", "status": "success", "exit_code": "0"}, 0),
+            ({"task_id": 5, "job_name": "j", "status": "success", "exit_code": None}, None),
+            ({"task_id": 6, "job_name": "j", "status": "success"}, None),
+            ({"task_id": 7, "job_name": "j", "status": "success", "exit_code": False}, None),
+            ({"task_id": 8, "job_name": "j", "status": "success", "exit_code": "bad"}, None),
+            ({"task_id": 9, "job_name": "j", "status": "failure", "exit_code": None}, 1),
+            ({"task_id": 10, "job_name": "j", "status": "failure"}, 1),
+            ({"task_id": 11, "job_name": "j", "status": "failure", "exit_code": True}, 1),
+            ({"task_id": 12, "job_name": "j", "status": "failure", "exit_code": "bad"}, 1),
+            ({"task_id": 13, "job_name": "j", "exit_code": None}, 1),
+            ({"task_id": 14, "job_name": "j"}, 1),
+            ({"task_id": 15, "job_name": "j", "exit_code": True}, 1),
+            ({"task_id": 16, "job_name": "j", "exit_code": "bad"}, 1),
+            ({"task_id": 17, "job_name": "j", "status": "skipped", "exit_code": None}, None),
+        ]
+        with tempfile.TemporaryDirectory(prefix="factory-gate5-exit-") as td:
+            base = Path(td)
+            repo = base / "repo"
+            self._init_repo(repo)
+            herdr = FakeHerdr()
+            ledger = FactoryLedger(db_path=base / "state.db")
+            jev_reg, sink = _make_stub_jev(
+                {
+                    "is_transient_flake_or_infra": 0.05,
+                    "is_regression_from_diff": 0.94,
+                    "is_missing_env_or_permission": 0.02,
+                }
+            )
+            router = FactoryJevRouter(jev_client=jev_reg, sink=sink, active_gates={"ci_failure": True})
+            seen_gate5_exit_codes: list[int | None] = []
+            orig_gate5 = router.gate5_ci_failure
+
+            def spy_gate5(**kwargs: Any):
+                seen_gate5_exit_codes.append(kwargs["exit_code"])
+                return orig_gate5(**kwargs)
+
+            router.gate5_ci_failure = spy_gate5  # type: ignore[method-assign]
+            ctl = FactoryController(
+                ledger=ledger,
+                herdr=herdr,
+                jev=router,
+                prompts_dir=PROMPTS_DIR,
+                dry_run=True,
+            )
+            lane = ctl.spawn(repo, "g5-exit", title="Gate 5 exit codes", worktree_base_dir=base / "wt")
+            wt = Path(lane.worktree_path)
+            fdir = factory_dir(wt)
+            cur = ledger.update_lane(lane.lane_id, stage="deliver", status="RUN", last_candidate_sha="abc000")
+
+            for idx, (task_entry, expected) in enumerate(cases, start=1):
+                sha = f"deadbeef{idx:04d}"
+                write_json(
+                    fdir / "ci_failure.json",
+                    {
+                        "available": True,
+                        "source": "ci_event_bridge",
+                        "commit_sha": sha,
+                        "failed_tasks": [task_entry],
+                        "combined_summary": f"summary {idx}",
+                    },
+                )
+                write_json(
+                    fdir / "delivery.json",
+                    {
+                        "status": "ci_failed",
+                        "pr_number": 70,
+                        "commit_sha": sha,
+                        "failed_checks": ["ci / j (pull_request)"],
+                    },
+                )
+                cur = ledger.update_lane(lane.lane_id, stage="deliver", status="RUN", last_candidate_sha=sha)
+                seen_gate5_exit_codes.clear()
+                cur = ctl.process_lane(cur, agent_statuses={lane.build_pane: "idle", lane.brain_pane: "idle"})
+                self.assertEqual(seen_gate5_exit_codes, [expected], f"gate5 mismatch for {task_entry!r}")
+                ev = [
+                    e
+                    for e in ledger.list_events(lane_id=lane.lane_id, kind="ci_failure_decision")
+                    if e.payload.get("commit_sha") == sha
+                ][-1]
+                self.assertEqual(ev.payload["exit_code"], expected, f"event mismatch for {task_entry!r}")
+                self.assertTrue(
+                    (ev.payload["exit_code"] is None) == (expected is None),
+                    f"none mismatch for {task_entry!r}",
+                )
+
     def test_release_watcher_captures_post_merge_ci_failure_logs(self) -> None:
         from lib.releases import ReleaseWatcher
 

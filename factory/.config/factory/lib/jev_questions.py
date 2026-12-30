@@ -1599,7 +1599,7 @@ class FactoryJevRouter:
         *,
         lane_id: str,
         job_name: str,
-        exit_code: int,
+        exit_code: int | None,
         failure_summary: str,
         changed_paths: list[str],
         retries_used: int,

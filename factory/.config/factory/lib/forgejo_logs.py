@@ -81,6 +81,11 @@ _HIGHLIGHT_PATTERNS = (
 
 _FAILED_TASK_STATUSES = frozenset({"failure", "error", "cancelled", "timed_out", "timeout"})
 
+
+def _default_exit_code_for_status(status: str | None) -> int | None:
+    normalized = str(status or "").strip().lower()
+    return 1 if normalized in _FAILED_TASK_STATUSES else None
+
 CommandRunner = Callable[[list[str], bytes | None, float], tuple[int, bytes, bytes]]
 
 
@@ -215,6 +220,7 @@ def fetch_task_summary_from_ci_bridge(
     task_id: int,
     *,
     tail_lines: int = DEFAULT_TAIL_LINES,
+    task_status: str | None = None,
     bridge_client: CIBridgeClient | None = None,
     kubeconfig_path: Path | str | None = None,
     kube_context: str | None = None,
@@ -247,8 +253,18 @@ def fetch_task_summary_from_ci_bridge(
     highlights = [redact_secrets(str(h)) for h in (payload.get("highlights") or []) if str(h).strip()]
     tail_text = redact_secrets(str(payload.get("tail") or ""))
     summary_text = redact_secrets(str(payload.get("summary_text") or ""))
+    effective_status = (
+        task_status
+        if (task_status is not None and str(task_status).strip())
+        else payload.get("status")
+    )
     raw_exit = payload.get("exit_code")
-    exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else 1
+    if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+        exit_code: int | None = int(raw_exit)
+    else:
+        exit_code = _default_exit_code_for_status(
+            str(effective_status) if effective_status is not None else None
+        )
     raw_total = payload.get("total_lines")
     total_lines = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else len(tail_text.splitlines())
 
@@ -373,14 +389,17 @@ def extract_ci_failure_summary(
     *,
     tail_lines: int = DEFAULT_TAIL_LINES,
     max_summary_chars: int = DEFAULT_SUMMARY_CHARS,
+    task_status: str | None = None,
 ) -> dict[str, Any]:
     """Normalize a Forgejo Actions job log into structured failure diagnostics."""
     cleaned_lines = [_clean_log_line(ln) for ln in raw_log.splitlines()]
     total_lines = len(cleaned_lines)
+    normalized_status = str(task_status or "").strip().lower()
 
     current_step = ""
     failed_step = ""
     exit_code: int | None = None
+    saw_zero_exit = False
     failure_cutoff_idx = total_lines
 
     for idx, line in enumerate(cleaned_lines):
@@ -403,7 +422,9 @@ def extract_ci_failure_summary(
             code_str = next((g for g in m_exit.groups() if g is not None), None)
             if code_str is not None:
                 code_val = int(code_str)
-                if code_val != 0:
+                if code_val == 0:
+                    saw_zero_exit = True
+                elif normalized_status != "success":
                     exit_code = code_val
                     if not failed_step and current_step:
                         failed_step = current_step
@@ -457,9 +478,22 @@ def extract_ci_failure_summary(
     if len(summary_text) > max_summary_chars:
         summary_text = summary_text[: max_summary_chars - 3].rstrip() + "..."
 
+    if normalized_status == "success":
+        resolved_exit_code: int | None = 0 if saw_zero_exit else None
+    elif exit_code is not None:
+        resolved_exit_code = exit_code
+    elif normalized_status in _FAILED_TASK_STATUSES:
+        resolved_exit_code = 1
+    elif saw_zero_exit and not failed_step:
+        resolved_exit_code = 0
+    elif failed_step:
+        resolved_exit_code = 1
+    else:
+        resolved_exit_code = None
+
     return {
         "total_lines": total_lines,
-        "exit_code": exit_code if exit_code is not None else 1,
+        "exit_code": resolved_exit_code,
         "failed_step": failed_step or current_step or None,
         "highlights": highlights,
         "tail": tail_text,
@@ -667,6 +701,7 @@ def collect_ci_failure_report(
             repo_slug,
             tid,
             tail_lines=tail_lines,
+            task_status=status,
             bridge_client=bridge_client,
             kubeconfig_path=ci_reader_kubeconfig,
             kube_context=ci_reader_context,
@@ -693,7 +728,7 @@ def collect_ci_failure_report(
         if task_available:
             any_log_fetched = True
             if diag is None and raw_log is not None:
-                diag = extract_ci_failure_summary(raw_log, tail_lines=tail_lines)
+                diag = extract_ci_failure_summary(raw_log, tail_lines=tail_lines, task_status=status)
             assert diag is not None
             if logs_dir is not None:
                 fname = f"run-{rnum or 'x'}-task-{tid}-{_safe_filename_token(jname)}.log"
@@ -708,7 +743,7 @@ def collect_ci_failure_report(
                 err = combined_err
             diag = {
                 "total_lines": 0,
-                "exit_code": 1,
+                "exit_code": _default_exit_code_for_status(status),
                 "failed_step": None,
                 "highlights": [],
                 "tail": "",
@@ -750,7 +785,8 @@ def collect_ci_failure_report(
     summary_chunks: list[str] = []
     for item in task_reports:
         if item["summary_text"]:
-            header = f"=== {item['job_name']} (run #{item['run_number']}, task {item['task_id']}, exit={item['exit_code']}) ==="
+            exit_part = f", exit={item['exit_code']}" if item.get("exit_code") is not None else ""
+            header = f"=== {item['job_name']} (run #{item['run_number']}, task {item['task_id']}{exit_part}) ==="
             summary_chunks.append(f"{header}\n{item['summary_text']}")
     if runner_lines and (not summary_chunks or include_runner_logs):
         summary_chunks.append("=== forgejo-runners pod logs ===\n" + "\n".join(runner_lines[-30:]))
@@ -844,9 +880,10 @@ def format_ci_failure_report(report: Mapping[str, Any], *, full: bool = False) -
         lines.append("No matching Forgejo Actions tasks found.")
     for item in tasks:
         lines.append("")
+        exit_part = f", exit={item.get('exit_code')}" if item.get("exit_code") is not None else ""
         lines.append(
             f"=== {item.get('job_name')} (run #{item.get('run_number')}, task {item.get('task_id')}, "
-            f"status={item.get('status')}, exit={item.get('exit_code')}) ==="
+            f"status={item.get('status')}{exit_part}) ==="
         )
         if item.get("url"):
             lines.append(f"URL: {item['url']}")
