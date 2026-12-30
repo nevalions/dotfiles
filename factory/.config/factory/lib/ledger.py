@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS releases (
     previous_pins_json TEXT NOT NULL DEFAULT '{}',
     rollback_cmd TEXT,
     rollout_detail TEXT,
+    verifying_rollout_started_at REAL,
     last_notified_key TEXT,
     error_summary TEXT,
     created_at REAL NOT NULL,
@@ -634,6 +635,7 @@ _WIKI_QUEUE_MIGRATIONS: tuple[tuple[str, str], ...] = (
 
 _RELEASE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("deploy_boot_id", "TEXT"),
+    ("verifying_rollout_started_at", "REAL"),
 )
 
 _DISPATCH_PIPELINE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -1570,6 +1572,7 @@ class ReleaseRecord:
     completed_at: float | None
     machine: str = ""
     deploy_boot_id: str | None = None
+    verifying_rollout_started_at: float | None = None
 
     @property
     def current_stage(self) -> dict[str, Any] | None:
@@ -1608,6 +1611,7 @@ class ReleaseRecord:
             "previous_pins": dict(self.previous_pins),
             "rollback_cmd": self.rollback_cmd,
             "rollout_detail": self.rollout_detail,
+            "verifying_rollout_started_at": self.verifying_rollout_started_at,
             "last_notified_key": self.last_notified_key,
             "error_summary": self.error_summary,
             "created_at": self.created_at,
@@ -2827,6 +2831,11 @@ class FactoryLedger:
             updated_at=float(row["updated_at"]),
             completed_at=float(row["completed_at"]) if row["completed_at"] is not None else None,
             deploy_boot_id=row["deploy_boot_id"] if "deploy_boot_id" in row.keys() else None,
+            verifying_rollout_started_at=(
+                float(row["verifying_rollout_started_at"])
+                if "verifying_rollout_started_at" in row.keys() and row["verifying_rollout_started_at"] is not None
+                else None
+            ),
         )
 
     def create_release(
@@ -2935,6 +2944,7 @@ class FactoryLedger:
             "previous_pins",
             "rollback_cmd",
             "rollout_detail",
+            "verifying_rollout_started_at",
             "last_notified_key",
             "error_summary",
             "completed_at",

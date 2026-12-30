@@ -2254,6 +2254,7 @@ class ReleaseWatcher:
                 "status": next_status,
                 "ci_state": "pending",
                 "failed_checks": [],
+                "verifying_rollout_started_at": None,
                 "error_summary": None,
                 "last_notified_key": None,
             }
@@ -2261,6 +2262,7 @@ class ReleaseWatcher:
             next_status = "verifying_rollout"
             updates = {
                 "status": next_status,
+                "verifying_rollout_started_at": time.time(),
                 "error_summary": None,
                 "last_notified_key": None,
             }
@@ -2270,6 +2272,7 @@ class ReleaseWatcher:
             next_status = "watching_autodeploy" if is_auto else "await_deploy_approval"
             updates = {
                 "status": next_status,
+                "verifying_rollout_started_at": None,
                 "error_summary": None,
                 "last_notified_key": None,
             }
@@ -2294,11 +2297,71 @@ class ReleaseWatcher:
             pass
         return max(0.0, time.time() - anchor)
 
+    def _start_verifying_rollout(
+        self,
+        rel: ReleaseRecord,
+        *,
+        kube_merge_sha: str | None,
+        rollout_detail: str,
+        **extra_fields: Any,
+    ) -> ReleaseRecord:
+        now = time.time()
+        self.ledger.record_event(
+            "release_rollout_started",
+            {
+                "release_id": rel.release_id,
+                "stage_idx": rel.current_stage_idx,
+                "kube_merge_sha": kube_merge_sha or "",
+            },
+            lane_id=rel.lane_id,
+        )
+        return self.ledger.update_release(
+            rel.release_id,
+            status="verifying_rollout",
+            verifying_rollout_started_at=now,
+            kube_merge_sha=kube_merge_sha,
+            rollout_detail=rollout_detail,
+            **extra_fields,
+        )
+
+    def _rollout_elapsed_seconds(self, rel: ReleaseRecord) -> tuple[ReleaseRecord, float]:
+        if rel.verifying_rollout_started_at is not None:
+            return rel, max(0.0, time.time() - float(rel.verifying_rollout_started_at))
+        started_at: float | None = None
+        try:
+            stage_entered_at = 0.0
+            for ev in self.ledger.list_events(lane_id=rel.lane_id, kind="release_stage_entered"):
+                if ev.payload.get("release_id") == rel.release_id and ev.created_at > stage_entered_at:
+                    stage_entered_at = ev.created_at
+            for ev in self.ledger.list_events(lane_id=rel.lane_id, kind="release_rollout_started"):
+                if (
+                    ev.payload.get("release_id") == rel.release_id
+                    and ev.payload.get("stage_idx") in (None, rel.current_stage_idx)
+                    and ev.created_at >= stage_entered_at
+                    and (started_at is None or ev.created_at > started_at)
+                ):
+                    started_at = ev.created_at
+            for ev in self.ledger.list_events(lane_id=rel.lane_id, kind="release_recheck"):
+                if (
+                    ev.payload.get("release_id") == rel.release_id
+                    and ev.payload.get("to_status") == "verifying_rollout"
+                    and ev.created_at >= stage_entered_at
+                    and (started_at is None or ev.created_at > started_at)
+                ):
+                    started_at = ev.created_at
+        except Exception:
+            pass
+        if started_at is None:
+            started_at = time.time()
+        rel = self.ledger.update_release(rel.release_id, verifying_rollout_started_at=started_at)
+        return rel, max(0.0, time.time() - started_at)
+
     def _enter_stage(self, rel: ReleaseRecord, stage_idx: int) -> ReleaseRecord:
         if stage_idx >= len(rel.stages):
             rel = self.ledger.update_release(
                 rel.release_id,
                 status="deployed",
+                verifying_rollout_started_at=None,
                 completed_at=time.time(),
                 error_summary=None,
             )
@@ -2324,6 +2387,7 @@ class ReleaseWatcher:
                 current_stage_idx=stage_idx,
                 status="watching_autodeploy",
                 deploy_mode="auto_watch",
+                verifying_rollout_started_at=None,
                 kube_pr_number=None,
                 kube_pr_url=None,
                 kube_merge_sha=None,
@@ -2337,6 +2401,7 @@ class ReleaseWatcher:
                 current_stage_idx=stage_idx,
                 status="await_deploy_approval",
                 deploy_mode="auto_factory",
+                verifying_rollout_started_at=None,
                 kube_pr_number=None,
                 kube_pr_url=None,
                 kube_merge_sha=None,
@@ -2349,6 +2414,7 @@ class ReleaseWatcher:
             current_stage_idx=stage_idx,
             status="await_deploy_approval",
             deploy_mode="manual",
+            verifying_rollout_started_at=None,
             kube_pr_number=None,
             kube_pr_url=None,
             kube_merge_sha=None,
@@ -2885,14 +2951,13 @@ class ReleaseWatcher:
                 pr_num = int(pr["number"])
                 pr_url = str(pr.get("html_url") or "")
                 prev_pins = read_overlay_pins(kube_repo, overlay, images)
-                return self.ledger.update_release(
-                    rel.release_id,
-                    status="verifying_rollout",
+                return self._start_verifying_rollout(
+                    rel,
+                    kube_merge_sha=merge_sha,
+                    rollout_detail=f"Auto-deploy PR #{pr_num} merged ({merge_sha[:10]}); verifying Flux rollout",
                     kube_pr_number=pr_num,
                     kube_pr_url=pr_url,
-                    kube_merge_sha=merge_sha,
                     previous_pins=prev_pins,
-                    rollout_detail=f"Auto-deploy PR #{pr_num} merged ({merge_sha[:10]}); verifying Flux rollout",
                 )
 
         matched_open_pr: Mapping[str, Any] | None = None
@@ -2921,12 +2986,11 @@ class ReleaseWatcher:
         kustomize_text, pin_sha = _read_overlay_kustomization(kube_repo, overlay, fetch_origin=True)
         if _overlay_pins_match_tag(kustomize_text, images, tag) and pin_sha:
             prev_pins = read_overlay_pins(kube_repo, overlay, images)
-            return self.ledger.update_release(
-                rel.release_id,
-                status="verifying_rollout",
+            return self._start_verifying_rollout(
+                rel,
                 kube_merge_sha=pin_sha,
-                previous_pins=prev_pins,
                 rollout_detail=f"Overlay already pinned at {tag} ({pin_sha[:10]}); verifying Flux rollout",
+                previous_pins=prev_pins,
             )
 
         if elapsed > self.autodeploy_timeout:
@@ -3161,24 +3225,14 @@ class ReleaseWatcher:
                 sound="request",
             )
 
-        self.ledger.record_event(
-            "release_rollout_started",
-            {
-                "release_id": rel.release_id,
-                "stage_idx": rel.current_stage_idx,
-                "kube_merge_sha": merge_sha,
-            },
-            lane_id=rel.lane_id,
-        )
-        return self.ledger.update_release(
-            rel.release_id,
-            status="verifying_rollout",
+        return self._start_verifying_rollout(
+            rel,
+            kube_merge_sha=merge_sha,
+            rollout_detail=f"kube-lvl47 PR #{pr_num or '?'} merged ({merge_sha[:10]}); verifying Flux & workloads",
             deploy_pid=None,
             deploy_boot_id=None,
             kube_pr_number=pr_num or rel.kube_pr_number,
             kube_pr_url=pr_url or rel.kube_pr_url,
-            kube_merge_sha=merge_sha,
-            rollout_detail=f"kube-lvl47 PR #{pr_num or '?'} merged ({merge_sha[:10]}); verifying Flux & workloads",
         )
 
     def _tick_verifying_rollout(self, rel: ReleaseRecord) -> ReleaseRecord:
@@ -3217,8 +3271,8 @@ class ReleaseWatcher:
                 sound="request",
             )
 
-        # Still pending — check bounded rollout timeout against stage/deploy start (not updated_at).
-        if self._stage_elapsed_seconds(rel, ("release_deploy_started", "release_rollout_started", "release_recheck")) > self.rollout_timeout:
+        rel, elapsed = self._rollout_elapsed_seconds(rel)
+        if elapsed > self.rollout_timeout:
             summary = f"Rollout timed out after {int(self.rollout_timeout // 60)}m: {res.detail}"
             rollback_hint = f" | Rollback: {rel.rollback_cmd}" if rel.rollback_cmd else ""
             rel = self.ledger.update_release(
@@ -3347,18 +3401,8 @@ class ReleaseWatcher:
             )
             return self._enter_stage(updated, rel.current_stage_idx + 1)
         if res.state == "pending" and pin_sha:
-            self.ledger.record_event(
-                "release_rollout_started",
-                {
-                    "release_id": rel.release_id,
-                    "stage_idx": rel.current_stage_idx,
-                    "kube_merge_sha": pin_sha,
-                },
-                lane_id=rel.lane_id,
-            )
-            return self.ledger.update_release(
-                rel.release_id,
-                status="verifying_rollout",
+            return self._start_verifying_rollout(
+                rel,
                 kube_merge_sha=pin_sha,
                 rollout_detail=f"Overlay already pinned at {rel.tag} ({pin_sha[:10]}); verifying Flux & workloads",
             )
@@ -3446,9 +3490,8 @@ class ReleaseWatcher:
                 error_summary=None,
             )
             return self._enter_stage(updated, rel.current_stage_idx + 1)
-        return self.ledger.update_release(
-            rel.release_id,
-            status="verifying_rollout",
+        return self._start_verifying_rollout(
+            rel,
             kube_merge_sha=pin_sha or rel.kube_merge_sha,
             rollout_detail=f"Auto-recovered deploy (overlay pinned at {rel.tag}); verifying Flux & workloads",
             error_summary=None,
