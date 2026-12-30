@@ -34,6 +34,7 @@ from lib.hq_snapshot import build_pending_decisions  # noqa: E402
 from lib.ledger import FactoryLedger  # noqa: E402
 from lib.repo_init_alerts import (  # noqa: E402
     REPO_INIT_ALERT_SOURCE,
+    build_repo_init_blocked_alert,
     classify_repo_init_blocker,
     parse_repo_owner_and_name,
     scrub_repo_init_secrets,
@@ -642,11 +643,13 @@ class TestFactoryRepoInit(unittest.TestCase):
         self.assertIsNone(parse_repo_owner_and_name("a/b/c"))
         self.assertIsNone(parse_repo_owner_and_name(""))
         scrubbed = scrub_repo_init_secrets(
-            "api_key=sec1 forgejo_token: sec2 ~/.config/forgejo/token-repo-admin --token-file /tmp/t",
+            "api_key=sec1 forgejo_token: sec2 gitea_token=sec3 private_token: sec4 ~/.config/forgejo/token-repo-admin --token-file /tmp/t",
             ("sec1",),
         )
         self.assertNotIn("sec1", scrubbed)
         self.assertNotIn("sec2", scrubbed)
+        self.assertNotIn("sec3", scrubbed)
+        self.assertNotIn("sec4", scrubbed)
         self.assertIn("~/.config/forgejo/token-repo-admin", scrubbed)
         self.assertIn("--token-file", scrubbed)
         self.assertIsNone(classify_repo_init_blocker(stage="validate", error="Invalid slug"))
@@ -661,6 +664,14 @@ class TestFactoryRepoInit(unittest.TestCase):
         self.assertEqual(
             classify_repo_init_blocker(stage="onboard", error="ansible: dolt locked"),
             {"reason_code": "onboard_beads_failed", "http_status": None, "required_scopes": []},
+        )
+        self.assertEqual(
+            classify_repo_init_blocker(stage="fleet_sync", error="worker1 failed"),
+            {"reason_code": "fleet_sync_failed", "http_status": None, "required_scopes": []},
+        )
+        self.assertEqual(
+            classify_repo_init_blocker(stage="proactive_register", error="bad json"),
+            {"reason_code": "proactive_register_failed", "http_status": None, "required_scopes": []},
         )
 
     def test_remote_on_node_forwarding_uses_long_timeout(self) -> None:
@@ -703,11 +714,23 @@ class TestFactoryRepoInit(unittest.TestCase):
             compiled.match("factory-ctl --on bay-claw repo-init demo --no-onboard --subdomain mydemo --json")
         )
         self.assertIsNotNone(compiled.match("factory-ctl --on archlinux repo-init demo --onboard"))
+        self.assertIsNotNone(
+            compiled.match("factory-ctl --on bay-claw fleet clone-repo wine-quota --owner nevalions --json")
+        )
+        self.assertIsNotNone(
+            compiled.match(
+                "factory-ctl --on bay-claw repo-init demo --no-fleet-sync --no-proactive-register --json"
+            )
+        )
         for bad_cmd in (
             "factory-ctl --on archlinux repo-init wine-quota; rm -rf /",
             "factory-ctl --on archlinux repo-init wine-quota && id",
             "factory-ctl --on archlinux repo-init wine-quota | cat",
             "factory-ctl --on archlinux repo-init $(whoami)",
+            "factory-ctl --on bay-claw fleet clone-repo wine-quota; id",
+            "factory-ctl --on bay-claw fleet clone-repo wine-quota && id",
+            "factory-ctl --on bay-claw fleet clone-repo wine-quota | cat",
+            "factory-ctl --on bay-claw fleet clone-repo $(whoami)",
         ):
             with self.subTest(cmd=bad_cmd):
                 self.assertIsNone(compiled.match(bad_cmd))
@@ -729,6 +752,7 @@ class TestFactoryRepoInit(unittest.TestCase):
                     allow = settings["permissions"]["allow"]
                     deny = settings["permissions"]["deny"]
                     self.assertIn("command(factory-ctl repo-init)", allow)
+                    self.assertIn("command(factory-ctl fleet)", allow)
                     self.assertIn(factory_ctl_regex_rules[0], allow)
                     self.assertIn("command(python3)", deny)
                     self.assertIn("command(python)", deny)
@@ -744,6 +768,9 @@ class TestFactoryRepoInit(unittest.TestCase):
             self.assertIn("repo-init:<owner>/<name>", text)
             self.assertIn("repo-init.json", text)
             self.assertIn("--no-onboard", text)
+            self.assertIn("--no-fleet-sync", text)
+            self.assertIn("--no-proactive-register", text)
+            self.assertIn("fleet clone-repo", text)
             self.assertIn("--subdomain", text)
             self.assertIn("ci-images", text)
             self.assertIn("ansible", text)
@@ -1144,6 +1171,291 @@ class TestFactoryRepoInit(unittest.TestCase):
             self.assertEqual(pok["resolved_alerts"], 1)
             self.assertEqual(ledger.list_alerts(open_only=True), [])
             self.assertEqual(ledger.list_alerts(open_only=False)[0].resolved_by, "repo_init_ok")
+
+    def test_repo_init_auto_fleet_sync_and_proactive_register(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            fake_home.mkdir()
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "auto-app"
+            repo_dir.mkdir()
+            proactive_cfg_path = tmp / "proactive.json"
+            proactive_cfg_path.write_text(
+                json.dumps({"mode": "auto_spawn", "allow_repos": ["dotfiles"]}),
+                encoding="utf-8",
+            )
+            secret = "tok_fleet_sync_secret_4422"
+            token_file = tmp / "forgejo-token"
+            token_file.write_text(secret + "\n", encoding="utf-8")
+            fleet_calls: list[dict[str, Any]] = []
+
+            def ok_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[0] == sys.executable:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"ok": True, "remote_url": "ssh://git@git.butakov.su:2222/nevalions/auto-app.git"}),
+                        stderr="",
+                    )
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            ok_honcho = types.SimpleNamespace(provision_peer=lambda _name: {"ok": True})
+            fake_herdr = mock.Mock()
+
+            def ok_clone_fleet(_cfg: Any, **kw: Any) -> dict[str, Any]:
+                fleet_calls.append(dict(kw))
+                return {
+                    "dry_run": bool(kw.get("dry_run")),
+                    "local_only": False,
+                    "include_local": bool(kw.get("include_local")),
+                    "host": "bay-claw",
+                    "role": "master",
+                    "name": kw["name"],
+                    "owner": kw["owner"],
+                    "remote_url": kw.get("remote_url") or "",
+                    "hosts": {
+                        "worker-a": {"ok": True, "status": "cloned", "cloned": True, "already_present": False, "failed": 0},
+                        "worker-b": {"ok": False, "status": "offline", "error": "timeout", "cloned": False, "already_present": False, "failed": 0},
+                    },
+                    "offline_machines": ["worker-b"],
+                    "summary": {
+                        "ok": True,
+                        "hosts_total": 1,
+                        "failed_hosts": 0,
+                        "cloned": 1,
+                        "already_present": 0,
+                        "would_clone": 0,
+                        "offline_machines": 1,
+                    },
+                }
+
+            buf_ok = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(self.ctl_mod, "clone_fleet_repo", side_effect=ok_clone_fleet),
+                contextlib.redirect_stdout(buf_ok),
+            ):
+                rc = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "auto-app",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--no-onboard",
+                        "--token-file",
+                        str(token_file),
+                        "--proactive-config",
+                        str(proactive_cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf_ok.getvalue())
+            self.assertTrue(payload["fleet_sync"]["enabled"])
+            self.assertTrue(payload["fleet_sync"]["summary"]["ok"])
+            self.assertEqual(payload["fleet_sync"]["offline_machines"], ["worker-b"])
+            self.assertEqual(len(fleet_calls), 1)
+            self.assertFalse(fleet_calls[0]["include_local"])
+            self.assertIsNone(fleet_calls[0]["repo_dir"])
+            self.assertEqual(payload["proactive_register"]["status"], "registered")
+            self.assertEqual(
+                json.loads(proactive_cfg_path.read_text(encoding="utf-8"))["allow_repos"],
+                ["dotfiles", "auto-app"],
+            )
+
+            fleet_calls.clear()
+            buf_opt_out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(
+                    self.ctl_mod,
+                    "clone_fleet_repo",
+                    side_effect=AssertionError("clone_fleet_repo must not run with --no-fleet-sync"),
+                ),
+                contextlib.redirect_stdout(buf_opt_out),
+            ):
+                rc_oo = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "opt-out-app",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--no-onboard",
+                        "--no-fleet-sync",
+                        "--no-proactive-register",
+                        "--proactive-config",
+                        str(proactive_cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_oo, 0)
+            p_oo = json.loads(buf_opt_out.getvalue())
+            self.assertFalse(p_oo["fleet_sync"]["enabled"])
+            self.assertEqual(p_oo["fleet_sync"]["reason"], "cli_no_fleet_sync")
+            self.assertFalse(p_oo["proactive_register"]["enabled"])
+            self.assertEqual(p_oo["proactive_register"]["reason"], "cli_no_proactive_register")
+            self.assertEqual(
+                json.loads(proactive_cfg_path.read_text(encoding="utf-8"))["allow_repos"],
+                ["dotfiles", "auto-app"],
+            )
+
+            ri_cfg_off = tmp / "repo-init-off.json"
+            ri_cfg_off.write_text(
+                json.dumps({"auto_onboard": False, "auto_fleet_sync": False, "auto_register_proactive": False}),
+                encoding="utf-8",
+            )
+            buf_cfg_off = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(
+                    self.ctl_mod,
+                    "clone_fleet_repo",
+                    side_effect=AssertionError("clone_fleet_repo must not run when config disables it"),
+                ),
+                contextlib.redirect_stdout(buf_cfg_off),
+            ):
+                rc_co = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "cfg-off-app",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--repo-init-config",
+                        str(ri_cfg_off),
+                        "--proactive-config",
+                        str(proactive_cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_co, 0)
+            p_co = json.loads(buf_cfg_off.getvalue())
+            self.assertFalse(p_co["fleet_sync"]["enabled"])
+            self.assertEqual(p_co["fleet_sync"]["reason"], "config_disabled")
+            self.assertFalse(p_co["proactive_register"]["enabled"])
+            self.assertEqual(p_co["proactive_register"]["reason"], "config_disabled")
+
+            def fail_clone_fleet(_cfg: Any, **kw: Any) -> dict[str, Any]:
+                return {
+                    "dry_run": False,
+                    "local_only": False,
+                    "include_local": False,
+                    "host": "bay-claw",
+                    "role": "master",
+                    "name": kw["name"],
+                    "owner": kw["owner"],
+                    "hosts": {
+                        "worker-a": {
+                            "ok": False,
+                            "status": "clone_failed",
+                            "error": f"git clone failed with gitea_token={secret}",
+                            "cloned": False,
+                            "already_present": False,
+                            "failed": 1,
+                        }
+                    },
+                    "offline_machines": [],
+                    "summary": {
+                        "ok": False,
+                        "hosts_total": 1,
+                        "failed_hosts": 1,
+                        "cloned": 0,
+                        "already_present": 0,
+                        "would_clone": 0,
+                        "offline_machines": 0,
+                    },
+                }
+
+            buf_fail = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(self.ctl_mod, "clone_fleet_repo", side_effect=fail_clone_fleet),
+                contextlib.redirect_stdout(buf_fail),
+            ):
+                rc_fail = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "auto-app",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--no-onboard",
+                        "--token-file",
+                        str(token_file),
+                        "--proactive-config",
+                        str(proactive_cfg_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_fail, 1)
+            raw_out = buf_fail.getvalue()
+            self.assertNotIn(secret, raw_out)
+            p_fail = json.loads(raw_out)
+            self.assertEqual(p_fail["stage"], "fleet_sync")
+            self.assertEqual(p_fail["alert"]["reason_code"], "fleet_sync_failed")
+            ledger = FactoryLedger(db_path=db_path)
+            alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(alerts), 1)
+            self.assertNotIn(secret, alerts[0].body or "")
+            self.assertIn("--no-fleet-sync", build_repo_init_blocked_alert(
+                owner="nevalions",
+                name="auto-app",
+                reason_code="fleet_sync_failed",
+                fleet_sync_enabled=False,
+            )["retry_cmd"])
+
+            bad_proactive = tmp / "bad-proactive.json"
+            bad_proactive.write_text("{bad", encoding="utf-8")
+            buf_pfail = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=ok_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                mock.patch.object(self.ctl_mod, "clone_fleet_repo", side_effect=ok_clone_fleet),
+                contextlib.redirect_stdout(buf_pfail),
+            ):
+                rc_pfail = self.ctl_mod.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "repo-init",
+                        "auto-app",
+                        "--repo-dir",
+                        str(repo_dir),
+                        "--no-onboard",
+                        "--proactive-config",
+                        str(bad_proactive),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_pfail, 1)
+            p_pfail = json.loads(buf_pfail.getvalue())
+            self.assertEqual(p_pfail["stage"], "proactive_register")
+            self.assertEqual(p_pfail["alert"]["reason_code"], "proactive_register_failed")
 
 
 if __name__ == "__main__":

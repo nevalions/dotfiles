@@ -156,6 +156,8 @@ class RepoInitConfig:
     skip_name_patterns: tuple[str, ...] = ()
     labels: tuple[str, ...] = DEFAULT_ONBOARD_LABELS
     priority: int = DEFAULT_PRIORITY
+    auto_fleet_sync: bool = True
+    auto_register_proactive: bool = True
 
     @property
     def effective_edge_target(self) -> str:
@@ -177,6 +179,8 @@ class RepoInitConfig:
             "skip_name_patterns": list(self.skip_name_patterns),
             "labels": list(self.labels),
             "priority": int(self.priority),
+            "auto_fleet_sync": bool(self.auto_fleet_sync),
+            "auto_register_proactive": bool(self.auto_register_proactive),
         }
 
 
@@ -337,6 +341,16 @@ def load_repo_init_config(
         raise ValueError(f"repo-init config file not found: {path}")
 
     auto_onboard = _parse_bool(data["auto_onboard"], field_name="auto_onboard") if "auto_onboard" in data else True
+    auto_fleet_sync = (
+        _parse_bool(data["auto_fleet_sync"], field_name="auto_fleet_sync")
+        if "auto_fleet_sync" in data
+        else True
+    )
+    auto_register_proactive = (
+        _parse_bool(data["auto_register_proactive"], field_name="auto_register_proactive")
+        if "auto_register_proactive" in data
+        else True
+    )
     default_domain = (
         normalize_domain(str(data["default_domain"])) if "default_domain" in data else DEFAULT_DOMAIN
     )
@@ -375,6 +389,14 @@ def load_repo_init_config(
     raw_env_auto = active_env.get("FACTORY_REPO_INIT_AUTO_ONBOARD")
     if raw_env_auto is not None and str(raw_env_auto).strip() != "":
         auto_onboard = _parse_bool(raw_env_auto, field_name="FACTORY_REPO_INIT_AUTO_ONBOARD")
+    raw_env_fleet_sync = active_env.get("FACTORY_REPO_INIT_AUTO_FLEET_SYNC")
+    if raw_env_fleet_sync is not None and str(raw_env_fleet_sync).strip() != "":
+        auto_fleet_sync = _parse_bool(raw_env_fleet_sync, field_name="FACTORY_REPO_INIT_AUTO_FLEET_SYNC")
+    raw_env_register = active_env.get("FACTORY_REPO_INIT_AUTO_REGISTER_PROACTIVE")
+    if raw_env_register is not None and str(raw_env_register).strip() != "":
+        auto_register_proactive = _parse_bool(
+            raw_env_register, field_name="FACTORY_REPO_INIT_AUTO_REGISTER_PROACTIVE"
+        )
     raw_env_domain = active_env.get("FACTORY_REPO_INIT_DEFAULT_DOMAIN")
     if raw_env_domain is not None and str(raw_env_domain).strip() != "":
         default_domain = normalize_domain(str(raw_env_domain))
@@ -398,6 +420,8 @@ def load_repo_init_config(
         skip_name_patterns=skip_name_patterns,
         labels=labels,
         priority=priority,
+        auto_fleet_sync=auto_fleet_sync,
+        auto_register_proactive=auto_register_proactive,
     )
 
 
@@ -475,6 +499,191 @@ def should_auto_onboard(
         if re.search(pat, clean_name, re.IGNORECASE) or re.search(pat, slug, re.IGNORECASE):
             return (False, f"skip_pattern:{pat}")
     return (True, "config_auto_onboard")
+
+
+def should_auto_fleet_sync(
+    cfg: RepoInitConfig,
+    *,
+    cli_override: bool | None = None,
+) -> tuple[bool, str]:
+    if cli_override is True:
+        return (True, "cli_fleet_sync")
+    if cli_override is False:
+        return (False, "cli_no_fleet_sync")
+    if not cfg.auto_fleet_sync:
+        return (False, "config_disabled")
+    return (True, "config_auto_fleet_sync")
+
+
+def should_auto_register_proactive(
+    cfg: RepoInitConfig,
+    *,
+    cli_override: bool | None = None,
+) -> tuple[bool, str]:
+    if cli_override is True:
+        return (True, "cli_proactive_register")
+    if cli_override is False:
+        return (False, "cli_no_proactive_register")
+    if not cfg.auto_register_proactive:
+        return (False, "config_disabled")
+    return (True, "config_auto_register_proactive")
+
+
+def register_repo_in_proactive(
+    name: str,
+    *,
+    repo_dir: str | Path | None = None,
+    config_path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    from lib.proactive import (
+        _repo_matches_entries,
+        canonical_repo_entry,
+        default_proactive_config_path,
+        is_repo_disabled,
+        load_proactive_config,
+    )
+
+    canon = canonical_repo_entry(name)
+    path = Path(config_path).expanduser() if config_path is not None else default_proactive_config_path()
+    repo_path_str = str(Path(repo_dir).expanduser()) if repo_dir else ""
+    if not canon:
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "status": "failed",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": "",
+            "error": "Invalid repository name",
+        }
+    if not path.exists():
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "status": "skipped_missing_config",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "reason": "proactive_config_not_found",
+        }
+    if not path.is_file():
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "status": "failed",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "error": f"Invalid proactive config path (not a file): {path}",
+        }
+    try:
+        raw_data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "status": "failed",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "error": f"Failed to read proactive config {path}: {exc}",
+        }
+    if not isinstance(raw_data, dict):
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "status": "failed",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "error": f"Invalid proactive config {path}: top-level JSON must be an object",
+        }
+
+    pcfg = load_proactive_config(path, env={})
+    if is_repo_disabled(canon, pcfg.disabled_repos, repo_path=repo_path_str):
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "status": "skipped_disabled",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "reason": "repo_in_disabled_repos",
+        }
+    if _repo_matches_entries(canon, pcfg.allow_repos, repo_path=repo_path_str):
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "status": "already_present",
+            "registered": False,
+            "already_present": True,
+            "config_path": str(path),
+            "repo": canon,
+        }
+    if not pcfg.allow_repos and pcfg.mode != "auto_spawn":
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "status": "skipped_unrestricted",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "reason": "allow_repos_unrestricted",
+        }
+
+    raw_allow = raw_data.get("allow_repos")
+    updated_allow = list(raw_allow) if isinstance(raw_allow, list) else list(pcfg.allow_repos)
+    updated_allow.append(canon)
+    raw_data["allow_repos"] = updated_allow
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "status": "would_register",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "allow_repos": updated_allow,
+        }
+
+    tmp = path.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(raw_data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "dry_run": False,
+            "status": "failed",
+            "registered": False,
+            "already_present": False,
+            "config_path": str(path),
+            "repo": canon,
+            "error": f"Failed to write proactive config {path}: {exc}",
+        }
+    return {
+        "ok": True,
+        "dry_run": False,
+        "status": "registered",
+        "registered": True,
+        "already_present": False,
+        "config_path": str(path),
+        "repo": canon,
+        "allow_repos": updated_allow,
+    }
 
 
 def resolve_onboard_repo_path(target: str, new_repo_dir: Path, cfg: RepoInitConfig) -> Path | None:

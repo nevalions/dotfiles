@@ -129,9 +129,12 @@ from lib.repo_init_alerts import (  # noqa: E402
 )
 from lib.repo_init_onboard import (  # noqa: E402
     load_repo_init_config,
+    register_repo_in_proactive,
     resolve_subdomain,
     run_repo_init_onboarding,
+    should_auto_fleet_sync,
     should_auto_onboard,
+    should_auto_register_proactive,
 )
 from lib.dispatcher import (  # noqa: E402
     AutoDispatcher,
@@ -148,12 +151,14 @@ from lib.fleet import (  # noqa: E402
     _norm_str_tuple,
     _release_from_dict,
     build_local_snapshot,
+    clone_fleet_repo,
     collect_fleet_snapshots,
     default_fleet_config_path,
     enrich_fleet_agents,
     fetch_remote_bead_detail,
     format_agent_summary_line,
     format_fleet_agents_text,
+    format_fleet_clone_repo_text,
     format_fleet_status_text,
     format_fleet_sync_beads_text,
     format_fleet_sync_dotfiles_text,
@@ -594,13 +599,17 @@ def _scrub_repo_init_payload(payload: Any, secrets: list[str]) -> Any:
     if isinstance(payload, dict):
         cleaned: dict[str, Any] = {}
         for k, v in payload.items():
-            if k in ("error", "raw_stdout", "stderr") and isinstance(v, str):
+            if k in ("error", "raw_stdout", "stderr", "remote_url") and isinstance(v, str):
                 cleaned[k] = scrub_repo_init_secrets(v, secrets)
-            elif k == "required_scopes" and isinstance(v, list):
+            elif k in ("required_scopes", "actions") and isinstance(v, list):
                 cleaned[k] = [scrub_repo_init_secrets(str(item), secrets) for item in v]
+            elif isinstance(v, (dict, list)):
+                cleaned[k] = _scrub_repo_init_payload(v, secrets)
             else:
                 cleaned[k] = v
         return cleaned
+    if isinstance(payload, list):
+        return [_scrub_repo_init_payload(item, secrets) for item in payload]
     return payload
 
 
@@ -619,6 +628,8 @@ def _emit_repo_init_blocked_alert(
     subdomain: str = "",
     onboard_failed_targets: tuple[str, ...] | list[str] = (),
     onboard_enabled: bool | None = None,
+    fleet_sync_enabled: bool | None = None,
+    proactive_register_enabled: bool | None = None,
 ) -> dict[str, Any]:
     alert = build_repo_init_blocked_alert(
         owner=owner,
@@ -634,6 +645,8 @@ def _emit_repo_init_blocked_alert(
         subdomain=subdomain,
         onboard_failed_targets=onboard_failed_targets,
         onboard_enabled=onboard_enabled,
+        fleet_sync_enabled=fleet_sync_enabled,
+        proactive_register_enabled=proactive_register_enabled,
         extra_secrets=secrets,
     )
     herdr_client = None
@@ -703,6 +716,28 @@ def _emit_repo_init_result(payload: dict[str, Any], exit_code: int, *, as_json: 
                     )
             else:
                 print(f"  onboarding: disabled ({ob.get('reason', 'opted_out')})")
+        fs = payload.get("fleet_sync")
+        if isinstance(fs, dict):
+            if fs.get("enabled"):
+                fs_sum = fs.get("summary") or {}
+                print(
+                    f"  fleet_sync: cloned={fs_sum.get('cloned', 0)} "
+                    f"already_present={fs_sum.get('already_present', 0)} "
+                    f"would_clone={fs_sum.get('would_clone', 0)} "
+                    f"offline={fs_sum.get('offline_machines', 0)} "
+                    f"failed={fs_sum.get('failed_hosts', 0)}"
+                )
+            else:
+                print(f"  fleet_sync: disabled ({fs.get('reason', 'opted_out')})")
+        pr = payload.get("proactive_register")
+        if isinstance(pr, dict):
+            if pr.get("enabled"):
+                print(
+                    f"  proactive_register: status={pr.get('status', 'unknown')} "
+                    f"repo={pr.get('repo', '')}"
+                )
+            else:
+                print(f"  proactive_register: disabled ({pr.get('reason', 'opted_out')})")
     else:
         print(
             f"repo-init error [{payload.get('stage', 'unknown')}]: {payload.get('error', 'failed')}",
@@ -758,6 +793,9 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
     )
 
     onboard_cli_override = getattr(args, "onboard", None)
+    fleet_sync_cli_override = getattr(args, "fleet_sync", None)
+    proactive_register_cli_override = getattr(args, "proactive_register", None)
+    proactive_config_path = getattr(args, "proactive_config", None)
     explicit_subdomain = getattr(args, "subdomain", None)
     repo_init_config_path = getattr(args, "repo_init_config", None)
     try:
@@ -767,6 +805,14 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
             ri_cfg,
             owner=owner,
             cli_override=onboard_cli_override,
+        )
+        fleet_sync_enabled, fleet_sync_reason = should_auto_fleet_sync(
+            ri_cfg,
+            cli_override=fleet_sync_cli_override,
+        )
+        proactive_register_enabled, proactive_register_reason = should_auto_register_proactive(
+            ri_cfg,
+            cli_override=proactive_register_cli_override,
         )
         effective_subdomain = (
             resolve_subdomain(name, ri_cfg, owner=owner, explicit_subdomain=explicit_subdomain)
@@ -814,6 +860,8 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
             "git_push",
             "bd_dolt_push",
             "onboard",
+            "fleet_sync",
+            "proactive_register",
         ):
             blocker = classify_repo_init_blocker(
                 stage=stage,
@@ -836,6 +884,8 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
                         subdomain=effective_subdomain,
                         onboard_failed_targets=onboard_failed_targets,
                         onboard_enabled=onboard_enabled,
+                        fleet_sync_enabled=fleet_sync_enabled,
+                        proactive_register_enabled=proactive_register_enabled,
                     )
                 except Exception as alert_exc:
                     result["alert_error"] = scrub_repo_init_secrets(str(alert_exc), secrets)
@@ -943,6 +993,43 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
                 "planned_count": 0,
                 "failed_targets": [],
                 "new_repo_bead_created": False,
+            }
+        if fleet_sync_enabled:
+            raw_remote = ri_payload.get("remote_url") if isinstance(ri_payload, dict) else None
+            effective_remote_url = raw_remote.strip() if isinstance(raw_remote, str) and raw_remote.strip() else None
+            fleet_cfg = load_fleet_config()
+            fleet_res = clone_fleet_repo(
+                fleet_cfg,
+                name=name,
+                owner=owner,
+                repo_dir=None,
+                remote_url=effective_remote_url,
+                dry_run=True,
+                include_local=False,
+                secrets=secrets,
+            )
+            result["fleet_sync"] = {"enabled": True, **fleet_res}
+        else:
+            result["fleet_sync"] = {
+                "enabled": False,
+                "dry_run": True,
+                "ok": True,
+                "reason": fleet_sync_reason,
+            }
+        if proactive_register_enabled:
+            reg_res = register_repo_in_proactive(
+                name,
+                repo_dir=repo_dir,
+                config_path=proactive_config_path,
+                dry_run=True,
+            )
+            result["proactive_register"] = {"enabled": True, **reg_res}
+        else:
+            result["proactive_register"] = {
+                "enabled": False,
+                "dry_run": True,
+                "ok": True,
+                "reason": proactive_register_reason,
             }
         result["ok"] = True
         return _emit_repo_init_result(result, 0, as_json=as_json)
@@ -1166,6 +1253,64 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
             "existing_count": 0,
             "failed_targets": [],
             "new_repo_bead_created": False,
+        }
+
+    if fleet_sync_enabled:
+        raw_remote = ri_payload.get("remote_url") if isinstance(ri_payload, dict) else None
+        effective_remote_url = raw_remote.strip() if isinstance(raw_remote, str) and raw_remote.strip() else None
+        try:
+            fleet_cfg = load_fleet_config()
+            fleet_res = clone_fleet_repo(
+                fleet_cfg,
+                name=name,
+                owner=owner,
+                repo_dir=None,
+                remote_url=effective_remote_url,
+                dry_run=False,
+                include_local=False,
+                secrets=secrets,
+            )
+        except Exception as exc:
+            return _fail("fleet_sync", str(exc))
+        result["fleet_sync"] = _scrub_repo_init_payload({"enabled": True, **fleet_res}, secrets)
+        if not (fleet_res.get("summary") or {}).get("ok", True):
+            failed_parts = [
+                f"{h}: {scrub_repo_init_secrets(str(r.get('error') or r.get('status') or 'failed'), secrets)}"
+                for h, r in sorted((fleet_res.get("hosts") or {}).items())
+                if h not in set(fleet_res.get("offline_machines") or ())
+                and (not r.get("ok", True) or int(r.get("failed", 0) or 0) > 0)
+            ]
+            err_summary = "; ".join(failed_parts) or "Fleet clone/bootstrap failed on one or more online workers"
+            return _fail("fleet_sync", err_summary)
+    else:
+        result["fleet_sync"] = {
+            "enabled": False,
+            "dry_run": False,
+            "ok": True,
+            "reason": fleet_sync_reason,
+        }
+
+    if proactive_register_enabled:
+        reg_res = register_repo_in_proactive(
+            name,
+            repo_dir=repo_dir,
+            config_path=proactive_config_path,
+            dry_run=False,
+        )
+        if isinstance(reg_res.get("error"), str):
+            reg_res["error"] = scrub_repo_init_secrets(reg_res["error"], secrets)
+        result["proactive_register"] = {"enabled": True, **reg_res}
+        if not reg_res.get("ok", True):
+            return _fail(
+                "proactive_register",
+                str(reg_res.get("error") or "Failed to register repository in proactive.json"),
+            )
+    else:
+        result["proactive_register"] = {
+            "enabled": False,
+            "dry_run": False,
+            "ok": True,
+            "reason": proactive_register_reason,
         }
 
     try:
@@ -4539,6 +4684,28 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             return 0
         return 1
 
+    if action == "clone-repo":
+        if args.local and args.remote_only:
+            raise ValueError("--local and --remote-only are mutually exclusive")
+        report = clone_fleet_repo(
+            cfg,
+            name=args.name,
+            owner=args.owner,
+            repo_dir=args.repo_dir,
+            remote_url=args.remote_url,
+            dry_run=bool(args.dry_run),
+            local_only=bool(args.local),
+            include_local=not bool(args.remote_only),
+            machine_filter=tuple(args.machine or ()),
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_fleet_clone_repo_text(report))
+        if args.dry_run or report.get("summary", {}).get("ok", True):
+            return 0
+        return 1
+
     if action == "sync-repos":
         ctl = _make_controller(args)
         explicit_repos = list(args.repo) if getattr(args, "repo", None) else None
@@ -7792,6 +7959,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Enable/disable automatic cross-repo onboarding beads (default: from repo-init.json)",
     )
+    p_ri.add_argument(
+        "--fleet-sync",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable automatic clone & bootstrap on online hc fleet workers (default: from repo-init.json)",
+    )
+    p_ri.add_argument(
+        "--proactive-register",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable automatic registration in proactive.json allow_repos (default: from repo-init.json)",
+    )
+    p_ri.add_argument("--proactive-config", default=None, help="Optional path to proactive.json config")
     p_ri.add_argument("--subdomain", default=None, help="Explicit DNS subdomain label override")
     p_ri.add_argument("--repo-init-config", default=None, help="Optional path to repo-init.json config")
     p_ri.add_argument("--dry-run", action="store_true", help="Plan bootstrap actions without mutating anything")
@@ -8523,6 +8703,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_fl_sd.add_argument("--json", action="store_true")
     p_fl_sd.add_argument("--config", default=None, help="Override path to fleet.json")
     p_fl_sd.set_defaults(func=cmd_fleet)
+
+    p_fl_cr = fl_sub.add_parser(
+        "clone-repo",
+        help="Clone missing repositories and run per-clone Dolt bootstrap across local and connected hc machines",
+    )
+    p_fl_cr.add_argument("name", help="Repository name")
+    p_fl_cr.add_argument("--owner", default="nevalions", help="Forgejo owner or organization (default: nevalions)")
+    p_fl_cr.add_argument("--repo-dir", default=None, help="Override local/remote repository directory (default: ~/code/<name>)")
+    p_fl_cr.add_argument("--remote-url", default=None, help="Override credential-free Git remote URL")
+    p_fl_cr.add_argument("--local", action="store_true", help="Clone/bootstrap only localhost without calling remote hc machines")
+    p_fl_cr.add_argument("--remote-only", action="store_true", help="Skip localhost and clone/bootstrap only connected remote hc machines")
+    p_fl_cr.add_argument("--machine", action="append", default=None, help="Filter to a specific remote hc machine (repeatable)")
+    p_fl_cr.add_argument("--dry-run", action="store_true", help="Plan clone/bootstrap actions without mutating disk or git config")
+    p_fl_cr.add_argument("--json", action="store_true")
+    p_fl_cr.add_argument("--config", default=None, help="Override path to fleet.json")
+    p_fl_cr.set_defaults(func=cmd_fleet)
 
     p_fl_sr = fl_sub.add_parser("sync-repos", help="Run safe automatic fast-forward pull across local repos and refresh git-freshness alerts")
     p_fl_sr.add_argument("--repo", action="append", default=None, help="Explicit repo path to sync (repeatable)")
@@ -9565,7 +9761,8 @@ def main(argv: list[str] | None = None) -> int:
         sub_argv = _strip_leading_global_flags(forwarded_argv)
         is_flash_bump = bool(sub_argv) and sub_argv[0] == "flash-bump"
         is_heal_repos = len(sub_argv) >= 2 and sub_argv[0] == "fleet" and sub_argv[1] == "heal-repos"
-        is_long_remote_op = bool(sub_argv) and sub_argv[0] in ("flash-bump", "spawn", "resume", "up", "repo-init")
+        is_clone_repo = len(sub_argv) >= 2 and sub_argv[0] == "fleet" and sub_argv[1] == "clone-repo"
+        is_long_remote_op = (bool(sub_argv) and sub_argv[0] in ("flash-bump", "spawn", "resume", "up", "repo-init")) or is_clone_repo
         need_capture = is_flash_bump or is_heal_repos or (
             len(sub_argv) >= 2
             and sub_argv[0] == "kube-watch"

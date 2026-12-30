@@ -13,13 +13,19 @@ Preferred end-to-end entrypoint across Factory lanes and local machines:
 
 ```bash
 factory-ctl [--on <node>] repo-init <name> [--owner nevalions] [--repo-dir <path>] \
-  [--private|--no-private] [--onboard|--no-onboard] [--subdomain <label>] \
-  [--repo-init-config <path>] [--issue <id>] [--dry-run] [--json]
+  [--private|--no-private] [--onboard|--no-onboard] [--fleet-sync|--no-fleet-sync] \
+  [--proactive-register|--no-proactive-register] [--proactive-config <path>] \
+  [--subdomain <label>] [--repo-init-config <path>] [--issue <id>] [--dry-run] [--json]
+
+factory-ctl fleet clone-repo <name> [--owner nevalions] [--repo-dir <path>] \
+  [--remote-url <url>] [--local|--remote-only] [--machine <node>] [--dry-run] [--json]
 ```
 
-- **Persistent onboarding config (`~/.config/factory/repo-init.json`):** runtime user config (not stowed inside `dotfiles`), defaulting to `auto_onboard: true`, `default_domain: "butakov.su"`, `edge_target: "edge.<default_domain>."`, `onboard_targets: ["ci-images", "ansible", "kube-lvl47", "new-repo"]`, `skip_repos: ["dotfiles", "ansible", "ci-images", "kube-lvl47"]`, `labels: ["auto-factory", "onboarding", "repo-init"]`, and `subdomain_policy` (`overrides`, `strip_prefixes`, `strip_suffixes`). Overridable with `onboard_repos` (per-target path or `false`) and CLI flags `--onboard` / `--no-onboard` / `--subdomain`.
+- **Persistent onboarding config (`~/.config/factory/repo-init.json`):** runtime user config (not stowed inside `dotfiles`), defaulting to `auto_onboard: true`, `auto_fleet_sync: true`, `auto_register_proactive: true`, `default_domain: "butakov.su"`, `edge_target: "edge.<default_domain>."`, `onboard_targets: ["ci-images", "ansible", "kube-lvl47", "new-repo"]`, `skip_repos: ["dotfiles", "ansible", "ci-images", "kube-lvl47"]`, `labels: ["auto-factory", "onboarding", "repo-init"]`, and `subdomain_policy` (`overrides`, `strip_prefixes`, `strip_suffixes`). Overridable with `onboard_repos` (per-target path or `false`), env vars (`FACTORY_REPO_INIT_AUTO_FLEET_SYNC`, `FACTORY_REPO_INIT_AUTO_REGISTER_PROACTIVE`), and CLI flags `--onboard` / `--no-onboard` / `--fleet-sync` / `--no-fleet-sync` / `--proactive-register` / `--no-proactive-register` / `--subdomain`.
+- **Automatic fleet clone & bootstrap (`fleet clone-repo`):** after onboarding succeeds (unless `--no-fleet-sync` or `auto_fleet_sync: false`), `repo-init` calls `factory-ctl fleet clone-repo` across connected online `hc` fleet workers to clone missing repositories and run per-clone Dolt bootstrap (`bd bootstrap --yes`, `chmod 700 .beads`, `git config --local beads.role maintainer`, `git config --local core.hooksPath .githooks`). Offline/disconnected workers are skipped cleanly without failing localhost, existing/dirty clones are never deleted, and remote URLs/child envs strip credentials and secrets.
+- **Automatic `proactive.json` registration:** when `auto_register_proactive` is enabled (unless `--no-proactive-register`), `repo-init` atomically appends the new repo to `~/.config/factory/proactive.json` `allow_repos` while preserving all existing keys, respecting `disabled_repos`, skipping missing configs, and leaving unrestricted `allow_repos: []` unchanged outside `auto_spawn` mode.
 - **Automatic idempotent cross-repo onboarding beads:** after `repo-init.py`, `honcho-provision`, initial commit, `git push`, and `bd dolt push` succeed, `factory-ctl repo-init` checks open Beads in each target repo (fail-closed if listing fails) and creates linked `auto-factory` onboarding beads in dependency order (`ci-images` -> `ansible` -> `kube-lvl47` -> new repo), then pushes the new repo's Dolt ref when a new-repo bead was created.
-- **Persistent failure alerting (`repo_init_blocked`):** failures in `repo_init`, `honcho_provision`, `git_commit`, `git_push`, `bd_dolt_push`, or cross-repo `onboard` raise a deduped persistent `source=repo_init_blocked` (`dedupe_key=repo-init:<owner>/<name>`, `sound=request`) Decisions alert with scrubbed errors; a subsequent clean retry auto-resolves it (`resolved_by=repo_init_ok`).
+- **Persistent failure alerting (`repo_init_blocked`):** failures in `repo_init`, `honcho_provision`, `git_commit`, `git_push`, `bd_dolt_push`, cross-repo `onboard`, `fleet_sync`, or `proactive_register` raise a deduped persistent `source=repo_init_blocked` (`dedupe_key=repo-init:<owner>/<name>`, `sound=request`) Decisions alert with scrubbed errors; a subsequent clean retry auto-resolves it (`resolved_by=repo_init_ok`).
 
 ## Manual / Script Workflow
 

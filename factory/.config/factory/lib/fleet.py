@@ -11,22 +11,26 @@ import pwd
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import parse_qsl, urlsplit
 
 from .beads import (
     BeadDetail,
     BeadIssue,
     EXCLUDED_STATUSES,
+    _ensure_beads_dir_mode,
     _fresher_timestamp,
     canonical_repo_name,
     choose_authoritative_record,
     collect_labeled_ready_beads,
     collect_local_beads,
     discover_local_bead_repos,
+    inspect_embeddeddolt_layout,
     list_labeled_ready_beads,
     parse_iso_timestamp,
     summarize_bd_error,
@@ -49,6 +53,7 @@ from .ledger import (
     compute_agent_task_stats,
 )
 from .progress import ProgressSnapshot, resolve_lane_progress
+from .repo_init_alerts import scrub_repo_init_secrets
 from .wiki_hub import encode_delta_b64
 
 DEFAULT_FLEET_CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "factory" / "fleet.json"
@@ -4080,5 +4085,629 @@ def format_fleet_sync_dotfiles_text(report: Mapping[str, Any]) -> str:
         lines.append(
             f"  {h_name}: ok={h_res.get('ok', True)} head={sha} pulled={h_res.get('pulled', False)} "
             f"packages=[{pkg_text}] failed={h_res.get('failed', 0)}{svc_part}{warn_part}{err}"
+        )
+    return "\n".join(lines)
+
+
+DEFAULT_FORGEJO_SSH_BASE = "ssh://git@git.butakov.su:2222"
+DEFAULT_FORGEJO_OWNER = "nevalions"
+_CLONE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_CLONE_SECRET_ENV_KEYS: tuple[str, ...] = ("FORGEJO_TOKEN", "GITEA_TOKEN", "HONCHO_API_KEY")
+_CLONE_FORBIDDEN_QUERY_KEYS: frozenset[str] = frozenset(
+    {"token", "access_token", "private_token", "password"}
+)
+
+
+def _validate_clone_slug(value: str, label: str) -> str:
+    cleaned = str(value or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or cleaned.startswith("-")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        or not _CLONE_SLUG_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return cleaned
+
+
+def _validate_clone_remote_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw or raw.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"Invalid remote URL: {url!r}")
+    if "://" not in raw:
+        no_query = raw.split("?", 1)[0]
+        if "?" in raw:
+            for key, _val in parse_qsl(raw.split("?", 1)[1], keep_blank_values=True):
+                if key.strip().lower() in _CLONE_FORBIDDEN_QUERY_KEYS:
+                    raise ValueError("Remote URL must not include token or password query parameters")
+        head = no_query.split("/", 1)[0]
+        if "@" in head:
+            userinfo, _rest = head.split("@", 1)
+            if ":" in userinfo:
+                raise ValueError("Remote URL must not embed credentials or tokens")
+        return raw
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if parsed.query:
+        for key, _val in parse_qsl(parsed.query, keep_blank_values=True):
+            if key.strip().lower() in _CLONE_FORBIDDEN_QUERY_KEYS:
+                raise ValueError("Remote URL must not include token or password query parameters")
+    if scheme in ("http", "https", "file"):
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("Remote URL must not embed credentials or tokens")
+        if scheme in ("http", "https") and not parsed.hostname:
+            raise ValueError(f"Invalid remote URL (missing host): {url!r}")
+        return raw
+    if scheme == "ssh":
+        if parsed.password is not None:
+            raise ValueError("SSH remote URL must not embed a password")
+        if not parsed.hostname:
+            raise ValueError(f"Invalid SSH remote URL (missing host): {url!r}")
+        return raw
+    if parsed.password is not None or (parsed.username is not None and scheme not in ("ssh", "git+ssh")):
+        raise ValueError("Remote URL must not embed credentials or tokens")
+    return raw
+
+
+def _collect_clone_secrets(extra_secrets: Sequence[str] = ()) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for key in _CLONE_SECRET_ENV_KEYS:
+        val = os.environ.get(key, "")
+        if val and val not in seen:
+            seen.add(val)
+            found.append(val)
+    for raw in extra_secrets:
+        s = str(raw or "")
+        if s and s not in seen:
+            seen.add(s)
+            found.append(s)
+    return found
+
+
+def _sanitized_git_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    for key in _CLONE_SECRET_ENV_KEYS:
+        env.pop(key, None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _beads_has_healthy_dolt(dest: Path) -> bool:
+    layout = inspect_embeddeddolt_layout(dest)
+    if layout.get("active_database_healthy"):
+        return True
+    if layout.get("incomplete_active"):
+        return False
+    if any(bool(db.get("healthy")) for db in (layout.get("databases") or ()) if isinstance(db, Mapping)):
+        return True
+    return (dest / ".beads" / "dolt").is_dir()
+
+
+def _needs_beads_dir_chmod(beads_dir: Path, *, mode: int = 0o700) -> bool:
+    try:
+        if beads_dir.is_symlink() or not beads_dir.is_dir():
+            return False
+        st = beads_dir.lstat()
+        return st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != mode
+    except OSError:
+        return False
+
+
+def _scrub_clone_actions(actions: Sequence[str], secrets: Sequence[str]) -> list[str]:
+    return [scrub_repo_init_secrets(item, secrets) for item in actions]
+
+
+def _extract_host_clone_result(payload: Mapping[str, Any], machine: str) -> dict[str, Any]:
+    hosts = payload.get("hosts")
+    if isinstance(hosts, Mapping):
+        if machine in hosts and isinstance(hosts[machine], Mapping):
+            return dict(hosts[machine])
+        for h_res in hosts.values():
+            if isinstance(h_res, Mapping):
+                return dict(h_res)
+    return dict(payload)
+
+
+def clone_local_repo(
+    name: str,
+    *,
+    owner: str = DEFAULT_FORGEJO_OWNER,
+    repo_dir: str | Path | None = None,
+    remote_url: str | None = None,
+    dry_run: bool = False,
+    timeout_s: float = 120.0,
+    secrets: Sequence[str] = (),
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Clone a repository locally if missing and idempotently apply per-clone Dolt/git bootstrap."""
+    clean_name = _validate_clone_slug(name, "repository name")
+    clean_owner = _validate_clone_slug(owner, "owner")
+    effective_remote_url = (
+        _validate_clone_remote_url(remote_url)
+        if remote_url is not None
+        else f"{DEFAULT_FORGEJO_SSH_BASE}/{clean_owner}/{clean_name}.git"
+    )
+    active_secrets = _collect_clone_secrets(secrets)
+    git_env = _sanitized_git_env()
+    runner = run_fn or subprocess.run
+
+    raw_dest = Path(repo_dir).expanduser() if repo_dir else (Path.home() / "code" / clean_name)
+    is_target_symlink = raw_dest.is_symlink()
+    dest = raw_dest if is_target_symlink else raw_dest.resolve()
+
+    base_out: dict[str, Any] = {
+        "name": clean_name,
+        "owner": clean_owner,
+        "repo_dir": str(dest),
+        "remote_url": scrub_repo_init_secrets(effective_remote_url, active_secrets),
+        "dry_run": dry_run,
+    }
+
+    def _run_cmd(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "env": git_env,
+            "stdin": subprocess.DEVNULL,
+            "timeout": timeout_s,
+            "check": False,
+        }
+        if cwd is not None:
+            kwargs["cwd"] = str(cwd)
+        return runner(cmd, **kwargs)
+
+    def _cmd_err(proc: subprocess.CompletedProcess[str], fallback: str) -> str:
+        raw = (proc.stderr or proc.stdout or fallback).strip()
+        return scrub_repo_init_secrets(raw[:500], active_secrets)
+
+    if is_target_symlink or (dest.exists() and not (dest / ".git").exists()):
+        is_empty_dir = not is_target_symlink and dest.is_dir() and not any(dest.iterdir())
+        if not is_empty_dir:
+            return {
+                **base_out,
+                "ok": False,
+                "status": "conflict_non_git",
+                "cloned": False,
+                "already_present": True,
+                "dirty": False,
+                "bootstrapped": False,
+                "actions": [],
+                "error": scrub_repo_init_secrets(
+                    f"Target path exists and is not a git repository: {dest}",
+                    active_secrets,
+                ),
+                "failed": 1,
+            }
+
+    if not is_target_symlink and (dest / ".git").exists():
+        st_proc = _run_cmd(["git", "status", "--porcelain"], cwd=dest)
+        dirty = bool((st_proc.stdout or "").strip()) if st_proc.returncode == 0 else False
+        actions: list[str] = []
+        bootstrapped = False
+
+        beads_dir = dest / ".beads"
+        if beads_dir.is_dir():
+            if not _beads_has_healthy_dolt(dest):
+                if dry_run:
+                    actions.append("bd bootstrap --yes")
+                else:
+                    boot_proc = _run_cmd(["bd", "bootstrap", "--yes"], cwd=dest)
+                    if boot_proc.returncode != 0:
+                        return {
+                            **base_out,
+                            "ok": False,
+                            "status": "bootstrap_failed",
+                            "cloned": False,
+                            "already_present": True,
+                            "dirty": dirty,
+                            "bootstrapped": False,
+                            "actions": _scrub_clone_actions(actions, active_secrets),
+                            "error": _cmd_err(boot_proc, f"bd bootstrap exited {boot_proc.returncode}"),
+                            "failed": 1,
+                        }
+                    bootstrapped = True
+                    actions.append("bd bootstrap --yes")
+            if _needs_beads_dir_chmod(beads_dir):
+                if dry_run:
+                    actions.append("chmod 700 .beads")
+                elif _ensure_beads_dir_mode(beads_dir):
+                    actions.append("chmod 700 .beads")
+
+        for key, expected in (("beads.role", "maintainer"), ("core.hooksPath", ".githooks")):
+            get_proc = _run_cmd(["git", "config", "--local", "--get", key], cwd=dest)
+            current = (get_proc.stdout or "").strip() if get_proc.returncode == 0 else ""
+            if current != expected:
+                if dry_run:
+                    actions.append(f"git config --local {key} {expected}")
+                else:
+                    set_proc = _run_cmd(["git", "config", "--local", key, expected], cwd=dest)
+                    if set_proc.returncode != 0:
+                        return {
+                            **base_out,
+                            "ok": False,
+                            "status": "config_failed",
+                            "cloned": False,
+                            "already_present": True,
+                            "dirty": dirty,
+                            "bootstrapped": bootstrapped,
+                            "actions": _scrub_clone_actions(actions, active_secrets),
+                            "error": _cmd_err(set_proc, f"git config {key} exited {set_proc.returncode}"),
+                            "failed": 1,
+                        }
+                    actions.append(f"git config --local {key} {expected}")
+
+        return {
+            **base_out,
+            "ok": True,
+            "status": "already_present",
+            "cloned": False,
+            "already_present": True,
+            "dirty": dirty,
+            "bootstrapped": bootstrapped,
+            "actions": _scrub_clone_actions(actions, active_secrets),
+            "failed": 0,
+        }
+
+    if dry_run:
+        planned = [
+            f"git clone -- {effective_remote_url} {dest}",
+            "bd bootstrap --yes",
+            "chmod 700 .beads",
+            "git config --local beads.role maintainer",
+            "git config --local core.hooksPath .githooks",
+        ]
+        return {
+            **base_out,
+            "ok": True,
+            "status": "would_clone",
+            "cloned": False,
+            "already_present": False,
+            "dirty": False,
+            "bootstrapped": False,
+            "actions": _scrub_clone_actions(planned, active_secrets),
+            "failed": 0,
+        }
+
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {
+            **base_out,
+            "ok": False,
+            "status": "clone_failed",
+            "cloned": False,
+            "already_present": False,
+            "dirty": False,
+            "bootstrapped": False,
+            "actions": [],
+            "error": scrub_repo_init_secrets(str(exc), active_secrets),
+            "failed": 1,
+        }
+
+    clone_proc = _run_cmd(["git", "clone", "--", effective_remote_url, str(dest)])
+    if clone_proc.returncode != 0:
+        return {
+            **base_out,
+            "ok": False,
+            "status": "clone_failed",
+            "cloned": False,
+            "already_present": False,
+            "dirty": False,
+            "bootstrapped": False,
+            "actions": [],
+            "error": _cmd_err(clone_proc, f"git clone exited {clone_proc.returncode}"),
+            "failed": 1,
+        }
+
+    actions = [f"git clone -- {effective_remote_url} {dest}"]
+    bootstrapped = False
+    beads_dir = dest / ".beads"
+    if beads_dir.is_dir():
+        chmod_logged = False
+        if _ensure_beads_dir_mode(beads_dir):
+            actions.append("chmod 700 .beads")
+            chmod_logged = True
+        boot_proc = _run_cmd(["bd", "bootstrap", "--yes"], cwd=dest)
+        if boot_proc.returncode != 0:
+            return {
+                **base_out,
+                "ok": False,
+                "status": "bootstrap_failed",
+                "cloned": True,
+                "already_present": False,
+                "dirty": False,
+                "bootstrapped": False,
+                "actions": _scrub_clone_actions(actions, active_secrets),
+                "error": _cmd_err(boot_proc, f"bd bootstrap exited {boot_proc.returncode}"),
+                "failed": 1,
+            }
+        bootstrapped = True
+        actions.append("bd bootstrap --yes")
+        if _ensure_beads_dir_mode(beads_dir) and not chmod_logged:
+            actions.append("chmod 700 .beads")
+
+    for key, value in (("beads.role", "maintainer"), ("core.hooksPath", ".githooks")):
+        set_proc = _run_cmd(["git", "config", "--local", key, value], cwd=dest)
+        if set_proc.returncode != 0:
+            return {
+                **base_out,
+                "ok": False,
+                "status": "config_failed",
+                "cloned": True,
+                "already_present": False,
+                "dirty": False,
+                "bootstrapped": bootstrapped,
+                "actions": _scrub_clone_actions(actions, active_secrets),
+                "error": _cmd_err(set_proc, f"git config {key} exited {set_proc.returncode}"),
+                "failed": 1,
+            }
+        actions.append(f"git config --local {key} {value}")
+
+    return {
+        **base_out,
+        "ok": True,
+        "status": "cloned",
+        "cloned": True,
+        "already_present": False,
+        "dirty": False,
+        "bootstrapped": bootstrapped,
+        "actions": _scrub_clone_actions(actions, active_secrets),
+        "failed": 0,
+    }
+
+
+def _run_remote_clone_repo(
+    machine: str,
+    *,
+    name: str,
+    owner: str = DEFAULT_FORGEJO_OWNER,
+    repo_dir: str | Path | None = None,
+    remote_url: str | None = None,
+    dry_run: bool = False,
+    hc_binary: str = "hc",
+    remote_factory_bin: str = "factory-ctl",
+    timeout_s: float = 120.0,
+    secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    active_secrets = _collect_clone_secrets(secrets)
+    argv = ["fleet", "clone-repo", name, "--owner", owner, "--local", "--json"]
+    if repo_dir is not None:
+        argv.extend(["--repo-dir", str(repo_dir)])
+    if remote_url is not None:
+        argv.extend(["--remote-url", remote_url])
+    if dry_run:
+        argv.append("--dry-run")
+
+    proc = run_remote_factory_ctl(
+        machine,
+        argv,
+        hc_binary=hc_binary,
+        remote_factory_bin=remote_factory_bin,
+        timeout_s=timeout_s,
+        capture_output=True,
+    )
+    stdout = (proc.stdout or "").strip()
+    if stdout:
+        try:
+            payload = json.loads(stdout)
+            if isinstance(payload, Mapping):
+                extracted = _extract_host_clone_result(payload, machine)
+                if isinstance(extracted.get("error"), str):
+                    extracted["error"] = scrub_repo_init_secrets(extracted["error"], active_secrets)
+                if isinstance(extracted.get("actions"), list):
+                    extracted["actions"] = _scrub_clone_actions(
+                        [str(a) for a in extracted["actions"]], active_secrets
+                    )
+                if isinstance(extracted.get("remote_url"), str):
+                    extracted["remote_url"] = scrub_repo_init_secrets(
+                        extracted["remote_url"], active_secrets
+                    )
+                return extracted
+        except ValueError:
+            pass
+
+    err_text = (proc.stderr or proc.stdout or f"remote clone-repo exited {proc.returncode}").strip()
+    return {
+        "ok": False,
+        "status": "remote_failed",
+        "cloned": False,
+        "already_present": False,
+        "dirty": False,
+        "bootstrapped": False,
+        "actions": [],
+        "error": scrub_repo_init_secrets(err_text[:500], active_secrets),
+        "failed": 1,
+    }
+
+
+def clone_fleet_repo(
+    cfg: FleetConfig,
+    *,
+    name: str,
+    owner: str = DEFAULT_FORGEJO_OWNER,
+    repo_dir: str | Path | None = None,
+    remote_url: str | None = None,
+    dry_run: bool = False,
+    local_only: bool = False,
+    include_local: bool = True,
+    machine_filter: Sequence[str] = (),
+    hc_binary: str = "hc",
+    remote_factory_bin: str = "factory-ctl",
+    machines_override: Sequence[FleetMachine | str] | None = None,
+    local_clone_fn: Callable[..., Mapping[str, Any]] | None = None,
+    remote_clone_fn: Callable[..., Mapping[str, Any]] | None = None,
+    timeout_s: float = 120.0,
+    secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Clone and bootstrap a repository locally and/or across connected `hc` fleet workers."""
+    clean_name = _validate_clone_slug(name, "repository name")
+    clean_owner = _validate_clone_slug(owner, "owner")
+    validated_remote = _validate_clone_remote_url(remote_url) if remote_url is not None else None
+    effective_remote_url = (
+        validated_remote
+        if validated_remote is not None
+        else f"{DEFAULT_FORGEJO_SSH_BASE}/{clean_owner}/{clean_name}.git"
+    )
+    active_secrets = _collect_clone_secrets(secrets)
+    local_host = cfg.resolved_host_name()
+    do_local = local_clone_fn or clone_local_repo
+    do_remote = remote_clone_fn or _run_remote_clone_repo
+
+    hosts_out: dict[str, dict[str, Any]] = {}
+    offline_machines: list[str] = []
+
+    if include_local:
+        local_res = dict(
+            do_local(
+                clean_name,
+                owner=clean_owner,
+                repo_dir=repo_dir,
+                remote_url=validated_remote,
+                dry_run=dry_run,
+                timeout_s=timeout_s,
+                secrets=active_secrets,
+            )
+        )
+        local_res.setdefault("ok", int(local_res.get("failed", 0) or 0) == 0)
+        if isinstance(local_res.get("error"), str):
+            local_res["error"] = scrub_repo_init_secrets(local_res["error"], active_secrets)
+        hosts_out[local_host] = local_res
+
+    target_machines: list[FleetMachine] = []
+    if not local_only and not (cfg.role == "standalone" and machines_override is None):
+        if machines_override is not None:
+            target_machines = [
+                m if isinstance(m, FleetMachine) else FleetMachine(name=str(m), state="connected")
+                for m in machines_override
+            ]
+        else:
+            target_machines = discover_hc_machines(cfg=cfg, hc_binary=hc_binary)
+        m_filters = {m.strip() for m in machine_filter if m and m.strip()}
+        if m_filters:
+            target_machines = [m for m in target_machines if m.name in m_filters]
+
+    for m in target_machines:
+        if not m.connected:
+            offline_machines.append(m.name)
+            hosts_out[m.name] = {
+                "ok": False,
+                "state": m.state,
+                "status": "offline",
+                "error": scrub_repo_init_secrets(m.why or m.state, active_secrets),
+                "cloned": False,
+                "already_present": False,
+                "dirty": False,
+                "bootstrapped": False,
+                "actions": [],
+                "failed": 0,
+            }
+            continue
+        try:
+            raw_res = dict(
+                do_remote(
+                    m.name,
+                    name=clean_name,
+                    owner=clean_owner,
+                    repo_dir=repo_dir,
+                    remote_url=validated_remote,
+                    dry_run=dry_run,
+                    hc_binary=hc_binary,
+                    remote_factory_bin=remote_factory_bin,
+                    timeout_s=timeout_s,
+                    secrets=active_secrets,
+                )
+            )
+            host_res = _extract_host_clone_result(raw_res, m.name)
+            host_res.setdefault(
+                "ok",
+                int(host_res.get("failed", 0) or 0) == 0 and not host_res.get("error"),
+            )
+            if isinstance(host_res.get("error"), str):
+                host_res["error"] = scrub_repo_init_secrets(host_res["error"], active_secrets)
+        except Exception as exc:
+            host_res = {
+                "ok": False,
+                "status": "remote_failed",
+                "error": scrub_repo_init_secrets(str(exc), active_secrets),
+                "cloned": False,
+                "already_present": False,
+                "dirty": False,
+                "bootstrapped": False,
+                "actions": [],
+                "failed": 1,
+            }
+        hosts_out[m.name] = host_res
+
+    failed_hosts = 0
+    cloned_count = 0
+    already_present_count = 0
+    would_clone_count = 0
+    for h_name, h_res in hosts_out.items():
+        if h_name in offline_machines:
+            continue
+        if h_res.get("cloned"):
+            cloned_count += 1
+        if h_res.get("already_present") and h_res.get("ok", True):
+            already_present_count += 1
+        if h_res.get("status") == "would_clone":
+            would_clone_count += 1
+        if not h_res.get("ok", True) or int(h_res.get("failed", 0) or 0) > 0:
+            failed_hosts += 1
+
+    return {
+        "dry_run": dry_run,
+        "local_only": local_only,
+        "include_local": include_local,
+        "host": local_host,
+        "role": cfg.role,
+        "name": clean_name,
+        "owner": clean_owner,
+        "remote_url": scrub_repo_init_secrets(effective_remote_url, active_secrets),
+        "hosts": hosts_out,
+        "offline_machines": offline_machines,
+        "summary": {
+            "ok": failed_hosts == 0,
+            "hosts_total": len(hosts_out) - len(offline_machines),
+            "failed_hosts": failed_hosts,
+            "cloned": cloned_count,
+            "already_present": already_present_count,
+            "would_clone": would_clone_count,
+            "offline_machines": len(offline_machines),
+        },
+    }
+
+
+def format_fleet_clone_repo_text(report: Mapping[str, Any]) -> str:
+    """Render a concise summary of local and remote repo clone/bootstrap results."""
+    summary = report.get("summary") or {}
+    mode = "DRY-RUN" if report.get("dry_run") else "APPLY"
+    slug = f"{report.get('owner', DEFAULT_FORGEJO_OWNER)}/{report.get('name', '')}"
+    lines = [
+        f"Fleet Clone-Repo {mode} {slug} ({report.get('host', 'local')} / {report.get('role', 'standalone')}): "
+        f"ok={summary.get('ok', False)} cloned={summary.get('cloned', 0)} "
+        f"already_present={summary.get('already_present', 0)} "
+        f"would_clone={summary.get('would_clone', 0)} "
+        f"offline={summary.get('offline_machines', 0)} "
+        f"failed_hosts={summary.get('failed_hosts', 0)}"
+    ]
+    offline = set(str(m) for m in (report.get("offline_machines") or ()))
+    if offline:
+        lines.append(f"Offline machines: {', '.join(sorted(offline))}")
+    for h_name, h_res in sorted((report.get("hosts") or {}).items()):
+        if h_name in offline:
+            lines.append(f"  {h_name}: offline ({h_res.get('error', 'unreachable')})")
+            continue
+        status = str(h_res.get("status") or ("ok" if h_res.get("ok", True) else "failed"))
+        dirty_part = " dirty=True" if h_res.get("dirty") else ""
+        boot_part = " bootstrapped=True" if h_res.get("bootstrapped") else ""
+        err = f" error={h_res['error']}" if h_res.get("error") else ""
+        lines.append(
+            f"  {h_name}: ok={h_res.get('ok', True)} status={status}{dirty_part}{boot_part} "
+            f"failed={h_res.get('failed', 0)}{err}"
         )
     return "\n".join(lines)

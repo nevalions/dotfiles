@@ -32,11 +32,14 @@ from lib.repo_init_onboard import (  # noqa: E402
     normalize_edge_target,
     onboard_correlation_key,
     onboard_marker,
+    register_repo_in_proactive,
     resolve_onboard_repo_path,
     resolve_subdomain,
     run_repo_init_onboarding,
     save_repo_init_config,
+    should_auto_fleet_sync,
     should_auto_onboard,
+    should_auto_register_proactive,
 )
 
 
@@ -53,6 +56,8 @@ class TestRepoInitConfig(unittest.TestCase):
                 env = {"HOME": str(fake_home)}
                 cfg = load_repo_init_config(env=env)
                 self.assertTrue(cfg.auto_onboard)
+                self.assertTrue(cfg.auto_fleet_sync)
+                self.assertTrue(cfg.auto_register_proactive)
                 self.assertEqual(cfg.default_domain, DEFAULT_DOMAIN)
                 self.assertEqual(cfg.effective_edge_target, f"edge.{DEFAULT_DOMAIN}.")
                 self.assertEqual(cfg.onboard_targets, DEFAULT_ONBOARD_TARGETS)
@@ -102,11 +107,15 @@ class TestRepoInitConfig(unittest.TestCase):
                 cfg_path,
                 env={
                     "FACTORY_REPO_INIT_AUTO_ONBOARD": "false",
+                    "FACTORY_REPO_INIT_AUTO_FLEET_SYNC": "0",
+                    "FACTORY_REPO_INIT_AUTO_REGISTER_PROACTIVE": "no",
                     "FACTORY_REPO_INIT_DEFAULT_DOMAIN": "alt.example.net.",
                     "FACTORY_REPO_INIT_EDGE_TARGET": "gw.alt.example.net",
                 },
             )
             self.assertFalse(overlaid.auto_onboard)
+            self.assertFalse(overlaid.auto_fleet_sync)
+            self.assertFalse(overlaid.auto_register_proactive)
             self.assertEqual(overlaid.default_domain, "alt.example.net")
             self.assertEqual(overlaid.effective_edge_target, "gw.alt.example.net.")
 
@@ -134,6 +143,8 @@ class TestRepoInitConfig(unittest.TestCase):
             "not json",
             "[]",
             json.dumps({"auto_onboard": "maybe"}),
+            json.dumps({"auto_fleet_sync": "maybe"}),
+            json.dumps({"auto_register_proactive": 2}),
             json.dumps({"default_domain": "localhost"}),
             json.dumps({"default_domain": "bad domain.su"}),
             json.dumps({"edge_target": "-bad.butakov.su"}),
@@ -411,6 +422,105 @@ class TestOnboardingDedupeAndRunner(unittest.TestCase):
             subdomain="demo",
         )
         self.assertEqual([s["target"] for s in specs], ["ci-images", "kube-lvl47", "new-repo"])
+
+
+class TestFleetAndProactiveRegistration(unittest.TestCase):
+    def test_should_auto_helpers_precedence(self) -> None:
+        cfg_on = RepoInitConfig(auto_fleet_sync=True, auto_register_proactive=True)
+        self.assertEqual(should_auto_fleet_sync(cfg_on), (True, "config_auto_fleet_sync"))
+        self.assertEqual(should_auto_fleet_sync(cfg_on, cli_override=False), (False, "cli_no_fleet_sync"))
+        self.assertEqual(should_auto_register_proactive(cfg_on), (True, "config_auto_register_proactive"))
+        self.assertEqual(
+            should_auto_register_proactive(cfg_on, cli_override=False),
+            (False, "cli_no_proactive_register"),
+        )
+
+        cfg_off = RepoInitConfig(auto_fleet_sync=False, auto_register_proactive=False)
+        self.assertEqual(should_auto_fleet_sync(cfg_off), (False, "config_disabled"))
+        self.assertEqual(should_auto_fleet_sync(cfg_off, cli_override=True), (True, "cli_fleet_sync"))
+        self.assertEqual(should_auto_register_proactive(cfg_off), (False, "config_disabled"))
+        self.assertEqual(
+            should_auto_register_proactive(cfg_off, cli_override=True),
+            (True, "cli_proactive_register"),
+        )
+
+    def test_register_repo_in_proactive_behaviors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            missing = tmp / "missing-proactive.json"
+            res_missing = register_repo_in_proactive("wine-quota", config_path=missing)
+            self.assertTrue(res_missing["ok"])
+            self.assertEqual(res_missing["status"], "skipped_missing_config")
+            self.assertFalse(missing.exists())
+
+            cfg_allow = tmp / "proactive-allow.json"
+            cfg_allow.write_text(
+                json.dumps(
+                    {
+                        "mode": "propose_and_labeled",
+                        "allow_repos": ["dotfiles"],
+                        "master_allow_repos": ["kube-lvl47"],
+                        "worker_auto_lanes": {"bay-claw": 3},
+                        "custom_unknown_key": {"keep": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_dry = register_repo_in_proactive("wine-quota", config_path=cfg_allow, dry_run=True)
+            self.assertTrue(res_dry["ok"])
+            self.assertEqual(res_dry["status"], "would_register")
+            self.assertEqual(json.loads(cfg_allow.read_text(encoding="utf-8"))["allow_repos"], ["dotfiles"])
+
+            res_reg = register_repo_in_proactive("nevalions/wine-quota", config_path=cfg_allow)
+            self.assertTrue(res_reg["ok"])
+            self.assertEqual(res_reg["status"], "registered")
+            self.assertTrue(res_reg["registered"])
+            saved = json.loads(cfg_allow.read_text(encoding="utf-8"))
+            self.assertEqual(saved["allow_repos"], ["dotfiles", "wine-quota"])
+            self.assertEqual(saved["master_allow_repos"], ["kube-lvl47"])
+            self.assertEqual(saved["worker_auto_lanes"], {"bay-claw": 3})
+            self.assertEqual(saved["custom_unknown_key"], {"keep": True})
+
+            before_mtime = cfg_allow.stat().st_mtime_ns
+            res_dup = register_repo_in_proactive("wine-quota", config_path=cfg_allow)
+            self.assertTrue(res_dup["ok"])
+            self.assertEqual(res_dup["status"], "already_present")
+            self.assertTrue(res_dup["already_present"])
+            self.assertEqual(cfg_allow.stat().st_mtime_ns, before_mtime)
+
+            cfg_auto_empty = tmp / "proactive-auto-empty.json"
+            cfg_auto_empty.write_text(json.dumps({"mode": "auto_spawn", "allow_repos": []}), encoding="utf-8")
+            res_auto = register_repo_in_proactive("new-app", config_path=cfg_auto_empty)
+            self.assertTrue(res_auto["ok"])
+            self.assertEqual(res_auto["status"], "registered")
+            self.assertEqual(json.loads(cfg_auto_empty.read_text(encoding="utf-8"))["allow_repos"], ["new-app"])
+
+            cfg_unrestricted = tmp / "proactive-unrestricted.json"
+            cfg_unrestricted.write_text(
+                json.dumps({"mode": "propose_and_labeled", "allow_repos": []}),
+                encoding="utf-8",
+            )
+            res_unrest = register_repo_in_proactive("new-app", config_path=cfg_unrestricted)
+            self.assertTrue(res_unrest["ok"])
+            self.assertEqual(res_unrest["status"], "skipped_unrestricted")
+            self.assertEqual(json.loads(cfg_unrestricted.read_text(encoding="utf-8"))["allow_repos"], [])
+
+            cfg_disabled = tmp / "proactive-disabled.json"
+            cfg_disabled.write_text(
+                json.dumps({"mode": "auto_spawn", "allow_repos": ["dotfiles"], "disabled_repos": ["blocked-app"]}),
+                encoding="utf-8",
+            )
+            res_dis = register_repo_in_proactive("blocked-app", config_path=cfg_disabled)
+            self.assertTrue(res_dis["ok"])
+            self.assertEqual(res_dis["status"], "skipped_disabled")
+            self.assertEqual(json.loads(cfg_disabled.read_text(encoding="utf-8"))["allow_repos"], ["dotfiles"])
+
+            cfg_bad = tmp / "proactive-bad.json"
+            cfg_bad.write_text("{broken json", encoding="utf-8")
+            res_bad = register_repo_in_proactive("wine-quota", config_path=cfg_bad)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["status"], "failed")
+            self.assertEqual(cfg_bad.read_text(encoding="utf-8"), "{broken json")
 
 
 if __name__ == "__main__":

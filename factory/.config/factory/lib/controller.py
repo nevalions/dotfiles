@@ -2495,6 +2495,7 @@ class FactoryController:
             "command(herdr notification show)",
             *HERDR_APP_ALLOW_RULES,
             "command(factory-ctl --max-lanes)",
+            "command(factory-ctl fleet)",
             "command(factory-ctl niche-research)",
             "command(factory-ctl status)",
             "command(factory-ctl progress)",

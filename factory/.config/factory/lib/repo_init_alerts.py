@@ -14,7 +14,7 @@ _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _AUTH_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*(?:token|bearer)\s+)\S+")
 _URL_USERINFO_RE = re.compile(r"(https?://)[^/\s@]+@")
 _KEY_VALUE_SECRET_RE = re.compile(
-    r"(?i)(?<!-)\b(access_token|api_key|honcho_api_key|forgejo_token)(\s*[=:]\s*)\S+"
+    r"(?i)(?<!-)\b(access_token|api_key|honcho_api_key|forgejo_token|gitea_token|private_token)(\s*[=:]\s*)\S+"
 )
 _REQUIRED_SCOPES_RE = re.compile(r"required scope\(s\)\s*:\s*\[([^\]]+)\]", re.IGNORECASE)
 _HTTP_STATUS_RE = re.compile(r"\bhttp\s+(\d{3})\b", re.IGNORECASE)
@@ -185,6 +185,20 @@ def classify_repo_init_blocker(
             "required_scopes": [],
         }
 
+    if norm_stage == "fleet_sync":
+        return {
+            "reason_code": "fleet_sync_failed",
+            "http_status": None,
+            "required_scopes": [],
+        }
+
+    if norm_stage == "proactive_register":
+        return {
+            "reason_code": "proactive_register_failed",
+            "http_status": None,
+            "required_scopes": [],
+        }
+
     return None
 
 
@@ -207,6 +221,8 @@ def build_repo_init_blocked_alert(
     subdomain: str = "",
     onboard_failed_targets: Sequence[str] = (),
     onboard_enabled: bool | None = None,
+    fleet_sync_enabled: bool | None = None,
+    proactive_register_enabled: bool | None = None,
     extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     clean_owner = str(owner or "").strip()
@@ -233,6 +249,10 @@ def build_repo_init_blocked_alert(
         retry_parts.extend(["--subdomain", clean_subdomain])
     if onboard_enabled is False:
         retry_parts.append("--no-onboard")
+    if fleet_sync_enabled is False:
+        retry_parts.append("--no-fleet-sync")
+    if proactive_register_enabled is False:
+        retry_parts.append("--no-proactive-register")
     if clean_issue:
         retry_parts.extend(["--issue", clean_issue])
     retry_parts.append("--json")
@@ -284,6 +304,24 @@ def build_repo_init_blocked_alert(
         raw_title = f"Repo onboarding blocked ({targets_label}): {repo_slug}"
         retry_option = (
             f"1) (Recommended) Retry repo-init to create only missing onboarding beads (idempotent): {retry_cmd}"
+        )
+    elif clean_reason == "fleet_sync_failed":
+        one_time_action = (
+            f"Inspect connectivity and dotfiles/beads bootstrap state on the failed online hc fleet worker(s), "
+            f"then retry fleet clone-repo or repo-init for {repo_slug} (idempotent)"
+        )
+        raw_title = f"Repo fleet clone/bootstrap failed: {repo_slug}"
+        retry_option = (
+            f"1) (Recommended) Retry repo-init to clone/bootstrap missing workers (idempotent): {retry_cmd}"
+        )
+    elif clean_reason == "proactive_register_failed":
+        one_time_action = (
+            f"Inspect ~/.config/factory/proactive.json readability/JSON validity and permissions, "
+            f"then retry repo-init for {repo_slug} (idempotent)"
+        )
+        raw_title = f"Repo proactive registration failed: {repo_slug}"
+        retry_option = (
+            f"1) (Recommended) Retry repo-init after fixing proactive.json (idempotent): {retry_cmd}"
         )
     else:
         one_time_action = (
