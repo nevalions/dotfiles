@@ -120,6 +120,13 @@ from lib.controller import (  # noqa: E402
     release_watch_lock,
 )
 from lib.dashboard import LANE_FILTER_MODES, LANE_SORT_MODES, summarize_blocked_pane_output  # noqa: E402
+from lib.repo_init_alerts import (  # noqa: E402
+    REPO_INIT_ALERT_SOURCE,
+    build_repo_init_blocked_alert,
+    classify_repo_init_blocker,
+    repo_init_dedupe_key,
+    scrub_repo_init_secrets,
+)
 from lib.dispatcher import (  # noqa: E402
     AutoDispatcher,
     DispatcherConfig,
@@ -554,6 +561,111 @@ def _validate_repo_init_slug(value: str, label: str) -> str:
     return cleaned
 
 
+def _collect_repo_init_secrets(token_file: str | None) -> list[str]:
+    secrets: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        val = (raw or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            secrets.append(val)
+
+    if token_file:
+        try:
+            path = Path(token_file).expanduser()
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 4096:
+                _add(path.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    for env_key in ("FORGEJO_TOKEN", "GITEA_TOKEN"):
+        _add(os.environ.get(env_key, ""))
+    return secrets
+
+
+def _scrub_repo_init_payload(payload: Any, secrets: list[str]) -> Any:
+    if isinstance(payload, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in payload.items():
+            if k in ("error", "raw_stdout", "stderr") and isinstance(v, str):
+                cleaned[k] = scrub_repo_init_secrets(v, secrets)
+            elif k == "required_scopes" and isinstance(v, list):
+                cleaned[k] = [scrub_repo_init_secrets(str(item), secrets) for item in v]
+            else:
+                cleaned[k] = v
+        return cleaned
+    return payload
+
+
+def _emit_repo_init_blocked_alert(
+    args: argparse.Namespace,
+    *,
+    owner: str,
+    name: str,
+    repo_dir: Path,
+    default_branch: str,
+    private: bool,
+    issue_id: str,
+    blocker: dict[str, Any],
+    error: str,
+    secrets: list[str],
+) -> dict[str, Any]:
+    alert = build_repo_init_blocked_alert(
+        owner=owner,
+        name=name,
+        reason_code=str(blocker.get("reason_code") or "missing_remote_repo"),
+        error=error,
+        issue_id=issue_id,
+        repo_dir=str(repo_dir),
+        default_branch=default_branch,
+        private=private,
+        required_scopes=blocker.get("required_scopes") or (),
+        http_status=blocker.get("http_status"),
+        extra_secrets=secrets,
+    )
+    herdr_client = None
+    try:
+        herdr_client = _make_herdr_client(dry_run=False, backend=getattr(args, "backend", None))
+    except Exception:
+        herdr_client = None
+    if herdr_client is not None:
+        try:
+            herdr_client.notification_show(alert["title"], body=alert["body"], sound="request")
+        except Exception:
+            pass
+    if herdr_client is not None:
+        ctl = _make_controller(args)
+    else:
+        db_path = Path(args.db) if getattr(args, "db", None) else None
+        ctl = FactoryController(
+            ledger=FactoryLedger(db_path=db_path),
+            herdr=HerdrClient(dry_run=True),
+            jev=FactoryJevRouter(),
+            max_lanes=getattr(args, "max_lanes", None),
+            dry_run=False,
+        )
+    esc = ctl.record_escalation(
+        alert["title"],
+        body=alert["body"],
+        sound=alert["sound"],
+        source=REPO_INIT_ALERT_SOURCE,
+        issue_id=issue_id,
+        repo=name,
+        repo_path=str(repo_dir),
+        dedupe_key=alert["dedupe_key"],
+    )
+    return {
+        "alert_id": esc["alert_id"],
+        "created": bool(esc.get("created")),
+        "source": REPO_INIT_ALERT_SOURCE,
+        "dedupe_key": alert["dedupe_key"],
+        "reason_code": alert["reason_code"],
+        "repo_slug": alert["repo_slug"],
+        "repo_url": alert["repo_url"],
+    }
+
+
 def _emit_repo_init_result(payload: dict[str, Any], exit_code: int, *, as_json: bool) -> int:
     if as_json:
         print(json.dumps(payload, indent=2))
@@ -568,6 +680,14 @@ def _emit_repo_init_result(payload: dict[str, Any], exit_code: int, *, as_json: 
             f"repo-init error [{payload.get('stage', 'unknown')}]: {payload.get('error', 'failed')}",
             file=sys.stderr,
         )
+        alert_info = payload.get("alert")
+        if isinstance(alert_info, dict) and alert_info.get("alert_id"):
+            print(
+                f"repo-init alert [{alert_info.get('source', REPO_INIT_ALERT_SOURCE)}]: "
+                f"{alert_info['alert_id']} dedupe={alert_info.get('dedupe_key', '')} "
+                f"({alert_info.get('repo_url', '')})",
+                file=sys.stderr,
+            )
     return exit_code
 
 
@@ -577,13 +697,20 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
     private = bool(getattr(args, "private", True))
     default_branch = (getattr(args, "default_branch", "main") or "main").strip()
     token_file = getattr(args, "token_file", None)
+    issue_id = (getattr(args, "issue", None) or "").strip()
+    secrets = _collect_repo_init_secrets(token_file)
 
     try:
         name = _validate_repo_init_slug(args.name, "repository name")
         owner = _validate_repo_init_slug(getattr(args, "owner", "nevalions"), "owner")
     except ValueError as exc:
         return _emit_repo_init_result(
-            {"ok": False, "stage": "validate", "dry_run": dry_run, "error": str(exc)},
+            {
+                "ok": False,
+                "stage": "validate",
+                "dry_run": dry_run,
+                "error": scrub_repo_init_secrets(str(exc), secrets),
+            },
             1,
             as_json=as_json,
         )
@@ -612,12 +739,38 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
         "private": private,
     }
 
+    def _fail(stage: str, error: str, *, ri_payload: Any = None) -> int:
+        clean_err = scrub_repo_init_secrets(error, secrets)
+        result["stage"] = stage
+        result["error"] = clean_err
+        if not dry_run and stage in ("repo_init", "git_push", "bd_dolt_push"):
+            blocker = classify_repo_init_blocker(
+                stage=stage,
+                error=clean_err,
+                repo_init_payload=ri_payload if isinstance(ri_payload, dict) else None,
+            )
+            if blocker is not None:
+                try:
+                    result["alert"] = _emit_repo_init_blocked_alert(
+                        args,
+                        owner=owner,
+                        name=name,
+                        repo_dir=repo_dir,
+                        default_branch=default_branch,
+                        private=private,
+                        issue_id=issue_id,
+                        blocker=blocker,
+                        error=clean_err,
+                        secrets=secrets,
+                    )
+                except Exception as alert_exc:
+                    result["alert_error"] = scrub_repo_init_secrets(str(alert_exc), secrets)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
     try:
         script_path = _resolve_repo_init_script()
     except Exception as exc:
-        result["stage"] = "repo_init"
-        result["error"] = str(exc)
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+        return _fail("repo_init", str(exc))
 
     repo_init_cmd = [
         sys.executable,
@@ -649,18 +802,20 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
             check=False,
         )
     except Exception as exc:
-        result["stage"] = "repo_init"
-        result["error"] = str(exc)
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+        return _fail("repo_init", str(exc))
 
     ri_payload: Any = None
     if ri_proc.stdout and ri_proc.stdout.strip():
         try:
             ri_payload = json.loads(ri_proc.stdout)
         except json.JSONDecodeError:
-            ri_payload = {"ok": ri_proc.returncode == 0, "raw_stdout": ri_proc.stdout.strip()[:500]}
+            ri_payload = {
+                "ok": ri_proc.returncode == 0,
+                "raw_stdout": scrub_repo_init_secrets(ri_proc.stdout.strip()[:500], secrets),
+            }
     else:
         ri_payload = {"ok": ri_proc.returncode == 0}
+    ri_payload = _scrub_repo_init_payload(ri_payload, secrets)
     result["repo_init"] = ri_payload
 
     if ri_proc.returncode != 0:
@@ -668,10 +823,11 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
         if isinstance(ri_payload, dict):
             err_msg = str(ri_payload.get("error") or "")
         if not err_msg:
-            err_msg = (ri_proc.stderr or "").strip()[:500] or f"repo-init.py exited with {ri_proc.returncode}"
-        result["stage"] = "repo_init"
-        result["error"] = err_msg
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+            err_msg = (
+                scrub_repo_init_secrets((ri_proc.stderr or "").strip()[:500], secrets)
+                or f"repo-init.py exited with {ri_proc.returncode}"
+            )
+        return _fail("repo_init", err_msg, ri_payload=ri_payload)
 
     if dry_run:
         result["honcho"] = {
@@ -698,9 +854,7 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
         honcho_mod = _load_honcho_mcp_module()
         result["honcho"] = honcho_mod.provision_peer(name)
     except Exception as exc:
-        result["stage"] = "honcho_provision"
-        result["error"] = str(exc)
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+        return _fail("honcho_provision", str(exc))
 
     try:
         head_proc = subprocess.run(
@@ -797,9 +951,7 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
                 (staged_proc.stderr or staged_proc.stdout or "git diff --cached --quiet failed").strip()[:500]
             )
     except Exception as exc:
-        result["stage"] = "git_commit"
-        result["error"] = str(exc)
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+        return _fail("git_commit", str(exc))
 
     try:
         push_env = os.environ.copy()
@@ -815,16 +967,15 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
             check=False,
         )
         if push_proc.returncode != 0:
-            err = (push_proc.stderr or push_proc.stdout or f"git push exited with {push_proc.returncode}").strip()[:500]
+            err = scrub_repo_init_secrets(
+                (push_proc.stderr or push_proc.stdout or f"git push exited with {push_proc.returncode}").strip()[:500],
+                secrets,
+            )
             result["git_push"] = {"ok": False, "returncode": push_proc.returncode, "stderr": err}
-            result["stage"] = "git_push"
-            result["error"] = err
-            return _emit_repo_init_result(result, 1, as_json=as_json)
+            return _fail("git_push", err)
         result["git_push"] = {"ok": True, "remote": "origin", "branch": default_branch}
     except Exception as exc:
-        result["stage"] = "git_push"
-        result["error"] = str(exc)
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+        return _fail("git_push", str(exc))
 
     try:
         dolt_proc = subprocess.run(
@@ -837,16 +988,32 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
             check=False,
         )
         if dolt_proc.returncode != 0:
-            err = (dolt_proc.stderr or dolt_proc.stdout or f"bd dolt push exited with {dolt_proc.returncode}").strip()[:500]
+            err = scrub_repo_init_secrets(
+                (dolt_proc.stderr or dolt_proc.stdout or f"bd dolt push exited with {dolt_proc.returncode}").strip()[:500],
+                secrets,
+            )
             result["bd_dolt_push"] = {"ok": False, "returncode": dolt_proc.returncode, "stderr": err}
-            result["stage"] = "bd_dolt_push"
-            result["error"] = err
-            return _emit_repo_init_result(result, 1, as_json=as_json)
+            return _fail("bd_dolt_push", err)
         result["bd_dolt_push"] = {"ok": True}
     except Exception as exc:
-        result["stage"] = "bd_dolt_push"
-        result["error"] = str(exc)
-        return _emit_repo_init_result(result, 1, as_json=as_json)
+        return _fail("bd_dolt_push", str(exc))
+
+    try:
+        db_path = Path(args.db) if getattr(args, "db", None) else None
+        ledger = FactoryLedger(db_path=db_path)
+        resolved = ledger.resolve_alerts(
+            dedupe_key=repo_init_dedupe_key(owner, name),
+            source=REPO_INIT_ALERT_SOURCE,
+            resolved_by="repo_init_ok",
+        )
+        result["resolved_alerts"] = resolved
+        if resolved > 0:
+            try:
+                _make_controller(args)._publish_sidebar_stats()
+            except Exception:
+                pass
+    except Exception:
+        result["resolved_alerts"] = 0
 
     result["ok"] = True
     return _emit_repo_init_result(result, 0, as_json=as_json)
@@ -7447,6 +7614,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Create Forgejo repository as private (default: True)",
     )
     p_ri.add_argument("--token-file", help="Optional Forgejo API token file path")
+    p_ri.add_argument("--issue", default="", help="Optional Beads issue ID linked to this bootstrap")
     p_ri.add_argument("--default-branch", default="main", help="Default Git branch name (default: main)")
     p_ri.add_argument("--dry-run", action="store_true", help="Plan bootstrap actions without mutating anything")
     p_ri.add_argument("--json", action="store_true", help="Output structured JSON result")

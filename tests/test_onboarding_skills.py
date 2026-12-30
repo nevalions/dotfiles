@@ -894,6 +894,60 @@ class TestCreateForgejoRepo(unittest.TestCase):
             self.assertNotIn("tok-admin-narrow-111", fail_out)
             self.assertNotIn("tok-default-good-222", fail_out)
             self.assertIn("[REDACTED]", fail_out)
+            fail_payload = json.loads(fail_out)
+            self.assertEqual(fail_payload["error_code"], "forgejo_scope_error")
+            self.assertIn("http_status", fail_payload)
+            self.assertIn("required_scopes", fail_payload)
+
+    def test_main_json_emits_structured_scope_and_missing_token_error_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            forgejo_dir = fake_home / ".config" / "forgejo"
+            forgejo_dir.mkdir(parents=True)
+            repo_dir = tmp / "demo-repo"
+
+            missing_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                contextlib.redirect_stdout(missing_buf),
+            ):
+                rc_missing = self.repo_init.main(
+                    [str(repo_dir), "--name", "demo-repo", "--create-remote", "--json"]
+                )
+            self.assertEqual(rc_missing, 1)
+            missing_payload = json.loads(missing_buf.getvalue())
+            self.assertFalse(missing_payload["ok"])
+            self.assertEqual(missing_payload["error_code"], "forgejo_token_missing")
+
+            tok_file = forgejo_dir / "token-repo-admin"
+            secret = "tok-scope-structured-777"
+            tok_file.write_text(secret + "\n", encoding="utf-8")
+
+            def fake_create_403(name: str, **kwargs: object) -> dict[str, object]:
+                raise self.repo_init.ForgejoScopeError(
+                    f"HTTP 403 missing write:organization for {secret}",
+                    status=403,
+                    required_scopes=["write:organization"],
+                )
+
+            scope_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.repo_init, "create_forgejo_repo", side_effect=fake_create_403),
+                contextlib.redirect_stdout(scope_buf),
+            ):
+                rc_scope = self.repo_init.main(
+                    [str(repo_dir), "--name", "demo-repo", "--create-remote", "--json"]
+                )
+            self.assertEqual(rc_scope, 1)
+            scope_out = scope_buf.getvalue()
+            self.assertNotIn(secret, scope_out)
+            scope_payload = json.loads(scope_out)
+            self.assertEqual(scope_payload["error_code"], "forgejo_scope_error")
+            self.assertEqual(scope_payload["http_status"], 403)
+            self.assertEqual(scope_payload["required_scopes"], ["write:organization"])
+            self.assertIn("[REDACTED]", scope_payload["error"])
 
 
 if __name__ == "__main__":

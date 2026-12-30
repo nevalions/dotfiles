@@ -189,9 +189,9 @@ _UNVERIFIED_TIMEOUT_SOURCES: frozenset[str] = frozenset(
 
 def _alert_decision_richness(source: str, has_options: bool) -> int:
     src = (source or "").strip().lower()
-    if src in ("ceo_notify", "proactive_notify") and has_options:
+    if src in ("ceo_notify", "proactive_notify", "repo_init_blocked") and has_options:
         return 0
-    if src in ("ceo_notify", "proactive_notify", "proactive_stalled", "blocker"):
+    if src in ("ceo_notify", "proactive_notify", "proactive_stalled", "blocker", "repo_init_blocked"):
         return 1
     return 2
 
@@ -643,7 +643,7 @@ def build_pending_decisions(
                 sibs.append(al.alert_id)
             continue
 
-        if decision_readiness_fn is not None and not parsed_opts and al.source not in ("ceo_notify", "blocker", "proactive_stalled"):
+        if decision_readiness_fn is not None and not parsed_opts and al.source not in ("ceo_notify", "blocker", "proactive_stalled", "repo_init_blocked"):
             try:
                 ready_dec = decision_readiness_fn(
                     alert_id=al.alert_id,

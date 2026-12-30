@@ -12,7 +12,7 @@ import re
 import stat
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,6 +25,19 @@ DEFAULT_ADMIN_TOKEN_FILE = "~/.config/forgejo/token-repo-admin"
 
 class ForgejoScopeError(RuntimeError):
     """Raised when a Forgejo API token lacks the OAuth scope required for an operation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        required_scopes: Sequence[str] | None = None,
+        error_code: str = "forgejo_scope_error",
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.required_scopes = list(required_scopes) if required_scopes else []
+        self.error_code = error_code
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 BEADS_SYNC_ASSET = SKILL_DIR / "assets" / "beads-sync.sh"
@@ -459,7 +472,9 @@ def create_forgejo_repo(
                 body=body,
                 secret=secret,
                 token_source=token_source,
-            )
+            ),
+            status=403,
+            required_scopes=required,
         )
     if status != 404:
         raise RuntimeError(
@@ -480,7 +495,9 @@ def create_forgejo_repo(
                 body=body,
                 secret=secret,
                 token_source=token_source,
-            )
+            ),
+            status=403,
+            required_scopes=required,
         )
     if status != 200:
         raise RuntimeError(
@@ -511,7 +528,9 @@ def create_forgejo_repo(
                 body="",
                 secret=secret,
                 token_source=token_source,
-            )
+            ),
+            status=None,
+            required_scopes=[required_scope],
         )
 
     payload = {
@@ -538,7 +557,9 @@ def create_forgejo_repo(
                 body=body,
                 secret=secret,
                 token_source=token_source,
-            )
+            ),
+            status=403,
+            required_scopes=required,
         )
     raise RuntimeError(
         f"Forgejo POST {create_url} returned HTTP {status}: {body[:300]}"
@@ -1310,7 +1331,21 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         message = _scrub_secrets(str(exc), loaded_secrets)
         if args.json:
-            print(json.dumps({"ok": False, "error": message}, indent=2))
+            err_payload: dict[str, Any] = {"ok": False, "error": message}
+            if isinstance(exc, ForgejoScopeError):
+                err_payload["error_code"] = exc.error_code
+                err_payload["http_status"] = exc.status
+                err_payload["required_scopes"] = [
+                    _scrub_secrets(str(scope), loaded_secrets)
+                    for scope in exc.required_scopes
+                ]
+            elif (
+                args.create_remote
+                and isinstance(exc, (FileNotFoundError, ValueError))
+                and "token file" in message.lower()
+            ):
+                err_payload["error_code"] = "forgejo_token_missing"
+            print(json.dumps(err_payload, indent=2))
         else:
             print(f"repo-init error: {message}", file=sys.stderr)
         return 1

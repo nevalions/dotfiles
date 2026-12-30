@@ -29,8 +29,15 @@ PROACTIVE_PROMPT_PATH = FACTORY_DIR / "prompts/proactive.md"
 if str(FACTORY_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_DIR))
 
-from lib.controller import CEO_HARD_DENY, FactoryController  # noqa: E402
+from lib.controller import CEO_HARD_DENY, FactoryController, parse_decision_options  # noqa: E402
+from lib.hq_snapshot import build_pending_decisions  # noqa: E402
 from lib.ledger import FactoryLedger  # noqa: E402
+from lib.repo_init_alerts import (  # noqa: E402
+    REPO_INIT_ALERT_SOURCE,
+    classify_repo_init_blocker,
+    parse_repo_owner_and_name,
+    scrub_repo_init_secrets,
+)
 
 
 def _load_factory_ctl_module() -> Any:
@@ -49,6 +56,16 @@ class TestFactoryRepoInit(unittest.TestCase):
     def setUp(self) -> None:
         self.ctl_mod = _load_factory_ctl_module()
 
+    def _fake_herdr(self) -> types.SimpleNamespace:
+        self.herdr_notifications: list[dict[str, Any]] = []
+        return types.SimpleNamespace(
+            notification_show=lambda title, body=None, sound=None: (
+                self.herdr_notifications.append({"title": title, "body": body, "sound": sound})
+                or {"ok": True}
+            ),
+            set_workspace_metadata=lambda *a, **kw: {"ok": True},
+        )
+
     def test_parser_defaults_and_flags(self) -> None:
         parser = self.ctl_mod.build_parser()
         args = parser.parse_args(["repo-init", "my-app"])
@@ -58,6 +75,7 @@ class TestFactoryRepoInit(unittest.TestCase):
         self.assertIsNone(args.repo_dir)
         self.assertTrue(args.private)
         self.assertIsNone(args.token_file)
+        self.assertEqual(args.issue, "")
         self.assertEqual(args.default_branch, "main")
         self.assertFalse(args.dry_run)
         self.assertFalse(args.json)
@@ -73,6 +91,8 @@ class TestFactoryRepoInit(unittest.TestCase):
                 "--no-private",
                 "--token-file",
                 "/tmp/tok",
+                "--issue",
+                "nf-2zx",
                 "--default-branch",
                 "trunk",
                 "--dry-run",
@@ -83,6 +103,7 @@ class TestFactoryRepoInit(unittest.TestCase):
         self.assertEqual(args2.repo_dir, "/tmp/custom-wine-quota")
         self.assertFalse(args2.private)
         self.assertEqual(args2.token_file, "/tmp/tok")
+        self.assertEqual(args2.issue, "nf-2zx")
         self.assertEqual(args2.default_branch, "trunk")
         self.assertTrue(args2.dry_run)
         self.assertTrue(args2.json)
@@ -113,10 +134,16 @@ class TestFactoryRepoInit(unittest.TestCase):
             tmp = Path(td)
             fake_home = tmp / "home"
             fake_home.mkdir()
+            db_path = tmp / "state.db"
             target_dir = tmp / "standalone-demo"
             buf = io.StringIO()
             with (
                 mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(
+                    self.ctl_mod,
+                    "_make_herdr_client",
+                    side_effect=AssertionError("herdr must not be called in dry-run"),
+                ),
                 mock.patch.object(
                     self.ctl_mod,
                     "_load_honcho_mcp_module",
@@ -126,6 +153,8 @@ class TestFactoryRepoInit(unittest.TestCase):
             ):
                 rc = self.ctl_mod.main(
                     [
+                        "--db",
+                        str(db_path),
                         "repo-init",
                         "standalone-demo",
                         "--repo-dir",
@@ -136,6 +165,7 @@ class TestFactoryRepoInit(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertFalse(target_dir.exists())
+            self.assertFalse(db_path.exists())
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["ok"])
             self.assertTrue(payload["dry_run"])
@@ -150,7 +180,9 @@ class TestFactoryRepoInit(unittest.TestCase):
 
     def test_happy_path_runs_all_stages_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo_dir = Path(td) / "wine-quota"
+            tmp = Path(td)
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "wine-quota"
             repo_dir.mkdir()
             calls: list[tuple[list[str], dict[str, Any]]] = []
             honcho_calls: list[str] = []
@@ -187,10 +219,13 @@ class TestFactoryRepoInit(unittest.TestCase):
             with (
                 mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=self._fake_herdr()),
                 contextlib.redirect_stdout(buf),
             ):
                 rc = self.ctl_mod.main(
                     [
+                        "--db",
+                        str(db_path),
                         "repo-init",
                         "wine-quota",
                         "--repo-dir",
@@ -224,7 +259,9 @@ class TestFactoryRepoInit(unittest.TestCase):
 
     def test_existing_repo_does_not_commit_unrelated_dirty_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo_dir = Path(td) / "existing-repo"
+            tmp = Path(td)
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "existing-repo"
             repo_dir.mkdir()
             (repo_dir / ".gitignore").write_text(".dolt/\n", encoding="utf-8")
             (repo_dir / "CLAUDE.md").write_text("# CLAUDE\n", encoding="utf-8")
@@ -248,10 +285,11 @@ class TestFactoryRepoInit(unittest.TestCase):
             with (
                 mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=self._fake_herdr()),
                 contextlib.redirect_stdout(buf),
             ):
                 rc = self.ctl_mod.main(
-                    ["repo-init", "existing-repo", "--repo-dir", str(repo_dir), "--json"]
+                    ["--db", str(db_path), "repo-init", "existing-repo", "--repo-dir", str(repo_dir), "--json"]
                 )
 
             self.assertEqual(rc, 0)
@@ -266,48 +304,306 @@ class TestFactoryRepoInit(unittest.TestCase):
         secret = "tok-never-leak-55555"
         calls: list[list[str]] = []
 
-        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            calls.append(list(cmd))
-            return subprocess.CompletedProcess(
-                cmd,
-                1,
-                stdout=json.dumps(
-                    {
-                        "ok": False,
-                        "error": (
-                            "Forgejo POST https://git.butakov.su/api/v1/user/repos failed "
-                            "(HTTP 403): token lacks required scope(s): [write:user]; "
-                            "remediation: ~/.config/forgejo/token-repo-admin or --token-file"
-                        ),
-                    }
-                ),
-                stderr="",
-            )
-
-        buf = io.StringIO()
         with tempfile.TemporaryDirectory() as td:
-            repo_dir = Path(td) / "wine-quota"
+            tmp = Path(td)
+            db_path = tmp / "state.db"
+            tok_file = tmp / "token-repo-admin"
+            tok_file.write_text(secret + "\n", encoding="utf-8")
+            repo_dir = tmp / "wine-quota"
+
+            def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error_code": "forgejo_scope_error",
+                            "http_status": 403,
+                            "required_scopes": ["write:user"],
+                            "error": (
+                                "Forgejo POST https://user:" + secret + "@git.butakov.su/api/v1/user/repos failed "
+                                "(HTTP 403): token lacks required scope(s): [write:user]; "
+                                f"Authorization: token {secret}; access_token={secret}; "
+                                "remediation: ~/.config/forgejo/token-repo-admin or --token-file"
+                            ),
+                        }
+                    ),
+                    stderr="",
+                )
+
+            buf1 = io.StringIO()
+            buf2 = io.StringIO()
+            fake_herdr = self._fake_herdr()
             with (
                 mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
                 mock.patch.object(
                     self.ctl_mod,
                     "_load_honcho_mcp_module",
                     side_effect=AssertionError("honcho must not run after repo-init 403"),
                 ),
-                contextlib.redirect_stdout(buf),
             ):
-                rc = self.ctl_mod.main(
-                    ["repo-init", "wine-quota", "--repo-dir", str(repo_dir), "--json"]
+                with contextlib.redirect_stdout(buf1):
+                    rc1 = self.ctl_mod.main(
+                        [
+                            "--db",
+                            str(db_path),
+                            "repo-init",
+                            "wine-quota",
+                            "--repo-dir",
+                            str(repo_dir),
+                            "--token-file",
+                            str(tok_file),
+                            "--issue",
+                            "nf-2zx",
+                            "--json",
+                        ]
+                    )
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = self.ctl_mod.main(
+                        [
+                            "--db",
+                            str(db_path),
+                            "repo-init",
+                            "wine-quota",
+                            "--repo-dir",
+                            str(repo_dir),
+                            "--token-file",
+                            str(tok_file),
+                            "--issue",
+                            "nf-2zx",
+                            "--json",
+                        ]
+                    )
+
+            self.assertEqual(rc1, 1)
+            self.assertEqual(rc2, 1)
+            out1 = buf1.getvalue()
+            out2 = buf2.getvalue()
+            self.assertNotIn(secret, out1)
+            self.assertNotIn(secret, out2)
+            payload1 = json.loads(out1)
+            payload2 = json.loads(out2)
+            self.assertFalse(payload1["ok"])
+            self.assertEqual(payload1["stage"], "repo_init")
+            self.assertIn("write:user", payload1["error"])
+            self.assertIn("~/.config/forgejo/token-repo-admin", payload1["error"])
+            self.assertIn("--token-file", payload1["error"])
+            self.assertEqual(len(calls), 2)
+
+            self.assertEqual(payload1["alert"]["source"], REPO_INIT_ALERT_SOURCE)
+            self.assertEqual(payload1["alert"]["dedupe_key"], "repo-init:nevalions/wine-quota")
+            self.assertTrue(payload1["alert"]["created"])
+            self.assertFalse(payload2["alert"]["created"])
+            self.assertEqual(payload1["alert"]["alert_id"], payload2["alert"]["alert_id"])
+            self.assertEqual(payload1["alert"]["repo_url"], "https://git.butakov.su/nevalions/wine-quota")
+
+            ledger = FactoryLedger(db_path=db_path)
+            open_alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(open_alerts), 1)
+            alert = open_alerts[0]
+            self.assertEqual(alert.source, REPO_INIT_ALERT_SOURCE)
+            self.assertEqual(alert.dedupe_key, "repo-init:nevalions/wine-quota")
+            self.assertEqual(alert.issue_id, "nf-2zx")
+            self.assertEqual(alert.repo, "wine-quota")
+            self.assertNotIn(secret, alert.body or "")
+            self.assertNotIn(secret, alert.title)
+            self.assertIn("https://git.butakov.su/nevalions/wine-quota", alert.body or "")
+            self.assertIn("https://git.butakov.su/repo/create", alert.body or "")
+            self.assertIn("~/.config/forgejo/token-repo-admin", alert.body or "")
+            self.assertIn("write:user", alert.body or "")
+            self.assertGreaterEqual(len(parse_decision_options(alert.body)), 2)
+
+            decisions = build_pending_decisions(
+                alerts=open_alerts,
+                lanes=[],
+                decision_readiness_fn=lambda **_kw: {"action": "route_to_proactive"},
+            )
+            self.assertEqual(len(decisions), 1)
+            self.assertEqual(decisions[0]["kind"], "alert")
+            self.assertEqual(decisions[0]["source"], REPO_INIT_ALERT_SOURCE)
+            self.assertEqual(decisions[0]["target_agent"], "ceo")
+            self.assertEqual(decisions[0]["recommended_key"], "1")
+            self.assertGreaterEqual(len(decisions[0]["options"]), 2)
+
+            for notif in self.herdr_notifications:
+                self.assertNotIn(secret, notif["title"])
+                self.assertNotIn(secret, notif["body"] or "")
+
+    def test_repo_init_org_403_and_missing_remote_and_auto_resolve(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_path = tmp / "state.db"
+            repo_dir = tmp / "org-app"
+            repo_dir.mkdir()
+            fake_herdr = self._fake_herdr()
+
+            def fail_org_403(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error": (
+                                "Forgejo POST https://git.butakov.su/api/v1/orgs/myorg/repos failed "
+                                "(pre-flight scope check): token lacks required scope(s): [write:organization]"
+                            ),
+                        }
+                    ),
+                    stderr="",
                 )
 
-        self.assertEqual(rc, 1)
-        out = buf.getvalue()
-        self.assertNotIn(secret, out)
-        payload = json.loads(out)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["stage"], "repo_init")
-        self.assertIn("write:user", payload["error"])
-        self.assertEqual(len(calls), 1)
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fail_org_403),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = self.ctl_mod.main(
+                    ["--db", str(db_path), "repo-init", "org-app", "--owner", "myorg", "--repo-dir", str(repo_dir)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("repo-init alert [repo_init_blocked]:", stderr_buf.getvalue())
+
+            ledger = FactoryLedger(db_path=db_path)
+            alerts = ledger.list_alerts(open_only=True)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0].dedupe_key, "repo-init:myorg/org-app")
+            self.assertIn("write:organization", alerts[0].body or "")
+
+            def fail_missing_token(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    stdout=json.dumps(
+                        {
+                            "ok": False,
+                            "error_code": "forgejo_token_missing",
+                            "error": "Forgejo token file not found: checked ~/.config/forgejo/token-repo-admin",
+                        }
+                    ),
+                    stderr="",
+                )
+
+            buf_tok = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fail_missing_token),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                contextlib.redirect_stdout(buf_tok),
+            ):
+                rc_tok = self.ctl_mod.main(
+                    ["--db", str(db_path), "repo-init", "org-app", "--owner", "myorg", "--repo-dir", str(repo_dir), "--json"]
+                )
+            self.assertEqual(rc_tok, 1)
+            tok_payload = json.loads(buf_tok.getvalue())
+            self.assertFalse(tok_payload["alert"]["created"])
+            self.assertEqual(tok_payload["alert"]["reason_code"], "missing_remote_repo")
+
+            def ok_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd and cmd[0] == sys.executable:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"dry_run": false}', stderr="")
+                if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="abc\n", stderr="")
+                if cmd[:3] == ["git", "diff", "--cached"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            fake_honcho = types.SimpleNamespace(
+                provision_peer=lambda peer: {"peer_id": peer, "workspace_id": "ws", "card_count": 0}
+            )
+            buf_ok = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=ok_run),
+                mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
+                mock.patch.object(self.ctl_mod, "_make_herdr_client", return_value=fake_herdr),
+                contextlib.redirect_stdout(buf_ok),
+            ):
+                rc_ok = self.ctl_mod.main(
+                    ["--db", str(db_path), "repo-init", "org-app", "--owner", "myorg", "--repo-dir", str(repo_dir), "--json"]
+                )
+            self.assertEqual(rc_ok, 0)
+            ok_payload = json.loads(buf_ok.getvalue())
+            self.assertEqual(ok_payload["resolved_alerts"], 1)
+            self.assertEqual(ledger.list_alerts(open_only=True), [])
+            all_alerts = ledger.list_alerts(open_only=False)
+            self.assertEqual(all_alerts[0].status, "resolved")
+            self.assertEqual(all_alerts[0].resolved_by, "repo_init_ok")
+
+    def test_git_push_and_bd_dolt_push_missing_remote_emit_deduped_alert(self) -> None:
+        secret = "tok-push-secret-99999"
+        for failing_stage, err_text in (
+            ("git_push", f"fatal: repository 'https://u:{secret}@git.butakov.su/nevalions/push-demo.git/' not found"),
+            ("bd_dolt_push", f"fatal: 'origin' does not appear to be a git repository Authorization: Bearer {secret}"),
+        ):
+            with self.subTest(stage=failing_stage), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                db_path = tmp / "state.db"
+                repo_dir = tmp / "push-demo"
+                repo_dir.mkdir()
+
+                def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                    if cmd and cmd[0] == sys.executable:
+                        return subprocess.CompletedProcess(cmd, 0, stdout='{"dry_run": false}', stderr="")
+                    if cmd[:3] == ["git", "rev-parse", "--verify"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="abc\n", stderr="")
+                    if cmd[:3] == ["git", "diff", "--cached"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    if cmd[:2] == ["git", "push"] and failing_stage == "git_push":
+                        return subprocess.CompletedProcess(cmd, 128, stdout="", stderr=err_text)
+                    if cmd[:3] == ["bd", "dolt", "push"] and failing_stage == "bd_dolt_push":
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=err_text)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                fake_honcho = types.SimpleNamespace(
+                    provision_peer=lambda peer: {"peer_id": peer, "workspace_id": "ws", "card_count": 0}
+                )
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(self.ctl_mod.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(self.ctl_mod, "_load_honcho_mcp_module", return_value=fake_honcho),
+                    mock.patch.object(
+                        self.ctl_mod,
+                        "_make_herdr_client",
+                        side_effect=RuntimeError("herdr unavailable"),
+                    ),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    rc = self.ctl_mod.main(
+                        ["--db", str(db_path), "repo-init", "push-demo", "--repo-dir", str(repo_dir), "--json"]
+                    )
+                self.assertEqual(rc, 1)
+                out = buf.getvalue()
+                self.assertNotIn(secret, out)
+                payload = json.loads(out)
+                self.assertEqual(payload["stage"], failing_stage)
+                self.assertEqual(payload["alert"]["source"], REPO_INIT_ALERT_SOURCE)
+                self.assertEqual(payload["alert"]["dedupe_key"], "repo-init:nevalions/push-demo")
+                self.assertEqual(payload["alert"]["reason_code"], "missing_remote_repo")
+                ledger = FactoryLedger(db_path=db_path)
+                open_alerts = ledger.list_alerts(open_only=True)
+                self.assertEqual(len(open_alerts), 1)
+                self.assertNotIn(secret, open_alerts[0].body or "")
+
+    def test_repo_init_alert_helpers(self) -> None:
+        self.assertEqual(parse_repo_owner_and_name("wine-quota"), ("nevalions", "wine-quota"))
+        self.assertEqual(parse_repo_owner_and_name("org/wine-quota"), ("org", "wine-quota"))
+        self.assertIsNone(parse_repo_owner_and_name("../bad"))
+        self.assertIsNone(parse_repo_owner_and_name("a/b/c"))
+        self.assertIsNone(parse_repo_owner_and_name(""))
+        scrubbed = scrub_repo_init_secrets(
+            "api_key=sec1 forgejo_token: sec2 ~/.config/forgejo/token-repo-admin --token-file /tmp/t",
+            ("sec1",),
+        )
+        self.assertNotIn("sec1", scrubbed)
+        self.assertNotIn("sec2", scrubbed)
+        self.assertIn("~/.config/forgejo/token-repo-admin", scrubbed)
+        self.assertIn("--token-file", scrubbed)
+        self.assertIsNone(classify_repo_init_blocker(stage="validate", error="Invalid slug"))
+        self.assertIsNone(classify_repo_init_blocker(stage="honcho_provision", error="403 unauthorized"))
+        self.assertIsNone(classify_repo_init_blocker(stage="git_commit", error="nothing to commit"))
 
     def test_remote_on_node_forwarding_uses_long_timeout(self) -> None:
         captured: dict[str, Any] = {}
@@ -377,8 +673,14 @@ class TestFactoryRepoInit(unittest.TestCase):
                     for hard_rule in CEO_HARD_DENY:
                         self.assertIn(hard_rule, deny)
 
-        self.assertIn("repo-init", CEO_PROMPT_PATH.read_text(encoding="utf-8"))
-        self.assertIn("repo-init", PROACTIVE_PROMPT_PATH.read_text(encoding="utf-8"))
+        ceo_text = CEO_PROMPT_PATH.read_text(encoding="utf-8")
+        proactive_text = PROACTIVE_PROMPT_PATH.read_text(encoding="utf-8")
+        for text in (ceo_text, proactive_text):
+            self.assertIn("repo-init", text)
+            self.assertIn("repo_init_blocked", text)
+            self.assertIn("repo-init:<owner>/<name>", text)
+            self.assertIn("Thinker", text)
+            self.assertIn("Niche Finder", text)
 
 
 if __name__ == "__main__":

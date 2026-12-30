@@ -3628,6 +3628,7 @@ class FactoryLedger:
                 "git_freshness_fallback",
                 "dispatcher_dead_letter",
                 "dispatcher_human_decision",
+                "repo_init_blocked",
             )
             if source in dedupe_first_sources and eff_dedupe:
                 existing = conn.execute(
@@ -3636,7 +3637,7 @@ class FactoryLedger:
                 ).fetchone()
             elif lane_id is not None and source not in dedupe_first_sources:
                 existing = conn.execute(
-                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source NOT IN ('wiki_queue_failed', 'git_freshness_fallback', 'dispatcher_dead_letter', 'dispatcher_human_decision') ORDER BY created_at ASC, alert_id ASC LIMIT 1",
+                    "SELECT * FROM alerts WHERE status = 'open' AND lane_id = ? AND source NOT IN ('wiki_queue_failed', 'git_freshness_fallback', 'dispatcher_dead_letter', 'dispatcher_human_decision', 'repo_init_blocked') ORDER BY created_at ASC, alert_id ASC LIMIT 1",
                     (lane_id,),
                 ).fetchone()
             elif eff_dedupe:

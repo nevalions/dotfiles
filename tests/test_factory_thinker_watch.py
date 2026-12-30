@@ -23,9 +23,10 @@ if str(FACTORY_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_DIR))
 
 from lib.beads import BeadIssue
-from lib.controller import FactoryController
+from lib.controller import FactoryController, parse_decision_options
 from lib.fleet import RemoteHostSnapshot
 from lib.herdr_client import HerdrClient
+from lib.hq_snapshot import build_pending_decisions
 from lib.jev_questions import (
     DEFAULT_ACTIVE_GATES,
     FactoryJevRouter,
@@ -3158,6 +3159,121 @@ class TestAsyncSlowWatchersAndObservability(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(len(captured_payloads), 1)
         self.assertEqual(captured_payloads[0]["lease_seconds"], 1080)
+
+    def test_bead_action_opens_deduped_repo_init_blocked_alert_and_auto_resolves(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home_dir = Path(td)
+            code_dir = home_dir / "code"
+            no_beads = code_dir / "missing-beads-app"
+            (no_beads / ".git").mkdir(parents=True)
+            redir_repo = code_dir / "redir-app"
+            (redir_repo / ".beads").mkdir(parents=True)
+            (redir_repo / ".beads" / "redirect").write_text("/elsewhere\n", encoding="utf-8")
+            wt_repo = code_dir / "wt-app"
+            wt_repo.mkdir(parents=True)
+            (wt_repo / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+            (wt_repo / ".beads").mkdir(parents=True)
+
+            progress_calls: dict[str, dict] = {}
+            manual_override_actions = {"a-manual"}
+            batches: list[list[dict]] = [
+                [
+                    {"id": "a-uncloned", "thought_id": "t1", "repo": "nevalions/wine-quota", "title": "Build wine quota"},
+                    {"id": "a-nobeards", "thought_id": "t2", "repo": "org/missing-beads-app", "title": "Init beads"},
+                    {"id": "a-missing", "thought_id": "t3", "repo": "", "title": "No repo"},
+                    {"id": "a-trav", "thought_id": "t4", "repo": "../escape", "title": "Bad traversal"},
+                    {"id": "a-redir", "thought_id": "t5", "repo": "nevalions/redir-app", "title": "Redirected"},
+                    {"id": "a-wt", "thought_id": "t6", "repo": "nevalions/wt-app", "title": "Worktree"},
+                    {"id": "a-manual", "thought_id": "t7", "repo": "nevalions/manual-only", "title": "Manual"},
+                ],
+                [
+                    {"id": "a-uncloned-2", "thought_id": "t1", "repo": "nevalions/wine-quota", "title": "Retry wine quota"},
+                ],
+                [
+                    {"id": "a-ready", "thought_id": "t1", "repo": "nevalions/wine-quota", "title": "Now ready"},
+                ],
+            ]
+            batch_idx = [0]
+
+            def transport(method, url, headers, body, timeout):
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                if url.endswith("/api/factory/claim"):
+                    idx = batch_idx[0]
+                    batch_idx[0] += 1
+                    return {"organize_batch": [], "analyze_batch": [], "bead_actions": batches[idx]}
+                if url.endswith("/complete"):
+                    for aid in manual_override_actions:
+                        if f"/{aid}/" in url:
+                            return {"ok": True, "manual_override": True}
+                    return {"ok": True}
+                if url.endswith("/progress"):
+                    aid = url.split("/")[-2]
+                    progress_calls[aid] = payload
+                    return {"ok": True}
+                return {"ok": True}
+
+            def fake_discover():
+                ready = code_dir / "wine-quota"
+                if (ready / ".beads").is_dir():
+                    return [ready]
+                return []
+
+            watcher = ThinkerWatcher(
+                self.ledger,
+                api_client=ThinkerApiClient("https://thinker.butakov.su", "tok", transport=transport),
+                discover_repos_fn=fake_discover,
+                file_bead_fn=lambda repo_path, *_a, **_kw: {"ok": True, "issue_id": "wq-1"},
+                home_dir=home_dir,
+            )
+            cfg = ThinkerWatchConfig(enabled=True, catalog_sync_interval_s=0.0)
+
+            res1 = watcher.tick(cfg_override=cfg, force=True)
+            by_id1 = {r["action_id"]: r for r in res1["bead_actions"]}
+            self.assertIn("alert_id", by_id1["a-uncloned"])
+            self.assertIn("alert_id", by_id1["a-nobeards"])
+            self.assertNotIn("alert_id", by_id1["a-missing"])
+            self.assertNotIn("alert_id", by_id1["a-trav"])
+            self.assertNotIn("alert_id", by_id1["a-redir"])
+            self.assertNotIn("alert_id", by_id1["a-wt"])
+            self.assertNotIn("alert_id", by_id1["a-manual"])
+            self.assertEqual(
+                progress_calls["a-uncloned"]["detail"],
+                {"reason_code": "repo_not_cloned", "repo": "nevalions/wine-quota"},
+            )
+
+            open_alerts = self.ledger.list_alerts(open_only=True)
+            self.assertEqual(len(open_alerts), 2)
+            by_dedupe = {a.dedupe_key: a for a in open_alerts}
+            self.assertIn("repo-init:nevalions/wine-quota", by_dedupe)
+            self.assertIn("repo-init:org/missing-beads-app", by_dedupe)
+            wq_alert = by_dedupe["repo-init:nevalions/wine-quota"]
+            self.assertEqual(wq_alert.source, "repo_init_blocked")
+            self.assertIn("https://git.butakov.su/nevalions/wine-quota", wq_alert.body or "")
+            self.assertIn("https://git.butakov.su/repo/create", wq_alert.body or "")
+            self.assertGreaterEqual(len(parse_decision_options(wq_alert.body)), 2)
+
+            decisions = build_pending_decisions(alerts=open_alerts, lanes=[])
+            self.assertEqual(len(decisions), 2)
+            self.assertTrue(all(d["source"] == "repo_init_blocked" for d in decisions))
+            self.assertTrue(all(d["target_agent"] == "ceo" for d in decisions))
+            self.assertTrue(all(d["recommended_key"] == "1" for d in decisions))
+
+            res2 = watcher.tick(cfg_override=cfg, force=True)
+            by_id2 = {r["action_id"]: r for r in res2["bead_actions"]}
+            self.assertEqual(by_id2["a-uncloned-2"]["alert_id"], wq_alert.alert_id)
+            self.assertEqual(len(self.ledger.list_alerts(open_only=True)), 2)
+
+            ready_repo = code_dir / "wine-quota"
+            (ready_repo / ".beads").mkdir(parents=True)
+            (ready_repo / ".git").mkdir(parents=True)
+            res3 = watcher.tick(cfg_override=cfg, force=True)
+            self.assertTrue(res3["bead_actions"][0]["ok"])
+
+            remaining = {a.dedupe_key for a in self.ledger.list_alerts(open_only=True)}
+            self.assertEqual(remaining, {"repo-init:org/missing-beads-app"})
+            all_alerts = {a.alert_id: a for a in self.ledger.list_alerts(open_only=False)}
+            self.assertEqual(all_alerts[wq_alert.alert_id].status, "resolved")
+            self.assertEqual(all_alerts[wq_alert.alert_id].resolved_by, "thinker_repo_ready")
 
 
 if __name__ == "__main__":

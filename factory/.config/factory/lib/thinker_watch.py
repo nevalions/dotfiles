@@ -46,6 +46,12 @@ from .jev_questions import (
 )
 from .ledger import FactoryLedger
 from .llm_router import FlashRouter, load_flash_providers_from_config, request_json_with_socks_fallback
+from .repo_init_alerts import (
+    REPO_INIT_ALERT_SOURCE,
+    build_repo_init_blocked_alert,
+    parse_repo_owner_and_name,
+    repo_init_dedupe_key,
+)
 from .telemetry import parse_agy_stream_json
 from .wiki_hub import resolve_wiki_dir
 
@@ -3317,6 +3323,38 @@ class ThinkerWatcher:
             }
             if sync_meta:
                 item_meta["progress_sync"] = sync_meta
+            alert_id = ""
+            if not manual_override and code in ("repo_not_cloned", "repo_missing_beads"):
+                parsed_repo = parse_repo_owner_and_name(repo_name)
+                if parsed_repo is not None:
+                    alert_owner, alert_name = parsed_repo
+                    base_home = Path(self._home_dir).expanduser() if self._home_dir is not None else Path.home()
+                    target_repo_dir = str(base_home / "code" / alert_name)
+                    alert_payload = build_repo_init_blocked_alert(
+                        owner=alert_owner,
+                        name=alert_name,
+                        reason_code=code,
+                        error=err,
+                        repo_dir=target_repo_dir,
+                        action_id=action_id,
+                        thought_id=thought_id,
+                        handoff_title=title,
+                    )
+                    try:
+                        alert, _created = self.ledger.open_alert(
+                            alert_payload["title"],
+                            body=alert_payload["body"],
+                            source=REPO_INIT_ALERT_SOURCE,
+                            sound=alert_payload["sound"],
+                            repo=alert_name,
+                            repo_path=target_repo_dir,
+                            dedupe_key=alert_payload["dedupe_key"],
+                            now=now,
+                        )
+                        alert_id = alert.alert_id
+                        item_meta["alert_id"] = alert_id
+                    except Exception:
+                        pass
             self.ledger.upsert_thinker_watch_item(
                 item_key,
                 item_type="bead_action",
@@ -3330,7 +3368,7 @@ class ThinkerWatcher:
                 now=now,
                 meta=item_meta,
             )
-            return {
+            failed_result: dict[str, Any] = {
                 "action_id": action_id,
                 "ok": False,
                 "error": err,
@@ -3339,6 +3377,22 @@ class ThinkerWatcher:
                 "repo": repo_name,
                 "manual_override": manual_override,
             }
+            if alert_id:
+                failed_result["alert_id"] = alert_id
+            return failed_result
+
+        parsed_ready_repo = parse_repo_owner_and_name(repo_name)
+        if parsed_ready_repo is not None:
+            ready_owner, ready_name = parsed_ready_repo
+            try:
+                self.ledger.resolve_alerts(
+                    dedupe_key=repo_init_dedupe_key(ready_owner, ready_name),
+                    source=REPO_INIT_ALERT_SOURCE,
+                    resolved_by="thinker_repo_ready",
+                    now=now,
+                )
+            except Exception:
+                pass
 
         labels: tuple[str, ...] = ("thinker", cfg.auto_spawn_label) if mode == "auto_factory" else ("thinker",)
         self.ledger.upsert_thinker_watch_item(
