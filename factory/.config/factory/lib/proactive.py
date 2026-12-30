@@ -11,6 +11,7 @@ import re
 import subprocess
 import time
 from typing import Any, Callable, Collection, Mapping, Sequence
+import uuid
 
 from .beads import (
     BeadIssue,
@@ -5916,8 +5917,21 @@ def execute_proactive_plan(
             prop_dict["recommended_subagent_model"] = rec_model
             prop_dict["subagent_tier_reason"] = rec_reason
             enriched_proposals.append(prop_dict)
+        digest_id = f"digest-{uuid.uuid4().hex[:12]}"
+        item_keys = [prop.dedupe_key() for prop in plan.proposals] + [
+            str(
+                alert.get("dedupe_key")
+                or alert.get("triage_issue_id")
+                or alert.get("raw_release_id")
+                or alert.get("release_id")
+                or ""
+            )
+            for alert in plan.release_alerts
+        ]
+        item_keys = [k for k in item_keys if k]
         digest = {
             "event": "PROACTIVE_DIGEST",
+            "digest_id": digest_id,
             "execution_mode": plan.execution_mode,
             "online_workers": list(plan.online_workers),
             "host_capable": plan.host_capable,
@@ -5934,6 +5948,18 @@ def execute_proactive_plan(
         queued = False
         notify_target = ""
         if not dry_run and notify_agent_fn is not None:
+            if ledger is not None:
+                ledger.record_event(
+                    kind="proactive_digest_dispatched",
+                    lane_id="",
+                    payload={
+                        "digest_id": digest_id,
+                        "boot_id": _read_boot_id(),
+                        "item_keys": item_keys,
+                        "count": len(item_keys),
+                        "dispatched_at": ref_now,
+                    },
+                )
             try:
                 raw_notify = notify_agent_fn(f"PROACTIVE_DIGEST {json.dumps(digest, ensure_ascii=False, sort_keys=True)}")
                 if isinstance(raw_notify, Mapping):
@@ -6079,4 +6105,83 @@ def execute_proactive_plan(
         "proposed": proposed,
         "release_alerts": list(plan.release_alerts),
         "errors": errors,
+    }
+
+
+def _read_boot_id() -> str:
+    try:
+        raw = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        if raw:
+            return raw
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("btime "):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].strip():
+                    return f"btime-{parts[1].strip()}"
+    except OSError:
+        pass
+    return ""
+
+
+def reconcile_interrupted_proactive_digests(
+    ledger: FactoryLedger,
+    *,
+    current_boot_id: str | None = None,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Identify and abort in-flight proactive digests from prior boots."""
+    cur_boot_id = str(current_boot_id or "").strip() or _read_boot_id()
+    ts = float(now if now is not None else time.time())
+    if not cur_boot_id:
+        return {
+            "current_boot_id": "",
+            "interrupted_digests": [],
+            "aborted_count": 0,
+            "dry_run": dry_run,
+        }
+    dispatched_events = ledger.list_events(kind="proactive_digest_dispatched")
+    completed_events = ledger.list_events(kind="proactive_digest_completed")
+    aborted_events = ledger.list_events(kind="proactive_digest_aborted")
+    settled_ids: set[str] = set()
+    for ev in completed_events:
+        did = str((ev.payload or {}).get("digest_id") or "").strip()
+        if did:
+            settled_ids.add(did)
+    for ev in aborted_events:
+        did = str((ev.payload or {}).get("digest_id") or "").strip()
+        if did:
+            settled_ids.add(did)
+    interrupted: list[dict[str, Any]] = []
+    for ev in dispatched_events:
+        payload = ev.payload or {}
+        did = str(payload.get("digest_id") or "").strip()
+        origin_boot_id = str(payload.get("boot_id") or "").strip()
+        if not did or did in settled_ids or not origin_boot_id or origin_boot_id == cur_boot_id:
+            continue
+        settled_ids.add(did)
+        raw_keys = payload.get("item_keys")
+        item_keys = [str(k) for k in raw_keys if k] if isinstance(raw_keys, list) else []
+        entry: dict[str, Any] = {
+            "digest_id": did,
+            "origin_boot_id": origin_boot_id,
+            "recovered_on_boot_id": cur_boot_id,
+            "item_keys": item_keys,
+            "aborted_at": ts,
+        }
+        interrupted.append(entry)
+        if not dry_run:
+            ledger.record_event(
+                kind="proactive_digest_aborted",
+                lane_id="",
+                payload=entry,
+            )
+    return {
+        "current_boot_id": cur_boot_id,
+        "interrupted_digests": interrupted,
+        "aborted_count": len(interrupted),
+        "dry_run": dry_run,
     }

@@ -3349,6 +3349,7 @@ def _ensure_factory_systemd_units(
     unit_dir = home / ".config" / "systemd" / "user"
     candidates = ["factory-watch.service"]
     if role == "master":
+        candidates.append("factory-hq-space.service")
         candidates.append("factory-schedules.timer")
         candidates.append("factory-portfolio-sync.timer")
         env_file = home / ".config" / "factory" / ".env"

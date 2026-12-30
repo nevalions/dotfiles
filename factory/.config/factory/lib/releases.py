@@ -1555,9 +1555,37 @@ def verify_stage_rollout(
     return RolloutCheckResult(state="ready", detail="; ".join(ready_notes) or "rollout verified")
 
 
-def _pid_alive(pid: int | None) -> bool:
-    if not pid or pid <= 0:
+def read_boot_id() -> str:
+    """Return a stable identifier for the current OS boot, never raising."""
+    try:
+        raw = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        if raw:
+            return raw
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("btime "):
+                val = line.split(None, 1)[1].strip()
+                if val:
+                    return f"btime:{val}"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _pid_alive(
+    pid: int | None,
+    *,
+    boot_id: str | None = None,
+    current_boot_id: str | None = None,
+) -> bool:
+    if pid is None or pid <= 0:
         return False
+    if boot_id:
+        cur = current_boot_id if current_boot_id is not None else read_boot_id()
+        if cur and boot_id != cur:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -1854,10 +1882,15 @@ class ReleaseWatcher:
         return None
 
     def _has_other_running_deploy(self, exclude_release_id: str) -> bool:
+        cur_boot = read_boot_id()
         for other in self.ledger.list_releases(active_only=True):
             if other.release_id == exclude_release_id:
                 continue
-            if other.status == "deploying" and _pid_alive(other.deploy_pid):
+            if other.status == "deploying" and _pid_alive(
+                other.deploy_pid,
+                boot_id=other.deploy_boot_id,
+                current_boot_id=cur_boot,
+            ):
                 return True
         return False
 
@@ -1922,6 +1955,7 @@ class ReleaseWatcher:
                 status="deploying",
                 deploy_mode=next_deploy_mode,
                 deploy_pid=None,
+                deploy_boot_id=None,
                 deploy_log_path=str(log_path),
                 previous_pins=prev_pins,
                 rollback_cmd=rollback_cmd,
@@ -1970,6 +2004,7 @@ class ReleaseWatcher:
                     status="deploying",
                     deploy_mode=next_deploy_mode,
                     deploy_pid=None,
+                    deploy_boot_id=None,
                     deploy_log_path=str(log_path),
                     previous_pins=prev_pins,
                     rollback_cmd=rollback_cmd,
@@ -1995,6 +2030,7 @@ class ReleaseWatcher:
             status="deploying",
             deploy_mode=next_deploy_mode,
             deploy_pid=pid,
+            deploy_boot_id=read_boot_id() if pid is not None else None,
             deploy_log_path=str(log_path),
             previous_pins=prev_pins,
             rollback_cmd=rollback_cmd,
@@ -2036,6 +2072,7 @@ class ReleaseWatcher:
                 status="deploy_failed",
                 deploy_mode="auto_factory",
                 deploy_pid=None,
+                deploy_boot_id=None,
                 error_summary=summary,
             )
             return self._notify_once(
@@ -2939,6 +2976,7 @@ class ReleaseWatcher:
                         rel.release_id,
                         status="deploy_failed",
                         deploy_pid=None,
+                        deploy_boot_id=None,
                         error_summary=summary,
                     )
                     return self._notify_once(
@@ -2969,6 +3007,7 @@ class ReleaseWatcher:
                     rel = self.ledger.update_release(
                         rel.release_id,
                         deploy_pid=pid,
+                        deploy_boot_id=read_boot_id(),
                         deploy_log_path=str(log_path),
                         rollout_detail=f"Running bump-image.sh for {overlay} ({stage_tag})",
                     )
@@ -2986,7 +3025,14 @@ class ReleaseWatcher:
                     )
                     return rel
 
-        if exit_code is None and _pid_alive(rel.deploy_pid):
+        cur_boot = read_boot_id()
+        stale_boot_pid = bool(rel.deploy_boot_id and cur_boot and rel.deploy_boot_id != cur_boot)
+
+        if exit_code is None and not stale_boot_pid and _pid_alive(
+            rel.deploy_pid,
+            boot_id=rel.deploy_boot_id,
+            current_boot_id=cur_boot,
+        ):
             d_elapsed = self._stage_elapsed_seconds(
                 rel, ("release_deploy_started", "release_stage_entered", "release_recheck")
             )
@@ -3002,6 +3048,7 @@ class ReleaseWatcher:
                     rel.release_id,
                     status="deploy_failed",
                     deploy_pid=None,
+                    deploy_boot_id=None,
                     error_summary=summary,
                 )
                 return self._notify_once(
@@ -3014,17 +3061,28 @@ class ReleaseWatcher:
             return rel
 
         if exit_code is None and (not log_path or not log_path.is_file() or log_path.stat().st_size == 0):
-            summary = f"bump-image.sh terminated before writing exit status or output (log: {log_path})"
+            if stale_boot_pid:
+                summary = (
+                    f"Host reboot interrupted bump-image.sh before writing exit status or output "
+                    f"(stale pid {rel.deploy_pid} from boot {rel.deploy_boot_id}, log: {log_path})"
+                )
+                notify_key = f"deploy_reboot_stale:{rel.current_stage_idx}"
+                notify_title = f"Deploy interrupted by reboot: {rel.repo_name}"
+            else:
+                summary = f"bump-image.sh terminated before writing exit status or output (log: {log_path})"
+                notify_key = f"deploy_terminated:{rel.current_stage_idx}"
+                notify_title = f"Deploy terminated: {rel.repo_name}"
             rel = self.ledger.update_release(
                 rel.release_id,
                 status="deploy_failed",
                 deploy_pid=None,
+                deploy_boot_id=None,
                 error_summary=summary,
             )
             return self._notify_once(
                 rel,
-                f"deploy_terminated:{rel.current_stage_idx}",
-                f"Deploy terminated: {rel.repo_name}",
+                notify_key,
+                notify_title,
                 summary,
                 sound="request",
             )
@@ -3048,6 +3106,7 @@ class ReleaseWatcher:
                 rel.release_id,
                 status="deploy_failed",
                 deploy_pid=None,
+                deploy_boot_id=None,
                 kube_pr_number=pr_num or rel.kube_pr_number,
                 kube_pr_url=pr_url or rel.kube_pr_url,
                 error_summary=summary,
@@ -3069,23 +3128,35 @@ class ReleaseWatcher:
                         self.ledger.update_release(
                             rel.release_id,
                             deploy_pid=None,
+                            deploy_boot_id=None,
                             rollout_detail=f"Overlay already pinned at {rel.tag}",
                         ),
                         rel.current_stage_idx + 1,
                     )
-            summary = f"bump-image.sh finished without merge SHA (log: {log_path})"
+            if stale_boot_pid and exit_code is None:
+                summary = (
+                    f"Host reboot interrupted bump-image.sh (stale pid {rel.deploy_pid} "
+                    f"from boot {rel.deploy_boot_id}; no merge SHA in log: {log_path})"
+                )
+                notify_key = f"deploy_reboot_stale:{rel.current_stage_idx}"
+                notify_title = f"Deploy interrupted by reboot: {rel.repo_name}"
+            else:
+                summary = f"bump-image.sh finished without merge SHA (log: {log_path})"
+                notify_key = f"deploy_no_sha:{rel.current_stage_idx}"
+                notify_title = f"Deploy incomplete: {rel.repo_name}"
             rel = self.ledger.update_release(
                 rel.release_id,
                 status="deploy_failed",
                 deploy_pid=None,
+                deploy_boot_id=None,
                 kube_pr_number=pr_num or rel.kube_pr_number,
                 kube_pr_url=pr_url or rel.kube_pr_url,
                 error_summary=summary,
             )
             return self._notify_once(
                 rel,
-                f"deploy_no_sha:{rel.current_stage_idx}",
-                f"Deploy incomplete: {rel.repo_name}",
+                notify_key,
+                notify_title,
                 summary,
                 sound="request",
             )
@@ -3103,6 +3174,7 @@ class ReleaseWatcher:
             rel.release_id,
             status="verifying_rollout",
             deploy_pid=None,
+            deploy_boot_id=None,
             kube_pr_number=pr_num or rel.kube_pr_number,
             kube_pr_url=pr_url or rel.kube_pr_url,
             kube_merge_sha=merge_sha,
@@ -3523,6 +3595,7 @@ class ReleaseWatcher:
             rel.release_id,
             status="deploying",
             deploy_pid=pid,
+            deploy_boot_id=read_boot_id(),
             deploy_log_path=str(out_log),
             error_summary=None,
             rollout_detail=detail,

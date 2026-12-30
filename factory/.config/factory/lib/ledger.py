@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS locks (
     acquired_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS runtime_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     lane_id TEXT,
@@ -167,6 +173,7 @@ CREATE TABLE IF NOT EXISTS releases (
     current_stage_idx INTEGER NOT NULL DEFAULT 0,
     deploy_mode TEXT NOT NULL DEFAULT 'none',
     deploy_pid INTEGER,
+    deploy_boot_id TEXT,
     deploy_log_path TEXT,
     kube_pr_number INTEGER,
     kube_pr_url TEXT,
@@ -623,6 +630,10 @@ _ALERT_MIGRATIONS: tuple[tuple[str, str], ...] = (
 _WIKI_QUEUE_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("error_kind", "TEXT NOT NULL DEFAULT ''"),
     ("next_retry_at", "REAL"),
+)
+
+_RELEASE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("deploy_boot_id", "TEXT"),
 )
 
 _DISPATCH_PIPELINE_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -1558,6 +1569,7 @@ class ReleaseRecord:
     updated_at: float
     completed_at: float | None
     machine: str = ""
+    deploy_boot_id: str | None = None
 
     @property
     def current_stage(self) -> dict[str, Any] | None:
@@ -1588,6 +1600,7 @@ class ReleaseRecord:
             "current_stage_idx": self.current_stage_idx,
             "deploy_mode": self.deploy_mode,
             "deploy_pid": self.deploy_pid,
+            "deploy_boot_id": self.deploy_boot_id,
             "deploy_log_path": self.deploy_log_path,
             "kube_pr_number": self.kube_pr_number,
             "kube_pr_url": self.kube_pr_url,
@@ -2060,6 +2073,10 @@ class FactoryLedger:
         for col_name, col_def in _WIKI_QUEUE_MIGRATIONS:
             if col_name not in wiki_cols:
                 conn.execute(f"ALTER TABLE wiki_queue ADD COLUMN {col_name} {col_def}")
+        release_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(releases)").fetchall()}
+        for col_name, col_def in _RELEASE_MIGRATIONS:
+            if col_name not in release_cols:
+                conn.execute(f"ALTER TABLE releases ADD COLUMN {col_name} {col_def}")
         dp_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(dispatch_pipelines)").fetchall()}
         for col_name, col_def in _DISPATCH_PIPELINE_MIGRATIONS:
             if col_name not in dp_cols:
@@ -2334,6 +2351,40 @@ class FactoryLedger:
         with self._connect() as conn:
             row = conn.execute("SELECT name, holder, acquired_at FROM locks WHERE name = ?", (name,)).fetchone()
         return dict(row) if row else None
+
+    def list_locks(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT name, holder, acquired_at FROM locks ORDER BY name ASC").fetchall()
+        return [
+            {
+                "name": str(row["name"]),
+                "holder": str(row["holder"]),
+                "acquired_at": float(row["acquired_at"]),
+            }
+            for row in rows
+        ]
+
+    def delete_lock(self, name: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM locks WHERE name = ?", (name,))
+            return cur.rowcount > 0
+
+    def get_runtime_meta(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM runtime_meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_runtime_meta(self, key: str, value: str, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runtime_meta (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value), ts),
+            )
 
     @staticmethod
     def _row_to_agent_task(row: sqlite3.Row) -> AgentTaskRecord:
@@ -2775,6 +2826,7 @@ class FactoryLedger:
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             completed_at=float(row["completed_at"]) if row["completed_at"] is not None else None,
+            deploy_boot_id=row["deploy_boot_id"] if "deploy_boot_id" in row.keys() else None,
         )
 
     def create_release(
@@ -2875,6 +2927,7 @@ class FactoryLedger:
             "current_stage_idx",
             "deploy_mode",
             "deploy_pid",
+            "deploy_boot_id",
             "deploy_log_path",
             "kube_pr_number",
             "kube_pr_url",

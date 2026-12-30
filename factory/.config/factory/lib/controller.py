@@ -555,6 +555,14 @@ from .osc7577 import (
     build_agy_resume_args,
     is_valid_agy_session_id,
 )
+from .boot_recovery import (
+    auto_recover_on_boot_enabled,
+    build_reboot_recovery_prompt,
+    classify_lane_for_boot_recovery,
+    detect_boot_transition,
+    is_in_boot_network_grace,
+    wait_for_network_ready,
+)
 from .proactive import (
     ProactiveConfig,
     build_routing_hints,
@@ -568,6 +576,7 @@ from .proactive import (
     load_proactive_config,
     merge_proactive_closed_issues,
     rank_workers_for_heavy_build,
+    reconcile_interrupted_proactive_digests,
     reconcile_proactive_proposals,
     reconcile_stale_alerts,
     worker_beats_local_for_heavy_build,
@@ -2311,6 +2320,7 @@ class FactoryController:
         self._git_freshness_thread: threading.Thread | None = None
         self._git_freshness_last_check: float = 0.0
         self._git_freshness_init_monotonic: float = time.monotonic()
+        self._boot_detected_mono: float | None = None
         self._git_freshness_offline_streaks: dict[str, int] = {}
         self._kube_watch_thread: threading.Thread | None = None
         self._proactive_thread: threading.Thread | None = None
@@ -2735,16 +2745,28 @@ class FactoryController:
             cleaned.setdefault("machine", machine)
         return cleaned
 
-    def _load_relayed_fleet_wake_keys(self) -> set[str]:
+    def _load_relayed_fleet_wake_keys(self, *, lookback_s: float | None = None) -> set[str]:
         epoch_events = self.ledger.list_events(kind="ceo_session_epoch")
         epoch_id = max((int(ev.id or 0) for ev in epoch_events), default=0)
-        return {
-            str(ev.payload["wake_key"])
-            for ev in self.ledger.list_events(kind="fleet_ceo_wake")
-            if int(ev.id or 0) > epoch_id
-            and isinstance(ev.payload, dict)
-            and ev.payload.get("wake_key")
-        }
+        latest_epoch_ts = max((float(ev.created_at or 0.0) for ev in epoch_events), default=0.0)
+        latest_epoch_reason = ""
+        if epoch_events:
+            latest_ev = max(epoch_events, key=lambda ev: int(ev.id or 0))
+            if isinstance(latest_ev.payload, dict):
+                latest_epoch_reason = str(latest_ev.payload.get("reason") or "")
+        window_s = float(lookback_s) if lookback_s is not None else 0.0
+        if window_s <= 0.0 and latest_epoch_reason in ("boot_recovery", "reboot", "hq_rotate"):
+            window_s = 300.0
+        cutoff_ts = (latest_epoch_ts - window_s) if (window_s > 0.0 and latest_epoch_ts > 0.0) else None
+        keys: set[str] = set()
+        for ev in self.ledger.list_events(kind="fleet_ceo_wake"):
+            if not isinstance(ev.payload, dict) or not ev.payload.get("wake_key"):
+                continue
+            ev_id = int(ev.id or 0)
+            ev_ts = float(ev.created_at or 0.0)
+            if ev_id > epoch_id or (cutoff_ts is not None and ev_ts >= cutoff_ts):
+                keys.add(str(ev.payload["wake_key"]))
+        return keys
 
     def _load_last_ceo_session_epoch_ts(self) -> float:
         epoch_events = self.ledger.list_events(kind="ceo_session_epoch")
@@ -3756,6 +3778,15 @@ class FactoryController:
         title = cls._pane_title(pane)
         return "factory-ctl" in title and "watch" in title and "beads-watch" not in title and "stats" not in title
 
+    def _is_pane_explicitly_shell(self, pane_id: str) -> bool:
+        fn = getattr(self.herdr, "pane_is_shell", None)
+        if not callable(fn):
+            return False
+        try:
+            return fn(pane_id) is True
+        except Exception:
+            return False
+
     def _ensure_beads_pane(
         self,
         workspace_id: str,
@@ -3763,10 +3794,15 @@ class FactoryController:
         cwd: str,
         ceo_pane: str | None = None,
     ) -> tuple[str | None, str | None]:
-        if len(panes) < 2 or len(panes) >= 4:
-            return (None, None)
         known_board, known_beads, known_stats = self._known_hq_panes(workspace_id)
-        if any(self._pane_is_beads_tracker(p, known_beads) for p in panes if isinstance(p, dict)):
+        for p in panes:
+            if not isinstance(p, dict) or not self._pane_is_beads_tracker(p, known_beads):
+                continue
+            pid = str(p.get("pane_id") or "")
+            if pid and not p.get("agent") and not p.get("agent_status") and self._is_pane_explicitly_shell(pid):
+                self.herdr.pane_run(pid, self._hq_command("beads-watch"))
+            return (None, None)
+        if len(panes) < 2 or len(panes) >= 4:
             return (None, None)
         if len(panes) >= 3 and not any(self._pane_is_stats_watch(p, known_stats) for p in panes if isinstance(p, dict)):
             return (None, None)
@@ -3797,10 +3833,15 @@ class FactoryController:
         cwd: str,
         ceo_pane: str | None = None,
     ) -> str | None:
-        if not ceo_pane or len(panes) < 2 or len(panes) >= 4:
-            return None
         _, _, known_stats = self._known_hq_panes(workspace_id)
-        if any(self._pane_is_stats_watch(p, known_stats) for p in panes if isinstance(p, dict)):
+        for p in panes:
+            if not isinstance(p, dict) or not self._pane_is_stats_watch(p, known_stats):
+                continue
+            pid = str(p.get("pane_id") or "")
+            if pid and not p.get("agent") and not p.get("agent_status") and self._is_pane_explicitly_shell(pid):
+                self.herdr.pane_run(pid, self._hq_command("stats --watch"))
+            return None
+        if not ceo_pane or len(panes) < 2 or len(panes) >= 4:
             return None
         stats_split = self.herdr.pane_split(ceo_pane, direction="down", cwd=cwd, focus=False)
         stats_pane = _extract_pane_id(stats_split)
@@ -4087,6 +4128,24 @@ class FactoryController:
                     self.herdr.workspace_focus(existing_ws)
                 except Exception:
                     pass
+            try:
+                panes = self.herdr.pane_list(existing_ws)
+            except Exception:
+                panes = []
+            for p in panes:
+                if not isinstance(p, dict) or not p.get("pane_id"):
+                    continue
+                if p.get("agent") or p.get("agent_status"):
+                    continue
+                pid = str(p["pane_id"])
+                if self._is_pane_explicitly_shell(pid):
+                    self.herdr.pane_run(pid, self._hq_command("decide --watch"))
+                    return {
+                        "action": "revived",
+                        "workspace_id": existing_ws,
+                        "decisions_pane": pid,
+                    }
+                break
             return {
                 "action": "already_running",
                 "workspace_id": existing_ws,
@@ -4162,6 +4221,24 @@ class FactoryController:
                     self.herdr.workspace_focus(existing_ws)
                 except Exception:
                     pass
+            try:
+                panes = self.herdr.pane_list(existing_ws)
+            except Exception:
+                panes = []
+            for p in panes:
+                if not isinstance(p, dict) or not p.get("pane_id"):
+                    continue
+                if p.get("agent") or p.get("agent_status"):
+                    continue
+                pid = str(p["pane_id"])
+                if self._is_pane_explicitly_shell(pid):
+                    self.herdr.pane_run(pid, self._hq_command("deployments --watch"))
+                    return {
+                        "action": "revived",
+                        "workspace_id": existing_ws,
+                        "deployments_pane": pid,
+                    }
+                break
             return {
                 "action": "already_running",
                 "workspace_id": existing_ws,
@@ -6293,9 +6370,17 @@ class FactoryController:
         focus: bool = True,
         ensure_pane: bool = False,
         if_worker: bool = False,
+        if_master: bool = False,
     ) -> dict[str, Any]:
         """Initialize singleton factory-hq workspace at top of list with CEO + live boards (or headless worker)."""
         self._refresh_fleet_config()
+        if if_master and not self.fleet_config.is_master():
+            return {
+                "action": "skipped_not_master",
+                "skipped": True,
+                "reason": "not_master",
+                "role": self.fleet_config.role,
+            }
         if if_worker and not self.fleet_config.is_worker():
             return {
                 "action": "skipped_not_worker",
@@ -6382,12 +6467,28 @@ class FactoryController:
                     existing_hq,
                     exclude_panes={ceo_pane} if ceo_pane else set(),
                 )
-            return {
+            existing_res: dict[str, Any] = {
                 "action": "restarted_watch" if restarted_watch else "already_running",
                 "workspace_id": existing_hq,
                 "pinned_top": moved,
                 "restarted_watch": restarted_watch,
             }
+            if with_proactive or self._find_existing_proactive()[0] is not None:
+                try:
+                    existing_res["proactive"] = self.up_proactive(hq_dir)
+                except Exception:
+                    pass
+            if with_decisions or self._find_existing_decisions() is not None:
+                try:
+                    existing_res["decisions"] = self.up_decisions(hq_dir, focus=False)
+                except Exception:
+                    pass
+            if with_deployments or self._find_existing_deployments() is not None:
+                try:
+                    existing_res["deployments"] = self.up_deployments(hq_dir, focus=False)
+                except Exception:
+                    pass
+            return existing_res
         if existing_ceo_ws:
             raise RuntimeError(
                 f"Another CEO agent is already running in workspace {existing_ceo_ws}; close it before running factory-ctl up."
@@ -17307,11 +17408,235 @@ class FactoryController:
         proc_res = process_next_wiki_delta(self.ledger, cfg, ignore_backoff=force)
         return {"ok": bool(proc_res.get("ok")), "sync": sync_res, "process": proc_res}
 
+    def recover(
+        self,
+        *,
+        dry_run: bool = False,
+        boot: bool = False,
+        lane_id: str | None = None,
+        skip_network_wait: bool = False,
+        current_boot_id: str | None = None,
+        network_probe_fn: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Idempotent post-reboot/manual recovery across locks, HQ panes, lanes, and proactive digests."""
+        effective_dry_run = bool(dry_run or self.dry_run)
+        boot_changed, cur_boot_id, prev_boot_id = detect_boot_transition(
+            self.ledger,
+            current_boot_id=current_boot_id,
+        )
+        if boot_changed and not effective_dry_run:
+            self._boot_detected_mono = time.monotonic()
+            self.ledger.record_event(
+                "host_boot_detected",
+                {
+                    "boot_id": cur_boot_id,
+                    "prev_boot_id": prev_boot_id,
+                    "source": "boot_recover" if boot else "manual_recover",
+                },
+            )
+            if cur_boot_id:
+                self.ledger.set_runtime_meta("last_boot_id", cur_boot_id)
+        elif prev_boot_id is None and cur_boot_id and not effective_dry_run:
+            self.ledger.set_runtime_meta("last_boot_id", cur_boot_id)
+
+        locks = self.ledger.list_locks()
+        stale_locks: list[dict[str, Any]] = []
+        cleared_locks: list[str] = []
+        for lk in locks:
+            lk_name = str(lk.get("name") or "")
+            if not lk_name:
+                continue
+            if boot_changed:
+                stale_locks.append(lk)
+                if not effective_dry_run and self.ledger.delete_lock(lk_name):
+                    cleared_locks.append(lk_name)
+
+        hq_result: dict[str, Any] = {
+            "skipped": True,
+            "reason": "dry_run" if effective_dry_run else "unavailable",
+        }
+        if not effective_dry_run and self.herdr.is_inside_herdr():
+            try:
+                up_res = self.up(focus=False)
+            except Exception as exc:
+                up_res = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                restore_res = self.restore_agents(lane_id=lane_id, include_hq=True, dry_run=False)
+            except Exception as exc:
+                restore_res = {"error": f"{type(exc).__name__}: {exc}"}
+            hq_result = {"up": up_res, "restore": restore_res}
+
+        network_wait: dict[str, Any] | None = None
+        if boot and boot_changed and not skip_network_wait and not effective_dry_run:
+            network_wait = wait_for_network_ready(probe_fn=network_probe_fn)
+
+        statuses: dict[str, str] = {}
+        if effective_dry_run:
+            try:
+                if self.herdr.is_inside_herdr():
+                    for agent in self.herdr.agent_list() or ():
+                        if not isinstance(agent, dict):
+                            continue
+                        pid = str(agent.get("pane_id") or "")
+                        st = str(agent.get("agent_status") or agent.get("status") or "")
+                        if pid and st:
+                            statuses[pid] = st
+            except Exception:
+                statuses = {}
+        else:
+            try:
+                statuses, _ceo_pane, _ceo_status = self._collect_herdr_agent_state()
+            except Exception:
+                statuses = {}
+
+        try:
+            wiki_receipts = {
+                str(rec.receipt_id).strip()
+                for rec in self.ledger.list_wiki_queue(limit=500)
+                if getattr(rec, "receipt_id", None)
+            }
+        except Exception:
+            wiki_receipts = set()
+
+        lanes_to_check = self.ledger.list_lanes(active_only=True)
+        if lane_id:
+            lanes_to_check = [ln for ln in lanes_to_check if ln.lane_id == lane_id]
+
+        lane_actions: list[dict[str, Any]] = []
+        resumed_lanes: list[str] = []
+        escalated_lanes: list[str] = []
+        skipped_lanes: list[str] = []
+
+        for lane in lanes_to_check:
+            fdir = Path(lane.worktree_path) / FACTORY_DIR_NAME
+            decision = classify_lane_for_boot_recovery(
+                lane,
+                fdir=fdir,
+                agent_statuses=statuses,
+                current_boot_id=cur_boot_id,
+                wiki_queue_receipts=wiki_receipts,
+            )
+            action = str(decision.get("action") or "skip")
+            if action == "resume":
+                target_role = str(decision.get("target_role") or ("orch" if lane.orch_pane else "brain"))
+                prompt_text = build_reboot_recovery_prompt(
+                    cur_boot_id,
+                    str(decision.get("stage") or lane.stage),
+                    str(decision.get("next_action") or ""),
+                )
+                target_handle = _lane_prompt_target(lane, _agent_name(target_role, lane.lane_id))
+                sent = False
+                send_error: str | None = None
+                if not effective_dry_run:
+                    try:
+                        self.herdr.agent_prompt(target_handle, prompt_text, wait=False)
+                        sent = True
+                    except Exception as exc:
+                        send_error = f"{type(exc).__name__}: {exc}"
+                    if sent:
+                        meta = dict(lane.pipeline_meta or {})
+                        meta["last_recovered_boot_id"] = cur_boot_id
+                        self.ledger.update_lane(lane.lane_id, pipeline_meta=meta)
+                        self.ledger.record_event(
+                            "lane_boot_recovery",
+                            {
+                                "boot_id": cur_boot_id,
+                                "action": "resume",
+                                "reason": decision.get("reason"),
+                                "stage": lane.stage,
+                                "target_role": target_role,
+                                "target_handle": target_handle,
+                            },
+                            lane_id=lane.lane_id,
+                        )
+                        resumed_lanes.append(lane.lane_id)
+                decision["target_handle"] = target_handle
+                decision["sent"] = sent
+                if send_error:
+                    decision["error"] = send_error
+            elif action == "escalate_ceo":
+                if not effective_dry_run:
+                    meta = dict(lane.pipeline_meta or {})
+                    meta["last_recovered_boot_id"] = cur_boot_id
+                    reason = str(decision.get("reason") or "boot_recovery_escalate")
+                    self.ledger.update_lane(
+                        lane.lane_id,
+                        status="NEEDS_CEO",
+                        blocker_summary=f"boot_recovery:{reason}",
+                        pipeline_meta=meta,
+                    )
+                    self.ledger.record_event(
+                        "lane_boot_recovery",
+                        {
+                            "boot_id": cur_boot_id,
+                            "action": "escalate_ceo",
+                            "escalated": True,
+                            "reason": reason,
+                            "stage": lane.stage,
+                        },
+                        lane_id=lane.lane_id,
+                    )
+                    escalated_lanes.append(lane.lane_id)
+            else:
+                skipped_lanes.append(lane.lane_id)
+            lane_actions.append(decision)
+
+        proactive_reconcile = reconcile_interrupted_proactive_digests(
+            self.ledger,
+            current_boot_id=cur_boot_id,
+            dry_run=effective_dry_run,
+        )
+
+        if not effective_dry_run:
+            try:
+                self._rehydrate_pending_ceo_wakes()
+            except Exception:
+                pass
+            if cur_boot_id:
+                self.ledger.set_runtime_meta("last_recovered_boot_id", cur_boot_id)
+            if boot_changed:
+                self.ledger.record_event(
+                    "boot_recovery_summary",
+                    {
+                        "boot_id": cur_boot_id,
+                        "prev_boot_id": prev_boot_id,
+                        "cleared_locks": cleared_locks,
+                        "resumed_lanes": resumed_lanes,
+                        "escalated_lanes": escalated_lanes,
+                        "skipped_lanes": skipped_lanes,
+                        "aborted_proactive_digests": proactive_reconcile.get("aborted_count", 0),
+                    },
+                )
+
+        return {
+            "dry_run": effective_dry_run,
+            "boot": bool(boot),
+            "boot_changed": boot_changed,
+            "boot_id": cur_boot_id,
+            "prev_boot_id": prev_boot_id,
+            "stale_locks": stale_locks,
+            "cleared_locks": cleared_locks,
+            "hq": hq_result,
+            "network_wait": network_wait,
+            "lanes": lane_actions,
+            "resumed_lanes": resumed_lanes,
+            "escalated_lanes": escalated_lanes,
+            "skipped_lanes": skipped_lanes,
+            "proactive_digests": proactive_reconcile,
+        }
+
     def process_all(self) -> list[LaneRecord]:
         self._in_process_all = True
         self._ceo_dispatched_this_tick = False
         try:
             self._refresh_fleet_config()
+            try:
+                boot_changed_tick, _cur_boot, _prev_boot = detect_boot_transition(self.ledger)
+            except Exception:
+                boot_changed_tick = False
+            if boot_changed_tick and self._boot_detected_mono is None:
+                self._boot_detected_mono = time.monotonic()
+            in_boot_grace = is_in_boot_network_grace(self._boot_detected_mono)
             statuses, ceo_pane, ceo_status = self._collect_herdr_agent_state()
             try:
                 self._maybe_restore_dead_agent_panes(self._last_collected_agents)
@@ -17340,15 +17665,16 @@ class FactoryController:
                     updated.append(self._process_done_cleanup(lane, agent_statuses=statuses))
                 else:
                     self._done_idle_since.pop(lane.lane_id, None)
-            try:
-                self.releases.tick_all()
-            except Exception:
-                pass
-            if not self.dry_run:
+            if not in_boot_grace:
                 try:
-                    self._maybe_auto_remediate_failed_releases()
+                    self.releases.tick_all()
                 except Exception:
                     pass
+                if not self.dry_run:
+                    try:
+                        self._maybe_auto_remediate_failed_releases()
+                    except Exception:
+                        pass
             if not self.dry_run and self.fleet_config.is_master():
                 self._poll_fleet_master()
             try:
@@ -17414,12 +17740,13 @@ class FactoryController:
                         self.tick_wiki_hub()
                 except Exception:
                     pass
-                try:
-                    if self.async_slow_watchers:
-                        self._maybe_kick_git_freshness_async()
-                except Exception:
-                    pass
-            if not self.dry_run and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
+                if not in_boot_grace:
+                    try:
+                        if self.async_slow_watchers:
+                            self._maybe_kick_git_freshness_async()
+                    except Exception:
+                        pass
+            if not self.dry_run and not in_boot_grace and (self._explicit_kube_watch_config or load_kube_watch_config()).enabled:
                 try:
                     if self.async_slow_watchers:
                         self._maybe_kick_kube_watch_async()
@@ -17428,7 +17755,7 @@ class FactoryController:
                 except Exception:
                     pass
             proactive_tick_ran = False
-            if not self.dry_run and (self._explicit_proactive_config or load_proactive_config()).enabled:
+            if not self.dry_run and not in_boot_grace and (self._explicit_proactive_config or load_proactive_config()).enabled:
                 try:
                     if self.async_slow_watchers:
                         self._maybe_kick_proactive_async()

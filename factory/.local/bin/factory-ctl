@@ -50,6 +50,7 @@ from lib.agy_watch import (  # noqa: E402
     validate_releases_url,
 )
 from lib.artifacts import clear_blocker, deliver_push, factory_dir, freeze_candidate, preflight_candidate, read_json  # noqa: E402
+from lib.boot_recovery import auto_recover_on_boot_enabled, detect_boot_transition  # noqa: E402
 from lib.osc7577 import clear_self_resume, emit_self_resume  # noqa: E402
 from lib.permissions_stats import compute_permission_stats, render_permission_stats  # noqa: E402
 from lib.portfolio_sync_runner import (  # noqa: E402
@@ -458,8 +459,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         focus=not bool(getattr(args, "no_focus", False)),
         ensure_pane=bool(getattr(args, "ensure_pane", False)),
         if_worker=bool(getattr(args, "if_worker", False)),
+        if_master=bool(getattr(args, "if_master", False)),
     )
-    if res.get("action") != "skipped_not_worker":
+    if res.get("action") not in ("skipped_not_worker", "skipped_not_master"):
         honcho_status = ctl.check_honcho_readiness(open_alert=not args.dry_run)
         if not honcho_status["ok"]:
             print(f"[factory] WARNING: {honcho_status['detail']}", file=sys.stderr)
@@ -1430,6 +1432,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
             thread.start()
 
     if watch_fd is not None:
+        if not dry_run and auto_recover_on_boot_enabled():
+            try:
+                boot_changed, cur_boot_id, prev_boot_id = detect_boot_transition(ctl.ledger)
+                if boot_changed or (not prev_boot_id and cur_boot_id):
+                    ctl.recover(boot=True, current_boot_id=cur_boot_id)
+            except Exception as exc:
+                print(f"[factory] WARNING: boot recovery failed (non-fatal): {exc}", file=sys.stderr)
         _ensure_sub_loop()
 
     emit_self_resume([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]], cwd=os.getcwd())
@@ -7270,6 +7279,39 @@ def cmd_alert(args: argparse.Namespace) -> int:
     raise RuntimeError(f"Unknown alert subcommand: {action}")
 
 
+def cmd_recover(args: argparse.Namespace) -> int:
+    ctl = _make_controller(args)
+    result = ctl.recover(
+        dry_run=bool(args.dry_run),
+        boot=bool(args.boot),
+        lane_id=args.lane,
+        skip_network_wait=bool(args.skip_network_wait),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Boot recovery (dry_run={result.get('dry_run')}, boot_changed={result.get('boot_changed')}, "
+            f"boot_id={str(result.get('boot_id') or '')[:8]})"
+        )
+        print(
+            f"  locks: stale={len(result.get('stale_locks') or [])} cleared={len(result.get('cleared_locks') or [])}"
+        )
+        print(
+            f"  lanes: resumed={len(result.get('resumed_lanes') or [])} "
+            f"escalated={len(result.get('escalated_lanes') or [])} "
+            f"skipped={len(result.get('skipped_lanes') or [])}"
+        )
+        for item in result.get("lanes") or []:
+            print(
+                f"    - {item.get('lane_id')} [{item.get('stage')}]: "
+                f"{item.get('action')} ({item.get('reason')})"
+            )
+        digests = result.get("proactive_digests") or {}
+        print(f"  proactive digests aborted={digests.get('aborted_count', 0)}")
+    return 0
+
+
 def cmd_restore(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
     result = ctl.restore_agents(
@@ -7339,6 +7381,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--cwd", help="Working directory for factory-hq")
     p_up.add_argument("--worker", action="store_true", help="Start headless worker watch pane without a local CEO")
     p_up.add_argument("--if-worker", action="store_true", help="No-op cleanly unless fleet.json role is worker")
+    p_up.add_argument("--if-master", action="store_true", help="No-op cleanly unless fleet.json role is master")
     p_up.add_argument("--ensure-pane", action="store_true", help="Relaunch watch TUI on bare shell in existing factory-worker space even if watch daemon holds the lock")
     p_up.add_argument("--no-focus", action="store_true", help="Do not focus the created or existing workspace")
     p_up.add_argument("--with-proactive", action="store_true", help="Also ensure the factory-proactive coordinator space is running")
@@ -7496,6 +7539,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_po = sub.add_parser("policy", help="Inspect resolved delivery policy for a repo")
     p_po.add_argument("repo", nargs="?", default=".")
     p_po.set_defaults(func=cmd_policy)
+
+    p_rec = sub.add_parser("recover", help="Run idempotent post-reboot recovery across locks, HQ panes, lanes, and proactive digests")
+    p_rec.add_argument("--dry-run", action="store_true", help="Report planned recovery actions without mutating DB, locks, or panes")
+    p_rec.add_argument("--boot", action="store_true", help="Treat as boot startup recovery (enables network grace wait on boot change)")
+    p_rec.add_argument("--lane", help="Optional lane ID to restrict recovery evaluation")
+    p_rec.add_argument("--skip-network-wait", action="store_true", help="Skip the post-reboot network readiness wait")
+    p_rec.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_rec.set_defaults(func=cmd_recover)
 
     p_rst = sub.add_parser("restore", help="Restore dead agent panes in place when they are bare shells")
     p_rst.add_argument("--lane", help="Optional lane ID to restore")
