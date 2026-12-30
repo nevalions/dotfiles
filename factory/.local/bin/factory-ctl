@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -520,6 +521,329 @@ def cmd_honcho_provision(args: argparse.Namespace) -> int:
             f"(card_items={res['card_count']})"
         )
     return 0
+
+
+def _resolve_repo_init_script() -> Path:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[3] / "codex-skills/.agents/skills/repo-init/scripts/repo-init.py",
+        Path.home() / ".agents/skills/repo-init/scripts/repo-init.py",
+        Path.home() / ".claude/skills/repo-init/scripts/repo-init.py",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        "Could not locate repo-init.py (checked " + ", ".join(str(p) for p in candidates) + ")"
+    )
+
+
+_REPO_INIT_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_repo_init_slug(value: str, label: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned or cleaned in (".", "..") or not _REPO_INIT_SLUG_RE.match(cleaned):
+        raise ValueError(f"Invalid {label}: {value!r} (allowed: [A-Za-z0-9._-]+, not '.' or '..')")
+    return cleaned
+
+
+def _emit_repo_init_result(payload: dict[str, Any], exit_code: int, *, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    elif exit_code == 0:
+        mode = "DRY RUN" if payload.get("dry_run") else "OK"
+        print(
+            f"repo-init {mode}: {payload.get('owner')}/{payload.get('name')} "
+            f"-> {payload.get('repo_dir')}"
+        )
+    else:
+        print(
+            f"repo-init error [{payload.get('stage', 'unknown')}]: {payload.get('error', 'failed')}",
+            file=sys.stderr,
+        )
+    return exit_code
+
+
+def cmd_repo_init(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    private = bool(getattr(args, "private", True))
+    default_branch = (getattr(args, "default_branch", "main") or "main").strip()
+    token_file = getattr(args, "token_file", None)
+
+    try:
+        name = _validate_repo_init_slug(args.name, "repository name")
+        owner = _validate_repo_init_slug(getattr(args, "owner", "nevalions"), "owner")
+    except ValueError as exc:
+        return _emit_repo_init_result(
+            {"ok": False, "stage": "validate", "dry_run": dry_run, "error": str(exc)},
+            1,
+            as_json=as_json,
+        )
+
+    if not default_branch:
+        return _emit_repo_init_result(
+            {"ok": False, "stage": "validate", "dry_run": dry_run, "error": "Invalid default branch"},
+            1,
+            as_json=as_json,
+        )
+
+    raw_repo_dir = getattr(args, "repo_dir", None)
+    repo_dir = (
+        Path(raw_repo_dir).expanduser().resolve()
+        if raw_repo_dir
+        else (Path.home() / "code" / name).resolve()
+    )
+
+    result: dict[str, Any] = {
+        "ok": False,
+        "dry_run": dry_run,
+        "name": name,
+        "owner": owner,
+        "repo_dir": str(repo_dir),
+        "default_branch": default_branch,
+        "private": private,
+    }
+
+    try:
+        script_path = _resolve_repo_init_script()
+    except Exception as exc:
+        result["stage"] = "repo_init"
+        result["error"] = str(exc)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    repo_init_cmd = [
+        sys.executable,
+        str(script_path),
+        str(repo_dir),
+        "--name",
+        name,
+        "--owner",
+        owner,
+        "--default-branch",
+        default_branch,
+        "--create-remote",
+        "--init-beads",
+        "--private" if private else "--no-private",
+        "--json",
+    ]
+    if token_file:
+        repo_init_cmd.extend(["--token-file", token_file])
+    if dry_run:
+        repo_init_cmd.append("--dry-run")
+
+    try:
+        ri_proc = subprocess.run(
+            repo_init_cmd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+    except Exception as exc:
+        result["stage"] = "repo_init"
+        result["error"] = str(exc)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    ri_payload: Any = None
+    if ri_proc.stdout and ri_proc.stdout.strip():
+        try:
+            ri_payload = json.loads(ri_proc.stdout)
+        except json.JSONDecodeError:
+            ri_payload = {"ok": ri_proc.returncode == 0, "raw_stdout": ri_proc.stdout.strip()[:500]}
+    else:
+        ri_payload = {"ok": ri_proc.returncode == 0}
+    result["repo_init"] = ri_payload
+
+    if ri_proc.returncode != 0:
+        err_msg = ""
+        if isinstance(ri_payload, dict):
+            err_msg = str(ri_payload.get("error") or "")
+        if not err_msg:
+            err_msg = (ri_proc.stderr or "").strip()[:500] or f"repo-init.py exited with {ri_proc.returncode}"
+        result["stage"] = "repo_init"
+        result["error"] = err_msg
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    if dry_run:
+        result["honcho"] = {
+            "dry_run": True,
+            "peer_id": name,
+            "planned": [f"provision Honcho peer {name}"],
+        }
+        result["git_commit"] = {
+            "dry_run": True,
+            "planned": [f"initial commit on {default_branch}"],
+        }
+        result["git_push"] = {
+            "dry_run": True,
+            "planned": [f"git push -u origin {default_branch}"],
+        }
+        result["bd_dolt_push"] = {
+            "dry_run": True,
+            "planned": ["bd dolt push"],
+        }
+        result["ok"] = True
+        return _emit_repo_init_result(result, 0, as_json=as_json)
+
+    try:
+        honcho_mod = _load_honcho_mcp_module()
+        result["honcho"] = honcho_mod.provision_peer(name)
+    except Exception as exc:
+        result["stage"] = "honcho_provision"
+        result["error"] = str(exc)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    try:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        if head_proc.returncode != 0:
+            add_proc = subprocess.run(
+                ["git", "add", "-A"],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            if add_proc.returncode != 0:
+                raise RuntimeError((add_proc.stderr or add_proc.stdout or "git add -A failed").strip()[:500])
+            commit_msg = "chore: bootstrap repository"
+        else:
+            bootstrap_paths = (
+                ".gitignore",
+                "CLAUDE.md",
+                "scripts/beads-sync.sh",
+                ".githooks",
+                ".claude/settings.json",
+                ".beads/config.yaml",
+                ".beads/.gitignore",
+            )
+            existing_paths = [p for p in bootstrap_paths if (repo_dir / p).exists()]
+            if existing_paths:
+                add_proc = subprocess.run(
+                    ["git", "add", "--", *existing_paths],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=60,
+                    check=False,
+                )
+                if add_proc.returncode != 0:
+                    raise RuntimeError(
+                        (add_proc.stderr or add_proc.stdout or "git add bootstrap files failed").strip()[:500]
+                    )
+            commit_msg = "chore: wire beads dolt sync"
+
+        staged_proc = subprocess.run(
+            ["git", "diff", "--cached", "--quiet"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        if staged_proc.returncode == 1:
+            commit_proc = subprocess.run(
+                ["git", "commit", "-m", commit_msg],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            if commit_proc.returncode != 0:
+                raise RuntimeError(
+                    (commit_proc.stderr or commit_proc.stdout or "git commit failed").strip()[:500]
+                )
+            sha_proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+            commit_sha = (sha_proc.stdout or "").strip() if sha_proc.returncode == 0 else ""
+            result["git_commit"] = {
+                "committed": True,
+                "commit_sha": commit_sha,
+                "message": commit_msg,
+            }
+        elif staged_proc.returncode == 0:
+            result["git_commit"] = {"committed": False, "reason": "already_clean"}
+        else:
+            raise RuntimeError(
+                (staged_proc.stderr or staged_proc.stdout or "git diff --cached --quiet failed").strip()[:500]
+            )
+    except Exception as exc:
+        result["stage"] = "git_commit"
+        result["error"] = str(exc)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    try:
+        push_env = os.environ.copy()
+        push_env["BEADS_SKIP_PUSH"] = "1"
+        push_proc = subprocess.run(
+            ["git", "push", "-u", "origin", default_branch],
+            cwd=repo_dir,
+            env=push_env,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        if push_proc.returncode != 0:
+            err = (push_proc.stderr or push_proc.stdout or f"git push exited with {push_proc.returncode}").strip()[:500]
+            result["git_push"] = {"ok": False, "returncode": push_proc.returncode, "stderr": err}
+            result["stage"] = "git_push"
+            result["error"] = err
+            return _emit_repo_init_result(result, 1, as_json=as_json)
+        result["git_push"] = {"ok": True, "remote": "origin", "branch": default_branch}
+    except Exception as exc:
+        result["stage"] = "git_push"
+        result["error"] = str(exc)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    try:
+        dolt_proc = subprocess.run(
+            ["bd", "dolt", "push"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        if dolt_proc.returncode != 0:
+            err = (dolt_proc.stderr or dolt_proc.stdout or f"bd dolt push exited with {dolt_proc.returncode}").strip()[:500]
+            result["bd_dolt_push"] = {"ok": False, "returncode": dolt_proc.returncode, "stderr": err}
+            result["stage"] = "bd_dolt_push"
+            result["error"] = err
+            return _emit_repo_init_result(result, 1, as_json=as_json)
+        result["bd_dolt_push"] = {"ok": True}
+    except Exception as exc:
+        result["stage"] = "bd_dolt_push"
+        result["error"] = str(exc)
+        return _emit_repo_init_result(result, 1, as_json=as_json)
+
+    result["ok"] = True
+    return _emit_repo_init_result(result, 0, as_json=as_json)
 
 
 def cmd_spawn(args: argparse.Namespace) -> int:
@@ -7041,6 +7365,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_hp.add_argument("--json", action="store_true", help="Output JSON result")
     p_hp.set_defaults(func=cmd_honcho_provision)
 
+    p_ri = sub.add_parser(
+        "repo-init",
+        help="Bootstrap a standalone Git + Forgejo + Dolt Beads + Honcho repository",
+    )
+    p_ri.add_argument("name", help="Repository name")
+    p_ri.add_argument("--owner", default="nevalions", help="Forgejo owner or organization (default: nevalions)")
+    p_ri.add_argument("--repo-dir", help="Local repository directory (default: ~/code/<name>)")
+    p_ri.add_argument(
+        "--private",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Create Forgejo repository as private (default: True)",
+    )
+    p_ri.add_argument("--token-file", help="Optional Forgejo API token file path")
+    p_ri.add_argument("--default-branch", default="main", help="Default Git branch name (default: main)")
+    p_ri.add_argument("--dry-run", action="store_true", help="Plan bootstrap actions without mutating anything")
+    p_ri.add_argument("--json", action="store_true", help="Output structured JSON result")
+    p_ri.set_defaults(func=cmd_repo_init)
+
     p_re = sub.add_parser("resume", help="Pick an existing lane or bead and resume work in Herdr")
     p_re.add_argument("target", nargs="?", help="Optional lane ID or Beads issue ID (opens picker if omitted)")
     p_re.add_argument("--repo", help="Target git repository path (default: current directory)")
@@ -8800,7 +9143,7 @@ def main(argv: list[str] | None = None) -> int:
         sub_argv = _strip_leading_global_flags(forwarded_argv)
         is_flash_bump = bool(sub_argv) and sub_argv[0] == "flash-bump"
         is_heal_repos = len(sub_argv) >= 2 and sub_argv[0] == "fleet" and sub_argv[1] == "heal-repos"
-        is_long_remote_op = bool(sub_argv) and sub_argv[0] in ("flash-bump", "spawn", "resume", "up")
+        is_long_remote_op = bool(sub_argv) and sub_argv[0] in ("flash-bump", "spawn", "resume", "up", "repo-init")
         need_capture = is_flash_bump or is_heal_repos or (
             len(sub_argv) >= 2
             and sub_argv[0] == "kube-watch"

@@ -19,6 +19,13 @@ import urllib.request
 
 BEADS_SYNC_SHA256 = "15e7a3ffd5555f9d3d115c2ba078626671155a2e7cfe23a70aec288112e2d7b1"
 
+DEFAULT_TOKEN_FILE = "~/.config/forgejo/token"
+DEFAULT_ADMIN_TOKEN_FILE = "~/.config/forgejo/token-repo-admin"
+
+
+class ForgejoScopeError(RuntimeError):
+    """Raised when a Forgejo API token lacks the OAuth scope required for an operation."""
+
 SKILL_DIR = Path(__file__).resolve().parent.parent
 BEADS_SYNC_ASSET = SKILL_DIR / "assets" / "beads-sync.sh"
 
@@ -133,6 +140,138 @@ def _scrub_secret(text: str, secret: str) -> str:
     return text.replace(secret, "[REDACTED]")
 
 
+def _scrub_secrets(text: str, secrets: list[str]) -> str:
+    scrubbed = text
+    for secret in secrets:
+        if secret:
+            scrubbed = scrubbed.replace(secret, "[REDACTED]")
+    return scrubbed
+
+
+def _extract_headers(obj: Any) -> dict[str, str]:
+    raw_headers = getattr(obj, "headers", None)
+    if raw_headers is None or not hasattr(raw_headers, "items"):
+        return {}
+    result: dict[str, str] = {}
+    try:
+        items = raw_headers.items()
+    except Exception:
+        return {}
+    for key, value in items:
+        k = str(key).lower()
+        v = str(value)
+        if k in result and result[k]:
+            result[k] = f"{result[k]}, {v}"
+        else:
+            result[k] = v
+    return result
+
+
+def _parse_oauth_scopes(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    return {part.strip().lower() for part in re.split(r"[\s,]+", raw) if part.strip()}
+
+
+def _has_required_scope(granted: set[str], required: str) -> bool:
+    if not required:
+        return True
+    req = required.strip().lower()
+    norm = {scope.strip().lower() for scope in granted if scope.strip()}
+    return req in norm or "all" in norm or "*" in norm
+
+
+def _extract_required_scopes_from_403(
+    body: str,
+    headers: dict[str, str],
+    default_required: str,
+) -> list[str]:
+    found: list[str] = []
+    match = re.search(r"required scope\(s\)\s*:\s*\[([^\]]+)\]", body, re.IGNORECASE)
+    if match:
+        for item in match.group(1).split(","):
+            cleaned = item.strip().strip("'\"")
+            if cleaned and cleaned not in found:
+                found.append(cleaned)
+    accepted = headers.get("x-accepted-oauth-scopes", "")
+    if accepted:
+        for item in re.split(r"[\s,]+", accepted):
+            cleaned = item.strip()
+            if cleaned and cleaned not in found:
+                found.append(cleaned)
+    if not found and default_required:
+        found.append(default_required)
+    return found
+
+
+def _format_scope_error(
+    *,
+    method: str,
+    url: str,
+    status: int | None,
+    required_scopes: list[str],
+    granted_scopes: set[str] | None,
+    body: str,
+    secret: str,
+    token_source: str = "",
+) -> str:
+    req_label = ", ".join(required_scopes) if required_scopes else "unknown"
+    status_prefix = f"HTTP {status}" if status is not None else "pre-flight scope check"
+    parts = [
+        f"Forgejo {method} {url} failed ({status_prefix}): token lacks required scope(s): [{req_label}]"
+    ]
+    if granted_scopes:
+        parts.append(f"granted X-OAuth-Scopes: [{', '.join(sorted(granted_scopes))}]")
+    if token_source:
+        parts.append(f"token_source: {token_source}")
+    if body:
+        parts.append(f"response: {body[:300]}")
+    parts.append(
+        f"remediation: provision a Forgejo token with scope(s) [{req_label}] at "
+        f"{DEFAULT_ADMIN_TOKEN_FILE} (chmod 600, without modifying {DEFAULT_TOKEN_FILE}), "
+        "or pass --token-file <path>"
+    )
+    return _scrub_secret("; ".join(parts), secret)
+
+
+def resolve_forgejo_token_candidates(
+    token_file: str | None = None,
+    *,
+    default_token_file: str = DEFAULT_TOKEN_FILE,
+    admin_token_file: str = DEFAULT_ADMIN_TOKEN_FILE,
+) -> list[Path]:
+    """Resolve Forgejo token file candidate paths without mutating or exposing secrets."""
+    if token_file:
+        explicit = Path(token_file).expanduser()
+        if not explicit.is_file():
+            raise FileNotFoundError(f"Forgejo token file not found: {explicit}")
+        if not explicit.read_text(encoding="utf-8").strip():
+            raise ValueError(f"Forgejo token file is empty: {explicit}")
+        return [explicit]
+
+    admin_path = Path(admin_token_file).expanduser()
+    default_path = Path(default_token_file).expanduser()
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    candidates: list[Path] = []
+    for path in (admin_path, default_path):
+        if path in seen:
+            continue
+        seen.add(path)
+        if path.is_file():
+            existing.append(path)
+            if path.read_text(encoding="utf-8").strip():
+                candidates.append(path)
+    if not existing:
+        raise FileNotFoundError(
+            f"Forgejo token file not found: checked {admin_path} and {default_path}"
+        )
+    if not candidates:
+        checked = ", ".join(str(p) for p in existing)
+        raise ValueError(f"Forgejo token file is empty: {checked}")
+    return candidates
+
+
 def _escape_yaml_double_quoted(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
@@ -219,6 +358,8 @@ def create_forgejo_repo(
     private: bool = True,
     default_branch: str = "main",
     opener: Any = None,
+    token_source: str = "",
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Ensure a Forgejo repository exists via the REST API without leaking tokens."""
     if not token or not token.strip():
@@ -229,11 +370,36 @@ def create_forgejo_repo(
     q_name = urllib.parse.quote(name, safe="")
     http_opener = opener if opener is not None else urllib.request.build_opener()
 
+    def _result(created: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "created": created,
+            "exists": True,
+            "full_name": f"{owner}/{name}",
+        }
+        if token_source:
+            payload["token_source"] = token_source
+        return payload
+
+    def _open_request(req: urllib.request.Request) -> Any:
+        if hasattr(http_opener, "open"):
+            try:
+                return http_opener.open(req, timeout=timeout)
+            except TypeError as exc:
+                if "timeout" in str(exc):
+                    return http_opener.open(req)
+                raise
+        try:
+            return http_opener(req, timeout=timeout)
+        except TypeError as exc:
+            if "timeout" in str(exc):
+                return http_opener(req)
+            raise
+
     def _request(
         method: str,
         url: str,
         payload: dict[str, Any] | None = None,
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, dict[str, str]]:
         headers = {
             "Authorization": f"token {secret}",
             "Accept": "application/json",
@@ -244,14 +410,14 @@ def create_forgejo_repo(
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            resp = http_opener.open(req) if hasattr(http_opener, "open") else http_opener(req)
+            resp = _open_request(req)
             try:
                 status = getattr(resp, "status", None)
                 if status is None:
                     status = resp.getcode()
                 raw = resp.read()
                 body = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                return int(status), _scrub_secret(body, secret)
+                return int(status), _scrub_secret(body, secret), _extract_headers(resp)
             finally:
                 close_fn = getattr(resp, "close", None)
                 if callable(close_fn):
@@ -267,7 +433,7 @@ def create_forgejo_repo(
                     exc.close()
                 except Exception:
                     pass
-            return int(exc.code), _scrub_secret(body, secret)
+            return int(exc.code), _scrub_secret(body, secret), _extract_headers(exc)
         except urllib.error.URLError as exc:
             raise RuntimeError(
                 f"Forgejo {method} {url} failed: {_scrub_secret(str(exc.reason), secret)}"
@@ -278,16 +444,44 @@ def create_forgejo_repo(
             ) from None
 
     repo_url = f"{base}/repos/{q_owner}/{q_name}"
-    status, body = _request("GET", repo_url)
+    status, body, repo_headers = _request("GET", repo_url)
     if status == 200:
-        return {"created": False, "exists": True, "full_name": f"{owner}/{name}"}
+        return _result(created=False)
+    if status == 403:
+        required = _extract_required_scopes_from_403(body, repo_headers, "read:repository")
+        raise ForgejoScopeError(
+            _format_scope_error(
+                method="GET",
+                url=repo_url,
+                status=403,
+                required_scopes=required,
+                granted_scopes=_parse_oauth_scopes(repo_headers.get("x-oauth-scopes")),
+                body=body,
+                secret=secret,
+                token_source=token_source,
+            )
+        )
     if status != 404:
         raise RuntimeError(
             f"Forgejo GET {repo_url} returned HTTP {status}: {body[:300]}"
         )
 
     user_url = f"{base}/user"
-    status, body = _request("GET", user_url)
+    status, body, user_headers = _request("GET", user_url)
+    if status == 403:
+        required = _extract_required_scopes_from_403(body, user_headers, "read:user")
+        raise ForgejoScopeError(
+            _format_scope_error(
+                method="GET",
+                url=user_url,
+                status=403,
+                required_scopes=required,
+                granted_scopes=_parse_oauth_scopes(user_headers.get("x-oauth-scopes")),
+                body=body,
+                secret=secret,
+                token_source=token_source,
+            )
+        )
     if status != 200:
         raise RuntimeError(
             f"Forgejo GET {user_url} returned HTTP {status}: {body[:300]}"
@@ -300,8 +494,25 @@ def create_forgejo_repo(
     login = user_data.get("login", "") if isinstance(user_data, dict) else ""
     if login == owner:
         create_url = f"{base}/user/repos"
+        required_scope = "write:user"
     else:
         create_url = f"{base}/orgs/{q_owner}/repos"
+        required_scope = "write:organization"
+
+    granted_scopes = _parse_oauth_scopes(user_headers.get("x-oauth-scopes"))
+    if granted_scopes and not _has_required_scope(granted_scopes, required_scope):
+        raise ForgejoScopeError(
+            _format_scope_error(
+                method="POST",
+                url=create_url,
+                status=None,
+                required_scopes=[required_scope],
+                granted_scopes=granted_scopes,
+                body="",
+                secret=secret,
+                token_source=token_source,
+            )
+        )
 
     payload = {
         "name": name,
@@ -309,11 +520,26 @@ def create_forgejo_repo(
         "default_branch": default_branch,
         "auto_init": False,
     }
-    status, body = _request("POST", create_url, payload)
+    status, body, post_headers = _request("POST", create_url, payload)
     if status == 201:
-        return {"created": True, "exists": True, "full_name": f"{owner}/{name}"}
+        return _result(created=True)
     if status == 409:
-        return {"created": False, "exists": True, "full_name": f"{owner}/{name}"}
+        return _result(created=False)
+    if status == 403:
+        required = _extract_required_scopes_from_403(body, post_headers, required_scope)
+        post_granted = granted_scopes or _parse_oauth_scopes(post_headers.get("x-oauth-scopes"))
+        raise ForgejoScopeError(
+            _format_scope_error(
+                method="POST",
+                url=create_url,
+                status=403,
+                required_scopes=required,
+                granted_scopes=post_granted,
+                body=body,
+                secret=secret,
+                token_source=token_source,
+            )
+        )
     raise RuntimeError(
         f"Forgejo POST {create_url} returned HTTP {status}: {body[:300]}"
     )
@@ -958,8 +1184,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--token-file",
-        default="~/.config/forgejo/token",
-        help="Path to file containing Forgejo API token",
+        default=None,
+        help=(
+            "Path to file containing Forgejo API token "
+            f"(default: {DEFAULT_ADMIN_TOKEN_FILE}, falling back to {DEFAULT_TOKEN_FILE})"
+        ),
     )
     parser.add_argument("--bd-bin", default="bd", help="Path or name of bd binary")
     parser.add_argument("--dry-run", action="store_true", help="Plan actions without mutating anything")
@@ -1021,29 +1250,47 @@ def main(argv: list[str] | None = None) -> int:
         "remote_url": remote_url,
     }
 
+    loaded_secrets: list[str] = []
     try:
         if args.create_remote:
             if args.dry_run:
-                summary["forgejo"] = {
+                forgejo_plan: dict[str, Any] = {
                     "dry_run": True,
                     "full_name": f"{args.owner}/{repo_name}",
                     "planned": [
                         f"ensure Forgejo repo {args.owner}/{repo_name} (private={args.private}, branch={args.default_branch})"
                     ],
                 }
+                if args.token_file:
+                    forgejo_plan["token_source"] = str(Path(args.token_file).expanduser())
+                else:
+                    admin_path = Path(DEFAULT_ADMIN_TOKEN_FILE).expanduser()
+                    default_path = Path(DEFAULT_TOKEN_FILE).expanduser()
+                    if admin_path.is_file():
+                        forgejo_plan["token_source"] = str(admin_path)
+                    elif default_path.is_file():
+                        forgejo_plan["token_source"] = str(default_path)
+                summary["forgejo"] = forgejo_plan
             else:
-                token_path = Path(args.token_file).expanduser()
-                if not token_path.is_file():
-                    raise FileNotFoundError(f"Forgejo token file not found: {token_path}")
-                token = token_path.read_text(encoding="utf-8").strip()
-                summary["forgejo"] = create_forgejo_repo(
-                    repo_name,
-                    owner=args.owner,
-                    api_base=args.api_base,
-                    token=token,
-                    private=args.private,
-                    default_branch=args.default_branch,
-                )
+                candidates = resolve_forgejo_token_candidates(args.token_file)
+                for idx, token_path in enumerate(candidates):
+                    token = token_path.read_text(encoding="utf-8").strip()
+                    loaded_secrets.append(token)
+                    try:
+                        summary["forgejo"] = create_forgejo_repo(
+                            repo_name,
+                            owner=args.owner,
+                            api_base=args.api_base,
+                            token=token,
+                            private=args.private,
+                            default_branch=args.default_branch,
+                            token_source=str(token_path),
+                        )
+                        break
+                    except ForgejoScopeError:
+                        if idx + 1 < len(candidates):
+                            continue
+                        raise
 
         summary["git"] = ensure_git_repo(
             repo_dir,
@@ -1061,10 +1308,11 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
     except Exception as exc:
+        message = _scrub_secrets(str(exc), loaded_secrets)
         if args.json:
-            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            print(json.dumps({"ok": False, "error": message}, indent=2))
         else:
-            print(f"repo-init error: {exc}", file=sys.stderr)
+            print(f"repo-init error: {message}", file=sys.stderr)
         return 1
 
     _print_result(summary, as_json=args.json)

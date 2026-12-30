@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -15,6 +16,7 @@ import sys
 import tempfile
 from types import ModuleType
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -182,11 +184,18 @@ def _extract_hook_commands(entries: list[object]) -> list[str]:
 
 
 class _FakeHTTPResponse:
-    def __init__(self, status: int, payload: dict[str, object]) -> None:
+    def __init__(
+        self,
+        status: int,
+        payload: dict[str, object],
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status = status
         self.code = status
         self._body = json.dumps(payload).encode("utf-8")
         self.headers: dict[str, str] = {"Content-Type": "application/json"}
+        if headers:
+            self.headers.update(headers)
 
     def read(self) -> bytes:
         return self._body
@@ -201,12 +210,17 @@ class _FakeHTTPResponse:
         return False
 
 
-def _make_http_error(url: str, status: int, body: str) -> urllib.error.HTTPError:
+def _make_http_error(
+    url: str,
+    status: int,
+    body: str,
+    headers: dict[str, str] | None = None,
+) -> urllib.error.HTTPError:
     return urllib.error.HTTPError(
         url=url,
         code=status,
         msg=f"HTTP {status}",
-        hdrs=None,  # type: ignore[arg-type]
+        hdrs=headers,  # type: ignore[arg-type]
         fp=io.BytesIO(body.encode("utf-8")),
     )
 
@@ -624,6 +638,262 @@ class TestCreateForgejoRepo(unittest.TestCase):
             )
 
         self.assertNotIn(secret_token, str(ctx.exception))
+
+    def test_preflight_scope_check_rejects_personal_and_org_repos_before_post(self) -> None:
+        cases = [
+            ("nevalions", "read:user, read:repository", "write:user"),
+            ("myorg", "read:user, write:user, read:organization", "write:organization"),
+        ]
+        for owner, granted_header, expected_scope in cases:
+            with self.subTest(owner=owner):
+                methods_seen: list[tuple[str, str]] = []
+                secret = f"tok-preflight-{owner}-xyz"
+
+                def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+                    methods_seen.append((req.get_method(), req.full_url))
+                    if req.get_method() == "GET" and f"/repos/{owner}/demo" in req.full_url:
+                        raise _make_http_error(req.full_url, 404, '{"message":"not found"}')
+                    if req.get_method() == "GET" and req.full_url.endswith("/user"):
+                        return _FakeHTTPResponse(
+                            200,
+                            {"login": "nevalions"},
+                            headers={"X-OAuth-Scopes": granted_header},
+                        )
+                    raise AssertionError(f"POST should not execute: {req.get_method()} {req.full_url}")
+
+                with self.assertRaises(self.repo_init.ForgejoScopeError) as ctx:
+                    self.repo_init.create_forgejo_repo(
+                        "demo",
+                        owner=owner,
+                        token=secret,
+                        token_source="/tmp/mock-token",
+                        opener=opener,
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn(expected_scope, msg)
+                self.assertIn("~/.config/forgejo/token-repo-admin", msg)
+                self.assertIn("--token-file", msg)
+                self.assertIn("/tmp/mock-token", msg)
+                self.assertNotIn(secret, msg)
+                self.assertFalse(any(m == "POST" for m, _ in methods_seen))
+
+    def test_preflight_scope_check_allows_required_scope_and_all(self) -> None:
+        cases = [
+            ("nevalions", "read:user, write:user", "/user/repos"),
+            ("myorg", "all", "/orgs/myorg/repos"),
+        ]
+        for owner, granted_header, expected_suffix in cases:
+            with self.subTest(owner=owner, scope=granted_header):
+                calls: list[tuple[str, str]] = []
+
+                def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+                    calls.append((req.get_method(), req.full_url))
+                    if req.get_method() == "GET" and f"/repos/{owner}/demo" in req.full_url:
+                        raise _make_http_error(req.full_url, 404, '{"message":"not found"}')
+                    if req.get_method() == "GET" and req.full_url.endswith("/user"):
+                        return _FakeHTTPResponse(
+                            200,
+                            {"login": "nevalions"},
+                            headers={"X-OAuth-Scopes": granted_header},
+                        )
+                    if req.get_method() == "POST" and req.full_url.endswith(expected_suffix):
+                        return _FakeHTTPResponse(201, {"full_name": f"{owner}/demo"})
+                    raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+                result = self.repo_init.create_forgejo_repo(
+                    "demo",
+                    owner=owner,
+                    token="tok-allowed",
+                    token_source="/tmp/admin-token",
+                    opener=opener,
+                )
+                self.assertTrue(result["created"])
+                self.assertEqual(result["token_source"], "/tmp/admin-token")
+                self.assertEqual(calls[-1][0], "POST")
+                self.assertTrue(calls[-1][1].endswith(expected_suffix))
+
+    def test_post_403_emits_actionable_scope_error_without_leaking_token(self) -> None:
+        cases = [
+            (
+                "nevalions",
+                "token does not have at least one of required scope(s): [write:user]",
+                "write:user",
+                {"X-Accepted-OAuth-Scopes": "write:user"},
+            ),
+            (
+                "myorg",
+                "token does not have at least one of required scope(s): [write:organization]",
+                "write:organization",
+                {"X-Accepted-OAuth-Scopes": "write:organization"},
+            ),
+        ]
+        for owner, err_text, expected_scope, hdrs in cases:
+            with self.subTest(owner=owner):
+                secret = f"secret-403-{owner}-token-123"
+
+                def opener(req: urllib.request.Request, timeout: float | None = None) -> _FakeHTTPResponse:
+                    if req.get_method() == "GET" and f"/repos/{owner}/demo" in req.full_url:
+                        raise _make_http_error(req.full_url, 404, '{"message":"not found"}')
+                    if req.get_method() == "GET" and req.full_url.endswith("/user"):
+                        return _FakeHTTPResponse(200, {"login": "nevalions"})
+                    if req.get_method() == "POST":
+                        raise _make_http_error(
+                            req.full_url,
+                            403,
+                            json.dumps({"message": f"{err_text} ({secret})"}),
+                            headers=hdrs,
+                        )
+                    raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+                with self.assertRaises(self.repo_init.ForgejoScopeError) as ctx:
+                    self.repo_init.create_forgejo_repo(
+                        "demo",
+                        owner=owner,
+                        token=secret,
+                        token_source="/tmp/token-narrow",
+                        opener=opener,
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn("403", msg)
+                self.assertIn(expected_scope, msg)
+                self.assertIn("~/.config/forgejo/token-repo-admin", msg)
+                self.assertIn("--token-file", msg)
+                self.assertIn("/tmp/token-narrow", msg)
+                self.assertNotIn(secret, msg)
+
+    def test_token_candidate_resolution_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            admin = tmp / "token-repo-admin"
+            default = tmp / "token"
+            explicit = tmp / "explicit-token"
+
+            with self.assertRaises(FileNotFoundError) as missing_ctx:
+                self.repo_init.resolve_forgejo_token_candidates(
+                    None,
+                    default_token_file=str(default),
+                    admin_token_file=str(admin),
+                )
+            self.assertIn(str(admin), str(missing_ctx.exception))
+            self.assertIn(str(default), str(missing_ctx.exception))
+
+            default.write_text("narrow-tok\n", encoding="utf-8")
+            self.assertEqual(
+                self.repo_init.resolve_forgejo_token_candidates(
+                    None,
+                    default_token_file=str(default),
+                    admin_token_file=str(admin),
+                ),
+                [default],
+            )
+
+            admin.write_text("admin-tok\n", encoding="utf-8")
+            self.assertEqual(
+                self.repo_init.resolve_forgejo_token_candidates(
+                    None,
+                    default_token_file=str(default),
+                    admin_token_file=str(admin),
+                ),
+                [admin, default],
+            )
+
+            missing_explicit = tmp / "does-not-exist"
+            with self.assertRaises(FileNotFoundError):
+                self.repo_init.resolve_forgejo_token_candidates(
+                    str(missing_explicit),
+                    default_token_file=str(default),
+                    admin_token_file=str(admin),
+                )
+
+            explicit.write_text("   \n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.repo_init.resolve_forgejo_token_candidates(
+                    str(explicit),
+                    default_token_file=str(default),
+                    admin_token_file=str(admin),
+                )
+
+            explicit.write_text("explicit-tok\n", encoding="utf-8")
+            self.assertEqual(
+                self.repo_init.resolve_forgejo_token_candidates(
+                    str(explicit),
+                    default_token_file=str(default),
+                    admin_token_file=str(admin),
+                ),
+                [explicit],
+            )
+
+    def test_main_retries_next_candidate_on_scope_error_and_scrubs_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_home = tmp / "home"
+            forgejo_dir = fake_home / ".config" / "forgejo"
+            forgejo_dir.mkdir(parents=True)
+            admin_tok = forgejo_dir / "token-repo-admin"
+            default_tok = forgejo_dir / "token"
+            admin_tok.write_text("tok-admin-narrow-111\n", encoding="utf-8")
+            default_tok.write_text("tok-default-good-222\n", encoding="utf-8")
+            repo_dir = tmp / "demo-repo"
+            seen_tokens: list[str] = []
+
+            def fake_create(name: str, **kwargs: object) -> dict[str, object]:
+                tok = str(kwargs["token"])
+                seen_tokens.append(tok)
+                if tok == "tok-admin-narrow-111":
+                    raise self.repo_init.ForgejoScopeError(
+                        f"scope error containing {tok}"
+                    )
+                return {
+                    "created": True,
+                    "exists": True,
+                    "full_name": f"nevalions/{name}",
+                    "token_source": kwargs.get("token_source", ""),
+                }
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.repo_init, "create_forgejo_repo", side_effect=fake_create),
+                mock.patch.object(
+                    self.repo_init,
+                    "ensure_git_repo",
+                    return_value={"dry_run": False, "repo_dir": str(repo_dir)},
+                ),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                rc = self.repo_init.main(
+                    [str(repo_dir), "--name", "demo-repo", "--create-remote", "--json"]
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_tokens, ["tok-admin-narrow-111", "tok-default-good-222"])
+            out = stdout_buf.getvalue()
+            self.assertNotIn("tok-admin-narrow-111", out)
+            self.assertNotIn("tok-default-good-222", out)
+            payload = json.loads(out)
+            self.assertTrue(payload["forgejo"]["created"])
+
+            def fake_create_fail(name: str, **kwargs: object) -> dict[str, object]:
+                tok = str(kwargs["token"])
+                raise self.repo_init.ForgejoScopeError(f"missing write:user for {tok}")
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"HOME": str(fake_home)}),
+                mock.patch.object(self.repo_init, "create_forgejo_repo", side_effect=fake_create_fail),
+                contextlib.redirect_stdout(err_buf),
+            ):
+                rc_fail = self.repo_init.main(
+                    [str(repo_dir), "--name", "demo-repo", "--create-remote", "--json"]
+                )
+
+            self.assertEqual(rc_fail, 1)
+            fail_out = err_buf.getvalue()
+            self.assertNotIn("tok-admin-narrow-111", fail_out)
+            self.assertNotIn("tok-default-good-222", fail_out)
+            self.assertIn("[REDACTED]", fail_out)
 
 
 if __name__ == "__main__":

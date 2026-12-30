@@ -2513,6 +2513,7 @@ class FactoryController:
             "command(factory-ctl notify)",
             "command(factory-ctl alert)",
             "command(factory-ctl decide)",
+            "command(factory-ctl repo-init)",
             "command(bd show)",
             "command(bd list)",
             "command(bd ready)",
@@ -2557,6 +2558,7 @@ class FactoryController:
         tpl = self._load_permissions_template()["ceo"]
         proactive_extra_allow = [
             "command(factory-ctl spawn)",
+            "command(factory-ctl repo-init)",
             "command(factory-ctl flash-bump)",
             "command(factory-ctl proactive)",
             "command(factory-ctl advise)",
