@@ -4171,9 +4171,10 @@ class KubeWatcher:
                                     "detail": t_reason[:120],
                                 }
                             )
-                        if float(t_rec.snooze_until or 0.0) > now and float(t_rec.snooze_until) > active_manual_snooze_until:
-                            active_manual_snooze_until = float(t_rec.snooze_until)
-                            active_manual_snooze_bead = bid
+                    t_snooze_until = float(t_rec.snooze_until or 0.0)
+                    if t_snooze_until > now and t_snooze_until > active_manual_snooze_until:
+                        active_manual_snooze_until = t_snooze_until
+                        active_manual_snooze_bead = bid
 
                 for ev in operator_skip_events:
                     ev_payload = ev.payload if isinstance(ev.payload, Mapping) else {}

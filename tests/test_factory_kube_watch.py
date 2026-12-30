@@ -4081,6 +4081,233 @@ class TestKubeWatchFlappingCooldown(unittest.TestCase):
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expected_floor)),
         )
 
+    def test_operator_skip_honors_extended_snooze_until(self) -> None:
+        t_skip = 1_766_500_000.0
+        ext_snooze = t_skip + 168 * 3600.0
+        fp = "kube-alert:bay:UnboundDNSProbeFlapping:monitoring:100.64.0.16:53"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] UnboundDNSProbeFlapping (monitoring/100.64.0.16:53)",
+            severity="warning",
+            bead_id="kube-w1l3l",
+            status="resolved",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-p1", "at": t_skip - 7200.0, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                    {"bead_id": "kube-p2", "at": t_skip - 3600.0, "outcome": "auto_closed", "fingerprint": fp, "detail": "ac"},
+                ]
+            },
+            now=t_skip - 3600.0,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-w1l3l",
+            issue_id="kube-w1l3l",
+            repo="kube-lvl47",
+            verdict="manual_decision",
+            reason="operator_skipped:dec-ext",
+            snooze_until=ext_snooze,
+            now=t_skip,
+        )
+
+        def _make_watcher(now_box: list[float], alerts: list[dict], created_out: list[dict]) -> KubeWatcher:
+            return KubeWatcher(
+                self.ledger,
+                kubectl_runner=self._alert_runner(alerts),
+                list_open_beads_fn=lambda _r: ([], None),
+                list_closed_beads_fn=lambda _r, closed_after="": ([], None),
+                get_bead_detail_fn=lambda _r, _id: (None, "not_found"),
+                create_bead_fn=lambda _r, title, **kw: (
+                    created_out.append({"title": title, **kw})
+                    or BeadIssue(id=f"kube-n{len(created_out)}", title=title, status="open")
+                ),
+                now_fn=lambda: now_box[0],
+            )
+
+        cfg_sup = self._cfg(use_jev=False, flap_window_s=7 * 86400.0, flap_cooldown_s=86400.0, flap_action="suppress")
+
+        now_box = [t_skip + 3600.0]
+        created_early: list[dict] = []
+        r_early = _make_watcher(now_box, [self._unbound_alert()], created_early).tick(cfg_override=cfg_sup, force=True)
+        self.assertEqual(created_early, [])
+        self.assertEqual(r_early["updated"][0]["action"], "operator_skip_suppressed")
+        self.assertEqual(r_early["updated"][0]["suppression_reason"], "operator_skip_cooldown")
+
+        now_box[0] = t_skip + 48 * 3600.0
+        created_48: list[dict] = []
+        r_48 = _make_watcher(now_box, [self._unbound_alert()], created_48).tick(cfg_override=cfg_sup, force=True)
+        self.assertEqual(created_48, [])
+        self.assertEqual(r_48["updated"][0]["action"], "triage_snoozed")
+        self.assertEqual(r_48["updated"][0]["suppression_reason"], "manual_decision_snooze")
+        self.assertEqual(r_48["updated"][0]["bead_id"], "kube-w1l3l")
+        self.assertAlmostEqual(r_48["updated"][0]["flap_cooldown_until"], ext_snooze, places=2)
+        item_48 = self.ledger.get_kube_watch_item(fp)
+        assert item_48 is not None
+        hist_48 = list(item_48.meta.get("recurrence_history") or [])
+
+        now_box[0] = t_skip + 72 * 3600.0
+        created_72: list[dict] = []
+        r_72 = _make_watcher(now_box, [self._unbound_alert()], created_72).tick(cfg_override=cfg_sup, force=True)
+        self.assertEqual(created_72, [])
+        self.assertEqual(r_72["updated"][0]["action"], "triage_snoozed")
+        item_72 = self.ledger.get_kube_watch_item(fp)
+        assert item_72 is not None
+        self.assertEqual(len(list(item_72.meta.get("recurrence_history") or [])), len(hist_48))
+
+        now_box[0] = t_skip + 48 * 3600.0
+        created_crit: list[dict] = []
+        r_crit = _make_watcher(now_box, [self._unbound_alert(severity="critical")], created_crit).tick(
+            cfg_override=cfg_sup, force=True
+        )
+        self.assertEqual(created_crit, [])
+        self.assertEqual(r_crit["updated"][0]["action"], "triage_snoozed")
+        self.assertEqual(r_crit["updated"][0]["suppression_reason"], "manual_decision_snooze")
+        self.assertEqual(r_crit["updated"][0]["bead_id"], "kube-w1l3l")
+
+        now_box[0] = ext_snooze + 60.0
+        created_exp: list[dict] = []
+        r_exp = _make_watcher(now_box, [self._unbound_alert()], created_exp).tick(cfg_override=cfg_sup, force=True)
+        self.assertEqual(len(r_exp["created"]), 1)
+        self.assertEqual(len(created_exp), 1)
+
+        fp_down = "kube-alert:bay:ExtSkipDowngrade:monitoring:svc-down"
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_down,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] ExtSkipDowngrade (monitoring/svc-down)",
+            severity="warning",
+            bead_id="kube-down1",
+            status="resolved",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-d1", "at": t_skip - 7200.0, "outcome": "auto_closed", "fingerprint": fp_down, "detail": "ac"},
+                    {"bead_id": "kube-d2", "at": t_skip - 3600.0, "outcome": "auto_closed", "fingerprint": fp_down, "detail": "ac"},
+                ]
+            },
+            now=t_skip - 3600.0,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-down1",
+            issue_id="kube-down1",
+            repo="kube-lvl47",
+            verdict="manual_decision",
+            reason="operator_skipped:dec-down",
+            snooze_until=ext_snooze,
+            now=t_skip,
+        )
+        alert_down = {
+            "labels": {"alertname": "ExtSkipDowngrade", "namespace": "monitoring", "app": "svc-down", "severity": "warning"},
+            "annotations": {"summary": "Downgrade check"},
+        }
+        cfg_down = self._cfg(use_jev=False, flap_window_s=7 * 86400.0, flap_cooldown_s=86400.0, flap_action="downgrade_propose")
+        now_box[0] = t_skip + 48 * 3600.0
+        created_down: list[dict] = []
+        r_down = _make_watcher(now_box, [alert_down], created_down).tick(cfg_override=cfg_down, force=True)
+        self.assertEqual(len(r_down["created"]), 1)
+        self.assertEqual(r_down["created"][0]["flap_downgrade"]["reason"], "manual_decision_downgrade")
+        self.assertIn("reason=manual_decision_downgrade", created_down[0]["description"])
+
+        for suffix, bid, snooze_val in (("Zero", "kube-z1", 0.0), ("Past", "kube-past1", t_skip + 3600.0)):
+            fp_edge = f"kube-alert:bay:ExtSkip{suffix}:monitoring:svc-{suffix.lower()}"
+            self.ledger.upsert_kube_watch_item(
+                fingerprint=fp_edge,
+                source_type="alertmanager",
+                cluster="bay",
+                repo_name="kube-lvl47",
+                repo_root=str(self.kube_repo),
+                title=f"[kube/bay] ExtSkip{suffix} (monitoring/svc-{suffix.lower()})",
+                severity="warning",
+                bead_id=bid,
+                status="resolved",
+                meta={
+                    "recurrence_history": [
+                        {"bead_id": f"{bid}-a", "at": t_skip - 7200.0, "outcome": "auto_closed", "fingerprint": fp_edge, "detail": "ac"},
+                        {"bead_id": f"{bid}-b", "at": t_skip - 3600.0, "outcome": "auto_closed", "fingerprint": fp_edge, "detail": "ac"},
+                    ]
+                },
+                now=t_skip - 3600.0,
+            )
+            self.ledger.upsert_proactive_triage(
+                dedupe_key=f"kube-lvl47:{bid}",
+                issue_id=bid,
+                repo="kube-lvl47",
+                verdict="manual_decision",
+                reason=f"operator_skipped:dec-{suffix.lower()}",
+                snooze_until=snooze_val,
+                now=t_skip,
+            )
+            alert_edge = {
+                "labels": {
+                    "alertname": f"ExtSkip{suffix}",
+                    "namespace": "monitoring",
+                    "app": f"svc-{suffix.lower()}",
+                    "severity": "warning",
+                },
+                "annotations": {"summary": f"Edge {suffix}"},
+            }
+            now_box[0] = t_skip + 48 * 3600.0
+            created_edge: list[dict] = []
+            r_edge = _make_watcher(now_box, [alert_edge], created_edge).tick(cfg_override=cfg_sup, force=True)
+            self.assertEqual(len(r_edge["created"]), 1)
+            self.assertEqual(r_edge["created"][0]["flap_downgrade"]["reason"], "flapping_post_cooldown")
+
+        fp_multi = "kube-alert:bay:ExtSkipMulti:monitoring:svc-multi"
+        longer_snooze = t_skip + 120 * 3600.0
+        shorter_snooze = t_skip + 72 * 3600.0
+        self.ledger.upsert_kube_watch_item(
+            fingerprint=fp_multi,
+            source_type="alertmanager",
+            cluster="bay",
+            repo_name="kube-lvl47",
+            repo_root=str(self.kube_repo),
+            title="[kube/bay] ExtSkipMulti (monitoring/svc-multi)",
+            severity="warning",
+            bead_id="kube-multi-skip",
+            status="resolved",
+            meta={
+                "recurrence_history": [
+                    {"bead_id": "kube-multi-skip", "at": t_skip - 7200.0, "outcome": "operator_skipped", "fingerprint": fp_multi, "detail": "dec-long"},
+                    {"bead_id": "kube-multi-man", "at": t_skip - 3600.0, "outcome": "manual_decision_snoozed", "fingerprint": fp_multi, "detail": "human"},
+                ]
+            },
+            now=t_skip - 3600.0,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-multi-skip",
+            issue_id="kube-multi-skip",
+            repo="kube-lvl47",
+            verdict="manual_decision",
+            reason="operator_skipped:dec-long",
+            snooze_until=longer_snooze,
+            now=t_skip,
+        )
+        self.ledger.upsert_proactive_triage(
+            dedupe_key="kube-lvl47:kube-multi-man",
+            issue_id="kube-multi-man",
+            repo="kube-lvl47",
+            verdict="manual_decision",
+            reason="human_hold",
+            snooze_until=shorter_snooze,
+            now=t_skip,
+        )
+        alert_multi = {
+            "labels": {"alertname": "ExtSkipMulti", "namespace": "monitoring", "app": "svc-multi", "severity": "warning"},
+            "annotations": {"summary": "Multi linked"},
+        }
+        now_box[0] = t_skip + 48 * 3600.0
+        created_multi: list[dict] = []
+        r_multi = _make_watcher(now_box, [alert_multi], created_multi).tick(cfg_override=cfg_sup, force=True)
+        self.assertEqual(created_multi, [])
+        self.assertEqual(r_multi["updated"][0]["action"], "triage_snoozed")
+        self.assertEqual(r_multi["updated"][0]["bead_id"], "kube-multi-skip")
+        self.assertAlmostEqual(r_multi["updated"][0]["flap_cooldown_until"], longer_snooze, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
