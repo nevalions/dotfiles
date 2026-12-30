@@ -76,6 +76,13 @@ class AgyProxyTests(unittest.TestCase):
                         ),
                         "socks5h://100.64.0.16:1080",
                     )
+                    self.assertEqual(
+                        agy_proxy.resolve_agy_proxy_url(
+                            {"HOST": "asus-nix"},
+                            zshrc_local_path=Path("/nonexistent/.zshrc.local"),
+                        ),
+                        "socks5h://100.64.0.16:1080",
+                    )
                 self.assertEqual(
                     agy_proxy.resolve_agy_proxy_url(
                         {"HOST": "bay-claw", "AGY_MESH_PROXY_URL": f"socks5h://127.0.0.1:{open_port}"},
@@ -93,6 +100,13 @@ class AgyProxyTests(unittest.TestCase):
                 self.assertEqual(
                     agy_proxy.resolve_agy_proxy_url(
                         {"HOST": "archlinux", "AGY_MESH_PROXY_URL": f"socks5h://127.0.0.1:{closed_port}"},
+                        zshrc_local_path=Path("/nonexistent/.zshrc.local"),
+                    ),
+                    f"socks5h://127.0.0.1:{closed_port}",
+                )
+                self.assertEqual(
+                    agy_proxy.resolve_agy_proxy_url(
+                        {"HOST": "asus-nix", "AGY_MESH_PROXY_URL": f"socks5h://127.0.0.1:{closed_port}"},
                         zshrc_local_path=Path("/nonexistent/.zshrc.local"),
                     ),
                     f"socks5h://127.0.0.1:{closed_port}",

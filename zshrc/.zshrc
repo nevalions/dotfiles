@@ -458,7 +458,7 @@ _agy_default_proxy() {
     return 0
   fi
 
-  if [[ $host == archlinux ]] || {
+  if [[ $host == archlinux || $host == asus-nix ]] || {
     command -v systemctl >/dev/null 2>&1 && {
       systemctl is-enabled --quiet k8s-tunnel.service 2>/dev/null ||
       systemctl --user is-enabled --quiet k8s-tunnel.service 2>/dev/null ||

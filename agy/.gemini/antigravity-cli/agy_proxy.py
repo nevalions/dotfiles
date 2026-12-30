@@ -157,7 +157,7 @@ def resolve_agy_proxy_url(
     if parsed and _tcp_reachable(parsed[0], parsed[1], timeout_s=probe_timeout_s):
         return mesh_proxy
 
-    if host == "archlinux" or (
+    if host in {"archlinux", "asus-nix"} or (
         _systemctl_check("is-enabled", "k8s-tunnel.service")
         or _systemctl_check("is-enabled", "k8s-tunnel.service", user=True)
         or _systemctl_check("is-active", "k8s-tunnel.service")
