@@ -9,12 +9,19 @@ from pathlib import Path
 import re
 from typing import Any, Callable, Mapping, Sequence
 
-from lib.beads import EXCLUDED_STATUSES, create_bead, list_open_beads
+from lib.beads import EXCLUDED_STATUSES, add_bead_dependency, create_bead, list_open_beads
+from lib.repo_init_alerts import scrub_repo_init_secrets
 
 DEFAULT_DOMAIN = "butakov.su"
 DEFAULT_ONBOARD_TARGETS: tuple[str, ...] = ("ci-images", "ansible", "kube-lvl47", "new-repo")
 DEFAULT_SKIP_REPOS: tuple[str, ...] = ("dotfiles", "ansible", "ci-images", "kube-lvl47")
 DEFAULT_ONBOARD_LABELS: tuple[str, ...] = ("auto-factory", "onboarding", "repo-init")
+DEFAULT_CI_REQUIRED_SECRETS: tuple[str, ...] = ("HARBOR_USERNAME", "HARBOR_PASSWORD")
+DEFAULT_CI_REQUIRED_VARIABLES: tuple[str, ...] = ("HARBOR_JOB_IMAGE", "HARBOR_FALLBACK_IMAGE")
+CI_PREREQUISITE_TARGETS: tuple[str, ...] = ("ci-images", "kube-lvl47")
+CI_GATED_LABEL = "ci-gated"
+DEFAULT_FORGEJO_API_BASE = "https://git.butakov.su/api/v1"
+DEFAULT_CI_READINESS_TIMEOUT = 15.0
 DEFAULT_PRIORITY = 2
 PINNED_UBUNTU_CI_IMAGE = (
     "docker.butakov.su/ci/ubuntu-ci@sha256:7bed1c708c896ef0706b1bb517fb98c04ab72cbf9f68b8a5b80427a0ea7bd496"
@@ -23,6 +30,14 @@ PINNED_UBUNTU_CI_IMAGE = (
 _RFC1123_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NON_SUBDOMAIN_CHAR_RE = re.compile(r"[^a-z0-9-]+")
 _MULTI_HYPHEN_RE = re.compile(r"-{2,}")
+_CI_KEY_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_ONBOARD_MARKER_RE = re.compile(r"marker:\s*repo-onboard:([^\s:/]+/[^\s:]+):([a-z0-9-]+)", re.IGNORECASE)
+_REQUIRES_CI_RE = re.compile(r"requires-ci-readiness:\s*([^\s,]+)", re.IGNORECASE)
+_BLOCKED_BY_REPOS_RE = re.compile(r"blocked-by-repos:\s*(.+)", re.IGNORECASE)
+_UPSTREAM_BEADS_RE = re.compile(r"upstream beads:\s*(.+)", re.IGNORECASE)
+_REPOSITORY_HEADER_RE = re.compile(r"^repository:\s*([^\s,]+)", re.IGNORECASE | re.MULTILINE)
+_CI_WORKFLOW_SCOPE_RE = re.compile(r"(\.forgejo/workflows/ci\.yml|forgejo\s+ci\s+workflow)", re.IGNORECASE)
 
 _TARGET_KEYWORDS: dict[str, tuple[str, ...]] = {
     "ci-images": (
@@ -127,6 +142,48 @@ def _parse_str_tuple(value: Any, *, field_name: str, lower: bool = False) -> tup
     return tuple(items)
 
 
+def _parse_ci_key_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"Invalid {field_name}: expected a list of variable/secret names")
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            raise ValueError(f"Invalid {field_name} entry: {raw!r} (expected string)")
+        cleaned = raw.strip()
+        if not cleaned or not _CI_KEY_NAME_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid {field_name} entry {raw!r}: must match [A-Za-z_][A-Za-z0-9_]*"
+            )
+        norm = cleaned.upper()
+        if norm not in seen:
+            seen.add(norm)
+            items.append(norm)
+    return tuple(items)
+
+
+def parse_repo_slug(repo: str, *, default_owner: str = "nevalions") -> tuple[str, str]:
+    raw = str(repo or "").strip().strip("/")
+    if not raw or ".." in raw:
+        raise ValueError(f"Invalid repository slug: {repo!r}")
+    parts = raw.split("/")
+    if len(parts) == 1:
+        owner = str(default_owner or "").strip()
+        name = parts[0].strip()
+    elif len(parts) == 2:
+        owner = parts[0].strip()
+        name = parts[1].strip()
+    else:
+        raise ValueError(f"Invalid repository slug {repo!r}: expected <owner>/<name> or <name>")
+    if name.endswith(".git"):
+        name = name[:-4]
+    if not owner or not _REPO_SEGMENT_RE.match(owner) or ".." in owner:
+        raise ValueError(f"Invalid repository owner {owner!r} in {repo!r}")
+    if not name or not _REPO_SEGMENT_RE.match(name) or ".." in name:
+        raise ValueError(f"Invalid repository name {name!r} in {repo!r}")
+    return (owner, name)
+
+
 def _validate_targets(targets: tuple[str, ...]) -> tuple[str, ...]:
     if not targets:
         return ()
@@ -158,6 +215,9 @@ class RepoInitConfig:
     priority: int = DEFAULT_PRIORITY
     auto_fleet_sync: bool = True
     auto_register_proactive: bool = True
+    ci_required_secrets: tuple[str, ...] = DEFAULT_CI_REQUIRED_SECRETS
+    ci_required_variables: tuple[str, ...] = DEFAULT_CI_REQUIRED_VARIABLES
+    new_repo_auto_factory: bool = True
 
     @property
     def effective_edge_target(self) -> str:
@@ -181,6 +241,9 @@ class RepoInitConfig:
             "priority": int(self.priority),
             "auto_fleet_sync": bool(self.auto_fleet_sync),
             "auto_register_proactive": bool(self.auto_register_proactive),
+            "ci_required_secrets": list(self.ci_required_secrets),
+            "ci_required_variables": list(self.ci_required_variables),
+            "new_repo_auto_factory": bool(self.new_repo_auto_factory),
         }
 
 
@@ -351,6 +414,21 @@ def load_repo_init_config(
         if "auto_register_proactive" in data
         else True
     )
+    new_repo_auto_factory = (
+        _parse_bool(data["new_repo_auto_factory"], field_name="new_repo_auto_factory")
+        if "new_repo_auto_factory" in data
+        else True
+    )
+    ci_required_secrets = (
+        _parse_ci_key_tuple(data["ci_required_secrets"], field_name="ci_required_secrets")
+        if "ci_required_secrets" in data
+        else DEFAULT_CI_REQUIRED_SECRETS
+    )
+    ci_required_variables = (
+        _parse_ci_key_tuple(data["ci_required_variables"], field_name="ci_required_variables")
+        if "ci_required_variables" in data
+        else DEFAULT_CI_REQUIRED_VARIABLES
+    )
     default_domain = (
         normalize_domain(str(data["default_domain"])) if "default_domain" in data else DEFAULT_DOMAIN
     )
@@ -397,6 +475,11 @@ def load_repo_init_config(
         auto_register_proactive = _parse_bool(
             raw_env_register, field_name="FACTORY_REPO_INIT_AUTO_REGISTER_PROACTIVE"
         )
+    raw_env_new_repo_af = active_env.get("FACTORY_REPO_INIT_NEW_REPO_AUTO_FACTORY")
+    if raw_env_new_repo_af is not None and str(raw_env_new_repo_af).strip() != "":
+        new_repo_auto_factory = _parse_bool(
+            raw_env_new_repo_af, field_name="FACTORY_REPO_INIT_NEW_REPO_AUTO_FACTORY"
+        )
     raw_env_domain = active_env.get("FACTORY_REPO_INIT_DEFAULT_DOMAIN")
     if raw_env_domain is not None and str(raw_env_domain).strip() != "":
         default_domain = normalize_domain(str(raw_env_domain))
@@ -422,6 +505,9 @@ def load_repo_init_config(
         priority=priority,
         auto_fleet_sync=auto_fleet_sync,
         auto_register_proactive=auto_register_proactive,
+        ci_required_secrets=ci_required_secrets,
+        ci_required_variables=ci_required_variables,
+        new_repo_auto_factory=new_repo_auto_factory,
     )
 
 
@@ -430,6 +516,8 @@ def save_repo_init_config(cfg: RepoInitConfig, config_path: str | Path | None = 
     if cfg.edge_target:
         normalize_edge_target(cfg.edge_target, cfg.default_domain)
     _validate_targets(cfg.onboard_targets)
+    _parse_ci_key_tuple(cfg.ci_required_secrets, field_name="ci_required_secrets")
+    _parse_ci_key_tuple(cfg.ci_required_variables, field_name="ci_required_variables")
     if not (0 <= int(cfg.priority) <= 4):
         raise ValueError(f"Invalid priority {cfg.priority!r}: expected integer 0..4")
     path = Path(config_path).expanduser() if config_path is not None else default_repo_init_config_path()
@@ -705,6 +793,389 @@ def resolve_onboard_repo_path(target: str, new_repo_dir: Path, cfg: RepoInitConf
     raise ValueError(f"Unknown onboarding target: {target!r}")
 
 
+def _extract_ci_names(
+    items: Any,
+    *,
+    kind: str,
+) -> tuple[set[str], list[str]]:
+    if not isinstance(items, list):
+        raise ValueError(f"malformed {kind} payload: expected list")
+    present: set[str] = set()
+    secret_values: list[str] = []
+    for entry in items:
+        if isinstance(entry, str):
+            name = entry.strip().upper()
+            if name:
+                present.add(name)
+            continue
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"malformed {kind} entry: expected object or string")
+        name = str(entry.get("name") or "").strip().upper()
+        if not name:
+            continue
+        if kind == "variables" and "data" in entry:
+            raw_val = entry.get("data")
+            val_text = "" if raw_val is None else str(raw_val)
+            if val_text.strip():
+                secret_values.append(val_text)
+                present.add(name)
+            continue
+        present.add(name)
+    return present, secret_values
+
+
+def _fetch_forgejo_actions_items(
+    client: Any,
+    owner: str,
+    name: str,
+    kind: str,
+    *,
+    limit: int = 50,
+    max_pages: int = 20,
+) -> list[Any]:
+    collected: list[Any] = []
+    for page in range(1, max_pages + 1):
+        path = f"/repos/{owner}/{name}/actions/{kind}?page={page}&limit={limit}"
+        payload = client.request("GET", path, retry_404=False)
+        if not isinstance(payload, list):
+            raise ValueError(f"malformed {kind} response: expected JSON array")
+        collected.extend(payload)
+        if len(payload) < limit:
+            break
+    return collected
+
+
+def check_ci_readiness(
+    repo: str,
+    *,
+    owner: str = "",
+    cfg: RepoInitConfig | None = None,
+    required_secrets: Sequence[str] | None = None,
+    required_variables: Sequence[str] | None = None,
+    api_base: str | None = None,
+    token: str | None = None,
+    token_file: str | Path | None = None,
+    timeout: float = DEFAULT_CI_READINESS_TIMEOUT,
+    client: Any = None,
+    list_secrets_fn: Callable[[str, str], Any] | None = None,
+    list_variables_fn: Callable[[str, str], Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only fail-closed Forgejo Actions secret/variable existence check (names only)."""
+    default_owner = owner.strip() or "nevalions"
+    active_secrets_to_scrub: list[str] = []
+    if token:
+        active_secrets_to_scrub.append(token)
+
+    try:
+        if cfg is not None:
+            active_cfg = cfg
+        elif required_secrets is None or required_variables is None:
+            active_cfg = load_repo_init_config()
+        else:
+            active_cfg = RepoInitConfig()
+        req_secrets = _parse_ci_key_tuple(
+            required_secrets if required_secrets is not None else active_cfg.ci_required_secrets,
+            field_name="required_secrets",
+        )
+        req_vars = _parse_ci_key_tuple(
+            required_variables if required_variables is not None else active_cfg.ci_required_variables,
+            field_name="required_variables",
+        )
+    except ValueError as exc:
+        err_msg = scrub_repo_init_secrets(str(exc), active_secrets_to_scrub)
+        return {
+            "ok": False,
+            "ready": False,
+            "repo": str(repo or "").strip(),
+            "owner": default_owner,
+            "name": "",
+            "required_secrets": [],
+            "required_variables": [],
+            "present_secrets": [],
+            "missing_secrets": [],
+            "present_variables": [],
+            "missing_variables": [],
+            "missing": [],
+            "reason": f"invalid_config: {err_msg}",
+            "error_code": "invalid_config",
+            "error": err_msg,
+        }
+
+    def _fail_payload(
+        *,
+        slug: str,
+        resolved_owner: str,
+        resolved_name: str,
+        error_code: str,
+        error: str,
+        present_secrets: list[str] | None = None,
+        missing_secrets: list[str] | None = None,
+        present_variables: list[str] | None = None,
+        missing_variables: list[str] | None = None,
+    ) -> dict[str, Any]:
+        eff_present_s = list(present_secrets or [])
+        eff_missing_s = list(req_secrets) if missing_secrets is None else list(missing_secrets)
+        eff_present_v = list(present_variables or [])
+        eff_missing_v = list(req_vars) if missing_variables is None else list(missing_variables)
+        missing = [f"secret:{k}" for k in eff_missing_s] + [f"variable:{k}" for k in eff_missing_v]
+        clean_err = scrub_repo_init_secrets(error, active_secrets_to_scrub)
+        return {
+            "ok": False,
+            "ready": False,
+            "repo": slug,
+            "owner": resolved_owner,
+            "name": resolved_name,
+            "required_secrets": list(req_secrets),
+            "required_variables": list(req_vars),
+            "present_secrets": eff_present_s,
+            "missing_secrets": eff_missing_s,
+            "present_variables": eff_present_v,
+            "missing_variables": eff_missing_v,
+            "missing": missing,
+            "reason": f"{error_code}: {clean_err}" if clean_err else error_code,
+            "error_code": error_code,
+            "error": clean_err,
+        }
+
+    try:
+        resolved_owner, resolved_name = parse_repo_slug(repo, default_owner=default_owner)
+    except ValueError as exc:
+        return _fail_payload(
+            slug=str(repo or "").strip(),
+            resolved_owner=default_owner,
+            resolved_name="",
+            error_code="invalid_repo_slug",
+            error=str(exc),
+        )
+
+    slug = f"{resolved_owner}/{resolved_name}"
+    from lib.forgejo_pr import ForgejoAPIError, ForgejoClient, load_forgejo_token
+
+    active_client = client
+    if active_client is None and (list_secrets_fn is None or list_variables_fn is None):
+        resolved_token = str(token or "").strip()
+        if not resolved_token:
+            try:
+                tok_path = Path(token_file).expanduser() if token_file is not None else None
+                resolved_token = load_forgejo_token(tok_path)
+            except Exception as exc:
+                return _fail_payload(
+                    slug=slug,
+                    resolved_owner=resolved_owner,
+                    resolved_name=resolved_name,
+                    error_code="missing_token",
+                    error=str(exc),
+                )
+        active_secrets_to_scrub.append(resolved_token)
+        active_client = ForgejoClient(
+            (api_base or os.environ.get("FORGEJO_API") or DEFAULT_FORGEJO_API_BASE).strip().rstrip("/"),
+            resolved_token,
+            timeout=timeout,
+            attempts=1,
+        )
+
+    def _classify_exc(exc: Exception) -> tuple[str, str]:
+        if isinstance(exc, ForgejoAPIError):
+            if exc.status is not None:
+                return (f"http_{exc.status}", f"Forgejo API HTTP {exc.status} on {exc.path}")
+            return ("transport_error", f"Forgejo API transport error on {exc.path}: {exc.body}")
+        if isinstance(exc, ValueError):
+            return ("malformed_response", str(exc))
+        if isinstance(exc, (OSError, TimeoutError)):
+            return ("transport_error", str(exc))
+        return ("check_failed", str(exc))
+
+    present_s_set: set[str] = set()
+    missing_s: list[str] = []
+    present_s: list[str] = []
+    secrets_err: tuple[str, str] | None = None
+    try:
+        raw_secrets = (
+            list_secrets_fn(resolved_owner, resolved_name)
+            if list_secrets_fn is not None
+            else _fetch_forgejo_actions_items(active_client, resolved_owner, resolved_name, "secrets")
+        )
+        present_s_set, extra_scrub_s = _extract_ci_names(raw_secrets, kind="secrets")
+        active_secrets_to_scrub.extend(extra_scrub_s)
+        present_s = [k for k in req_secrets if k in present_s_set]
+        missing_s = [k for k in req_secrets if k not in present_s_set]
+    except Exception as exc:
+        secrets_err = _classify_exc(exc)
+        present_s = []
+        missing_s = list(req_secrets)
+
+    present_v_set: set[str] = set()
+    missing_v: list[str] = []
+    present_v: list[str] = []
+    vars_err: tuple[str, str] | None = None
+    try:
+        raw_vars = (
+            list_variables_fn(resolved_owner, resolved_name)
+            if list_variables_fn is not None
+            else _fetch_forgejo_actions_items(active_client, resolved_owner, resolved_name, "variables")
+        )
+        present_v_set, extra_scrub_v = _extract_ci_names(raw_vars, kind="variables")
+        active_secrets_to_scrub.extend(extra_scrub_v)
+        present_v = [k for k in req_vars if k in present_v_set]
+        missing_v = [k for k in req_vars if k not in present_v_set]
+    except Exception as exc:
+        vars_err = _classify_exc(exc)
+        present_v = []
+        missing_v = list(req_vars)
+
+    if secrets_err is not None or vars_err is not None:
+        first_code, first_msg = secrets_err if secrets_err is not None else vars_err
+        if secrets_err is not None and vars_err is not None and vars_err[1] != secrets_err[1]:
+            first_msg = f"{secrets_err[1]}; {vars_err[1]}"
+        return _fail_payload(
+            slug=slug,
+            resolved_owner=resolved_owner,
+            resolved_name=resolved_name,
+            error_code=first_code,
+            error=first_msg,
+            present_secrets=present_s,
+            missing_secrets=missing_s,
+            present_variables=present_v,
+            missing_variables=missing_v,
+        )
+
+    missing = [f"secret:{k}" for k in missing_s] + [f"variable:{k}" for k in missing_v]
+    ready = len(missing) == 0
+    reason = "ready" if ready else "missing: " + ", ".join(missing)
+    return {
+        "ok": True,
+        "ready": ready,
+        "repo": slug,
+        "owner": resolved_owner,
+        "name": resolved_name,
+        "required_secrets": list(req_secrets),
+        "required_variables": list(req_vars),
+        "present_secrets": present_s,
+        "missing_secrets": missing_s,
+        "present_variables": present_v,
+        "missing_variables": missing_v,
+        "missing": missing,
+        "reason": reason,
+        "error_code": "",
+        "error": "",
+    }
+
+
+def parse_ci_onboarding_prerequisites(
+    *,
+    title: str = "",
+    description: str = "",
+    notes: str = "",
+    labels: Sequence[str] = (),
+    repo: str = "",
+) -> dict[str, Any]:
+    """Detect gated `new-repo` CI onboarding beads and extract cross-repo prerequisites."""
+    body_text = "\n".join(part for part in (str(description or ""), str(notes or "")) if part)
+    full_text = "\n".join(part for part in (str(title or ""), body_text) if part)
+    label_set = {str(lbl or "").strip().lower() for lbl in (labels or ()) if str(lbl or "").strip()}
+
+    marker_match = _ONBOARD_MARKER_RE.search(body_text)
+    marker_slug = ""
+    marker_target = ""
+    if marker_match:
+        marker_slug = marker_match.group(1).strip()
+        marker_target = marker_match.group(2).strip().lower()
+        if marker_target in ("ci-images", "ansible", "kube-lvl47"):
+            return {
+                "is_ci_onboarding": False,
+                "target_repo": "",
+                "blocked_by_repos": (),
+                "requires_ci_readiness": False,
+            }
+
+    req_match = _REQUIRES_CI_RE.search(body_text)
+    has_requires_ci = req_match is not None
+    has_new_repo_marker = marker_target == "new-repo"
+    has_ci_gated_label = CI_GATED_LABEL in label_set
+    has_onboard_label = bool(label_set & {"onboarding", "repo-init"})
+    has_ci_scope = _CI_WORKFLOW_SCOPE_RE.search(full_text) is not None
+
+    is_ci_onboarding = bool(
+        has_requires_ci
+        or has_new_repo_marker
+        or has_ci_gated_label
+        or (has_onboard_label and has_ci_scope)
+    )
+    if not is_ci_onboarding:
+        return {
+            "is_ci_onboarding": False,
+            "target_repo": "",
+            "blocked_by_repos": (),
+            "requires_ci_readiness": False,
+        }
+
+    target_repo = ""
+    if req_match:
+        target_repo = req_match.group(1).strip()
+    elif has_new_repo_marker and marker_slug:
+        target_repo = marker_slug
+    else:
+        repo_hdr_match = _REPOSITORY_HEADER_RE.search(body_text)
+        if repo_hdr_match:
+            target_repo = repo_hdr_match.group(1).strip()
+        elif repo:
+            clean_repo = str(repo).strip()
+            target_repo = clean_repo if "/" in clean_repo else f"nevalions/{clean_repo}"
+
+    prereq_pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def _add_pair(prereq_repo: str, prereq_id: str) -> None:
+        r = str(prereq_repo or "").strip().lower()
+        i = str(prereq_id or "").strip()
+        if r and i and (r, i) not in seen_pairs:
+            seen_pairs.add((r, i))
+            prereq_pairs.append((r, i))
+
+    for match in _BLOCKED_BY_REPOS_RE.finditer(body_text):
+        for chunk in match.group(1).split(","):
+            token = chunk.strip()
+            if ":" in token:
+                p_repo, p_id = token.split(":", 1)
+                _add_pair(p_repo, p_id)
+
+    for match in _UPSTREAM_BEADS_RE.finditer(body_text):
+        for chunk in match.group(1).split(","):
+            token = chunk.strip()
+            if "=" in token:
+                p_repo, p_id = token.split("=", 1)
+                if p_repo.strip().lower() in CI_PREREQUISITE_TARGETS:
+                    _add_pair(p_repo, p_id)
+
+    return {
+        "is_ci_onboarding": True,
+        "target_repo": target_repo,
+        "blocked_by_repos": tuple(prereq_pairs),
+        "requires_ci_readiness": True,
+    }
+
+
+def _labels_for_onboard_target(target: str, cfg: RepoInitConfig) -> tuple[str, ...]:
+    base = list(cfg.labels)
+    if target != "new-repo":
+        return tuple(base)
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in base:
+        lbl = str(raw or "").strip()
+        if not lbl:
+            continue
+        low = lbl.lower()
+        if not cfg.new_repo_auto_factory and low == "auto-factory":
+            continue
+        if low not in seen:
+            seen.add(low)
+            out.append(lbl)
+    if CI_GATED_LABEL not in seen:
+        out.append(CI_GATED_LABEL)
+    return tuple(out)
+
+
 def onboard_correlation_key(owner: str, name: str) -> str:
     return f"repo-onboard:{owner.strip()}/{name.strip()}"
 
@@ -781,6 +1252,15 @@ def _build_single_onboard_spec(
         header_lines.append(origin_line)
     if upstream_line:
         header_lines.append(upstream_line)
+    if target == "new-repo":
+        blocked_pairs = [
+            f"{k}:{v}"
+            for k, v in upstream_ids.items()
+            if k in CI_PREREQUISITE_TARGETS and str(v or "").strip()
+        ]
+        if blocked_pairs:
+            header_lines.append("Blocked-By-Repos: " + ", ".join(blocked_pairs))
+        header_lines.append(f"Requires-CI-Readiness: {repo_slug}")
     header = "\n".join(header_lines)
 
     if target == "ci-images":
@@ -822,6 +1302,9 @@ def _build_single_onboard_spec(
         description = (
             f"{header}\n\n"
             "Scope:\n"
+            "- Prerequisite gate: NEVER commit or push .forgejo/workflows/ci.yml before upstream "
+            "ci-images and kube-lvl47 onboarding beads are closed AND "
+            f"`factory-ctl repo-init-check {repo_slug} --json` reports `ready: true`.\n"
             "- Add .forgejo/workflows/ci.yml:\n"
             "  - Explicit container.credentials (HARBOR_USERNAME / HARBOR_PASSWORD) on every docker.butakov.su/ci/* job.\n"
             "  - Never invoke uvx in ci/python-uv (use uv tool install or uv sync --frozen && uv run).\n"
@@ -874,6 +1357,14 @@ def build_onboard_bead_specs(
             upstream_ids=active_upstream,
         )
         spec["repo_path"] = str(target_path)
+        spec["labels"] = list(_labels_for_onboard_target(target, cfg))
+        if target == "new-repo":
+            spec["requires_ci_readiness"] = f"{owner}/{name}"
+            spec["blocked_by_repos"] = [
+                f"{k}:{v}"
+                for k, v in active_upstream.items()
+                if k in CI_PREREQUISITE_TARGETS and str(v or "").strip()
+            ]
         specs.append(spec)
     return specs
 
@@ -889,6 +1380,7 @@ def run_repo_init_onboarding(
     dry_run: bool = False,
     list_open_fn: Callable[[Path], tuple[list[Any], str | None]] | None = None,
     create_bead_fn: Callable[..., Any] | None = None,
+    add_dep_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     domain = normalize_domain(cfg.default_domain)
     edge_target = cfg.effective_edge_target
@@ -904,17 +1396,22 @@ def run_repo_init_onboarding(
             subdomain=subdomain,
             issue_id=issue_id,
         )
-        planned_targets = [
-            {
+        planned_targets = []
+        for spec in specs:
+            planned_entry: dict[str, Any] = {
                 "target": spec["target"],
                 "repo_path": spec["repo_path"],
                 "status": "planned",
                 "title": spec["title"],
                 "marker": spec["marker"],
                 "description": spec["description"],
+                "labels": list(spec["labels"]),
             }
-            for spec in specs
-        ]
+            if spec["target"] == "new-repo":
+                planned_entry["requires_ci_readiness"] = spec.get("requires_ci_readiness", f"{owner}/{name}")
+                planned_entry["blocked_by_repos"] = list(spec.get("blocked_by_repos") or ())
+                planned_entry["wired_blocks"] = []
+            planned_targets.append(planned_entry)
         return {
             "enabled": True,
             "dry_run": True,
@@ -937,8 +1434,10 @@ def run_repo_init_onboarding(
     use_default_list = list_open_fn is None
     active_list_fn = list_open_fn if list_open_fn is not None else list_open_beads
     active_create_fn = create_bead_fn if create_bead_fn is not None else create_bead
+    active_add_dep_fn = add_dep_fn if add_dep_fn is not None else add_bead_dependency
 
     upstream_ids: dict[str, str] = {}
+    target_paths: dict[str, Path] = {}
     results: list[dict[str, Any]] = []
     failed_targets: list[str] = []
     created_count = 0
@@ -949,6 +1448,7 @@ def run_repo_init_onboarding(
         target_path = resolve_onboard_repo_path(target, repo_dir, cfg)
         if target_path is None:
             continue
+        target_labels = _labels_for_onboard_target(target, cfg)
         spec = _build_single_onboard_spec(
             target=target,
             owner=owner,
@@ -964,7 +1464,16 @@ def run_repo_init_onboarding(
             "repo_path": str(target_path),
             "title": spec["title"],
             "marker": spec["marker"],
+            "labels": list(target_labels),
         }
+        if target == "new-repo":
+            entry["requires_ci_readiness"] = f"{owner}/{name}"
+            entry["blocked_by_repos"] = [
+                f"{k}:{v}"
+                for k, v in upstream_ids.items()
+                if k in CI_PREREQUISITE_TARGETS and str(v or "").strip()
+            ]
+            entry["wired_blocks"] = []
 
         if use_default_list and not target_path.is_dir():
             entry["status"] = "failed"
@@ -992,40 +1501,61 @@ def run_repo_init_onboarding(
             target=target,
             title=spec["title"],
         )
+        bead_id = ""
         if existing is not None:
-            existing_id = _issue_field(existing, "id")
+            bead_id = _issue_field(existing, "id")
             entry["status"] = "existing"
-            entry["bead_id"] = existing_id
-            if existing_id:
-                upstream_ids[target] = existing_id
+            entry["bead_id"] = bead_id
+            if bead_id:
+                upstream_ids[target] = bead_id
+                target_paths[target] = target_path.resolve()
             existing_count += 1
-            results.append(entry)
-            continue
+        else:
+            try:
+                created = active_create_fn(
+                    target_path,
+                    spec["title"],
+                    description=spec["description"],
+                    priority=cfg.priority,
+                    issue_type="task",
+                    labels=target_labels,
+                )
+            except Exception as exc:
+                entry["status"] = "failed"
+                entry["error"] = f"Failed to create bead in {target_path}: {exc}"
+                failed_targets.append(target)
+                results.append(entry)
+                continue
 
-        try:
-            created = active_create_fn(
-                target_path,
-                spec["title"],
-                description=spec["description"],
-                priority=cfg.priority,
-                issue_type="task",
-                labels=cfg.labels,
-            )
-        except Exception as exc:
-            entry["status"] = "failed"
-            entry["error"] = f"Failed to create bead in {target_path}: {exc}"
-            failed_targets.append(target)
-            results.append(entry)
-            continue
+            bead_id = _issue_field(created, "id")
+            entry["status"] = "created"
+            entry["bead_id"] = bead_id
+            if bead_id:
+                upstream_ids[target] = bead_id
+                target_paths[target] = target_path.resolve()
+            created_count += 1
+            if target == "new-repo":
+                new_repo_bead_created = True
 
-        created_id = _issue_field(created, "id")
-        entry["status"] = "created"
-        entry["bead_id"] = created_id
-        if created_id:
-            upstream_ids[target] = created_id
-        created_count += 1
-        if target == "new-repo":
-            new_repo_bead_created = True
+        if target == "new-repo" and bead_id:
+            resolved_target = target_path.resolve()
+            wired_blocks: list[str] = []
+            for prereq_target in CI_PREREQUISITE_TARGETS:
+                prereq_id = upstream_ids.get(prereq_target, "")
+                prereq_path = target_paths.get(prereq_target)
+                if not prereq_id or prereq_id == bead_id or prereq_path != resolved_target:
+                    continue
+                try:
+                    active_add_dep_fn(target_path, bead_id, prereq_id, dep_type="blocks")
+                except Exception as exc:
+                    entry["status"] = "failed"
+                    entry["error"] = f"Failed to wire blocks dependency {bead_id} -> {prereq_id}: {exc}"
+                    if target not in failed_targets:
+                        failed_targets.append(target)
+                    break
+                wired_blocks.append(prereq_id)
+            entry["wired_blocks"] = wired_blocks
+
         results.append(entry)
 
     return {

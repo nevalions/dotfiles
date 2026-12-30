@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,12 +24,14 @@ from lib.proactive import (  # noqa: E402
     ProactiveCandidate,
     ProactiveConfig,
     ProactiveTickPlan,
+    check_ci_onboarding_prerequisites,
     check_fresh_bead_status,
     check_host_hardware_capability,
     check_repo_readiness,
     detect_desktop_hardware_requirements,
     evaluate_proactive_tick,
     execute_proactive_plan,
+    extract_open_blocking_dependencies,
     gather_proactive_candidates,
     load_proactive_config,
     probe_local_desktop_capability,
@@ -789,6 +792,224 @@ class TestProactiveAdmissionPreflight(unittest.TestCase):
         self.assertIsInstance(res_direct, AdmissionCheckResult)
         self.assertFalse(res_direct.admitted)
         self.assertEqual(res_direct.category, "repo_not_ready")
+
+    def test_ci_onboarding_gate_defers_unparks_and_fails_closed(self) -> None:
+        repo = self._make_repo("wine-quota", with_beads=True)
+        cfg = ProactiveConfig(enabled=True, mode="propose_and_labeled", max_auto_lanes=2)
+        c_new_repo = ProactiveCandidate(
+            issue_id="wq-1",
+            title="Onboard wine-quota: add Forgejo CI workflow and Wolfi Dockerfile",
+            priority=1,
+            status="open",
+            repo="wine-quota",
+            repo_path=str(repo),
+            labels=("auto-factory", "onboarding", "repo-init", "ci-gated"),
+            description=(
+                "Marker: repo-onboard:nevalions/wine-quota:new-repo\n"
+                "Blocked-By-Repos: ci-images:ci-1, kube-lvl47:k-2\n"
+                "Requires-CI-Readiness: nevalions/wine-quota\n"
+            ),
+            updated_at="2026-12-30T00:00:00Z",
+        )
+        c_upstream = ProactiveCandidate(
+            issue_id="ci-1",
+            title="Onboard wine-quota: add to ci-images repos.conf",
+            priority=1,
+            status="open",
+            repo="ci-images",
+            repo_path=str(self._make_repo("ci-images", with_beads=True)),
+            labels=("auto-factory", "onboarding", "repo-init"),
+            description="Marker: repo-onboard:nevalions/wine-quota:ci-images\n",
+            updated_at="2026-12-30T00:00:00Z",
+        )
+        c_plain = ProactiveCandidate(
+            issue_id="wq-2",
+            title="Fix typo in README",
+            priority=2,
+            status="open",
+            repo="wine-quota",
+            repo_path=str(repo),
+            labels=("auto-factory",),
+            updated_at="2026-12-30T00:00:00Z",
+        )
+
+        self.assertEqual(
+            extract_open_blocking_dependencies(c_new_repo),
+            ("ci-images:ci-1", "kube-lvl47:k-2"),
+        )
+        self.assertEqual(
+            extract_open_blocking_dependencies(c_new_repo, closed_issues={"ci-images:ci-1": "2026-12-30T01:00:00Z"}),
+            ("kube-lvl47:k-2",),
+        )
+        self.assertTrue(check_ci_onboarding_prerequisites(c_upstream, check_live_readiness=True).admitted)
+        self.assertTrue(check_ci_onboarding_prerequisites(c_plain, check_live_readiness=True).admitted)
+
+        plan_blocked = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_new_repo, c_upstream, c_plain],
+            lanes=[],
+            ci_readiness_fn=lambda _s: (_ for _ in ()).throw(AssertionError("should not probe Forgejo while upstream open")),
+            now=7000.0,
+        )
+        self.assertEqual([c.issue_id for c in plan_blocked.spawn_actions], ["ci-1", "wq-2"])
+        self.assertEqual(len(plan_blocked.admission_deferred), 1)
+        self.assertEqual(plan_blocked.admission_deferred[0]["issue_id"], "wq-1")
+        self.assertEqual(plan_blocked.admission_deferred[0]["category"], "ci_prerequisites_missing")
+        self.assertEqual(
+            plan_blocked.admission_deferred[0]["reasons"],
+            ["upstream_bead_open:ci-images:ci-1", "upstream_bead_unverified:kube-lvl47:k-2"],
+        )
+
+        ledger = FactoryLedger(db_path=self.tmp_path / "ci-gate.db")
+        exec_blocked = execute_proactive_plan(
+            plan_blocked,
+            ledger=ledger,
+            spawn_local_fn=lambda _rp, iid: {"lane_id": iid},
+            bead_status_fn=lambda _c: "open",
+            now=7000.0,
+        )
+        self.assertEqual(len(exec_blocked["admission_skipped"]), 1)
+        triages = ledger.list_proactive_triage()
+        self.assertEqual(triages[0].meta["admission_category"], "ci_prerequisites_missing")
+
+        closed_map = {
+            "ci-images:ci-1": "2026-12-30T01:00:00Z",
+            "kube-lvl47:k-2": "2026-12-30T01:05:00Z",
+        }
+        plan_missing_ci = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_new_repo],
+            lanes=[],
+            triage_records=triages,
+            closed_issues=closed_map,
+            ci_readiness_fn=lambda _s: {
+                "ok": True,
+                "ready": False,
+                "missing_secrets": ["HARBOR_PASSWORD"],
+                "missing_variables": ["HARBOR_JOB_IMAGE"],
+                "reason": "missing",
+            },
+            now=7100.0,
+        )
+        self.assertEqual(plan_missing_ci.spawn_actions, ())
+        self.assertEqual(plan_missing_ci.admission_deferred[0]["category"], "ci_prerequisites_missing")
+        self.assertEqual(
+            plan_missing_ci.admission_deferred[0]["reasons"],
+            ["missing_forgejo_secret:HARBOR_PASSWORD", "missing_forgejo_variable:HARBOR_JOB_IMAGE"],
+        )
+
+        res_exc = run_pre_spawn_admission_preflight(
+            c_new_repo,
+            cfg=cfg,
+            closed_issues=closed_map,
+            bead_status_fn=lambda _c: "open",
+            ci_readiness_fn=lambda _s: (_ for _ in ()).throw(RuntimeError("api timeout")),
+        )
+        self.assertFalse(res_exc.admitted)
+        self.assertEqual(res_exc.category, "ci_prerequisites_missing")
+        self.assertIn("ci_readiness_check_failed:api timeout", res_exc.reasons[0])
+
+        plan_ready = evaluate_proactive_tick(
+            cfg,
+            candidates=[c_new_repo],
+            lanes=[],
+            triage_records=triages,
+            closed_issues=closed_map,
+            ci_readiness_fn=lambda _s: {"ok": True, "ready": True, "missing_secrets": [], "missing_variables": []},
+            now=7200.0,
+        )
+        self.assertEqual([c.issue_id for c in plan_ready.spawn_actions], ["wq-1"])
+
+        spawned: list[str] = []
+        exec_ready = execute_proactive_plan(
+            plan_ready,
+            ledger=ledger,
+            spawn_local_fn=lambda _rp, iid: (spawned.append(iid) or {"lane_id": iid}),
+            bead_status_fn=lambda _c: "open",
+            closed_issues=closed_map,
+            ci_readiness_fn=lambda _s: {"ok": True, "ready": True},
+            now=7200.0,
+        )
+        self.assertEqual(spawned, ["wq-1"])
+        self.assertEqual(exec_ready["admission_skipped"], [])
+
+    def test_ci_onboarding_live_check_honors_repo_init_config_and_forgejo_api(self) -> None:
+        repo = self._make_repo("wine-quota", with_beads=True)
+        c_new_repo = ProactiveCandidate(
+            issue_id="wq-1",
+            title="Onboard wine-quota: add Forgejo CI workflow and Wolfi Dockerfile",
+            priority=1,
+            status="open",
+            repo="wine-quota",
+            repo_path=str(repo),
+            labels=("auto-factory", "onboarding", "repo-init", "ci-gated"),
+            description=(
+                "Marker: repo-onboard:nevalions/wine-quota:new-repo\n"
+                "Blocked-By-Repos: ci-images:ci-1\n"
+                "Requires-CI-Readiness: nevalions/wine-quota\n"
+            ),
+            updated_at="2026-12-30T00:00:00Z",
+        )
+        closed_map = {"ci-images:ci-1": "2026-12-30T01:00:00Z"}
+        cfg_path = self.tmp_path / "repo-init.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "ci_required_secrets": ["CUSTOM_SEC"],
+                    "ci_required_variables": ["CUSTOM_VAR"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        seen_bases: list[str] = []
+
+        class FakeClient:
+            def __init__(self, base: str, _tok: str, **_kw: object) -> None:
+                seen_bases.append(base)
+
+            def request(self, _m: str, path: str, *, retry_404: bool = True, **_kw: object) -> object:
+                assert retry_404 is False
+                if "secrets" in path:
+                    return [{"name": "HARBOR_USERNAME"}, {"name": "HARBOR_PASSWORD"}]
+                return [
+                    {"name": "HARBOR_JOB_IMAGE", "data": "img"},
+                    {"name": "HARBOR_FALLBACK_IMAGE", "data": "img"},
+                ]
+
+        env_cfg = {
+            "HOME": str(self.tmp_path),
+            "XDG_CONFIG_HOME": str(self.tmp_path),
+            "FACTORY_REPO_INIT_CONFIG": str(cfg_path),
+            "FORGEJO_API": "https://forgejo.proactive.example/api/v1/",
+        }
+        with (
+            mock.patch.dict(os.environ, env_cfg, clear=True),
+            mock.patch("lib.forgejo_pr.load_forgejo_token", return_value="tok_test"),
+            mock.patch("lib.forgejo_pr.ForgejoClient", side_effect=FakeClient),
+        ):
+            res_custom = check_ci_onboarding_prerequisites(
+                c_new_repo,
+                closed_issues=closed_map,
+                check_live_readiness=True,
+            )
+        self.assertFalse(res_custom.admitted)
+        self.assertEqual(res_custom.category, "ci_prerequisites_missing")
+        self.assertEqual(
+            res_custom.reasons,
+            ("missing_forgejo_secret:CUSTOM_SEC", "missing_forgejo_variable:CUSTOM_VAR"),
+        )
+        self.assertEqual(seen_bases, ["https://forgejo.proactive.example/api/v1"])
+
+        cfg_path.write_text("{malformed", encoding="utf-8")
+        with mock.patch.dict(os.environ, env_cfg, clear=True):
+            res_bad = check_ci_onboarding_prerequisites(
+                c_new_repo,
+                closed_issues=closed_map,
+                check_live_readiness=True,
+            )
+        self.assertFalse(res_bad.admitted)
+        self.assertEqual(res_bad.category, "ci_prerequisites_missing")
+        self.assertEqual(res_bad.reasons, ("ci_readiness_check_failed:invalid_config",))
 
 
 if __name__ == "__main__":

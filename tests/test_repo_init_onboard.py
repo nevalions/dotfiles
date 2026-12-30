@@ -18,13 +18,19 @@ FACTORY_DIR = ROOT / "factory/.config/factory"
 if str(FACTORY_DIR) not in sys.path:
     sys.path.insert(0, str(FACTORY_DIR))
 
+from lib.beads import add_bead_dependency  # noqa: E402
+from lib.forgejo_pr import ForgejoAPIError  # noqa: E402
 from lib.repo_init_onboard import (  # noqa: E402
+    CI_GATED_LABEL,
+    DEFAULT_CI_REQUIRED_SECRETS,
+    DEFAULT_CI_REQUIRED_VARIABLES,
     DEFAULT_DOMAIN,
     DEFAULT_ONBOARD_LABELS,
     DEFAULT_ONBOARD_TARGETS,
     DEFAULT_SKIP_REPOS,
     RepoInitConfig,
     build_onboard_bead_specs,
+    check_ci_readiness,
     default_repo_init_config_path,
     find_existing_onboard_bead,
     load_repo_init_config,
@@ -32,6 +38,8 @@ from lib.repo_init_onboard import (  # noqa: E402
     normalize_edge_target,
     onboard_correlation_key,
     onboard_marker,
+    parse_ci_onboarding_prerequisites,
+    parse_repo_slug,
     register_repo_in_proactive,
     resolve_onboard_repo_path,
     resolve_subdomain,
@@ -521,6 +529,391 @@ class TestFleetAndProactiveRegistration(unittest.TestCase):
             self.assertFalse(res_bad["ok"])
             self.assertEqual(res_bad["status"], "failed")
             self.assertEqual(cfg_bad.read_text(encoding="utf-8"), "{broken json")
+
+
+class TestCIReadinessAndGating(unittest.TestCase):
+    def test_ci_config_defaults_roundtrip_env_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "repo-init.json"
+            defaults = load_repo_init_config(env={"HOME": td})
+            self.assertEqual(defaults.ci_required_secrets, DEFAULT_CI_REQUIRED_SECRETS)
+            self.assertEqual(defaults.ci_required_variables, DEFAULT_CI_REQUIRED_VARIABLES)
+            self.assertTrue(defaults.new_repo_auto_factory)
+
+            custom = RepoInitConfig(
+                ci_required_secrets=("custom_secret", "HARBOR_PASSWORD"),
+                ci_required_variables=("harbor_job_image", "CUSTOM_VAR"),
+                new_repo_auto_factory=False,
+            )
+            save_repo_init_config(custom, cfg_path)
+            loaded = load_repo_init_config(cfg_path, env={})
+            self.assertEqual(loaded.ci_required_secrets, ("CUSTOM_SECRET", "HARBOR_PASSWORD"))
+            self.assertEqual(loaded.ci_required_variables, ("HARBOR_JOB_IMAGE", "CUSTOM_VAR"))
+            self.assertFalse(loaded.new_repo_auto_factory)
+
+            overlaid = load_repo_init_config(
+                cfg_path,
+                env={"FACTORY_REPO_INIT_NEW_REPO_AUTO_FACTORY": "true"},
+            )
+            self.assertTrue(overlaid.new_repo_auto_factory)
+
+            for bad in (
+                {"ci_required_secrets": "HARBOR_USERNAME"},
+                {"ci_required_secrets": ["1BAD"]},
+                {"ci_required_variables": ["HAS-DASH"]},
+                {"ci_required_variables": [123]},
+                {"new_repo_auto_factory": "maybe"},
+            ):
+                with self.subTest(bad=bad):
+                    cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_repo_init_config(cfg_path, env={})
+
+    def test_parse_repo_slug_validation(self) -> None:
+        self.assertEqual(parse_repo_slug("nevalions/wine-quota"), ("nevalions", "wine-quota"))
+        self.assertEqual(parse_repo_slug("nevalions/wine-quota.git"), ("nevalions", "wine-quota"))
+        self.assertEqual(parse_repo_slug("wine-quota", default_owner="myorg"), ("myorg", "wine-quota"))
+        self.assertEqual(parse_repo_slug("wine-quota.git", default_owner="myorg"), ("myorg", "wine-quota"))
+        for bad in ("", "a/b/c", "../secret", "nevalions/..", "nevalions/.git", "-bad/repo", "owner/bad space"):
+            with self.subTest(slug=bad):
+                with self.assertRaises(ValueError):
+                    parse_repo_slug(bad)
+
+    def test_check_ci_readiness_pagination_empty_data_and_zero_disclosure(self) -> None:
+        secret_tok = "tok_super_secret_value_xyz"
+        secret_val = "harbor_password_value_abc"
+        var_val = "docker.butakov.su/ci/python-uv@sha256:deadbeef"
+        calls: list[tuple[str, str, bool]] = []
+
+        class FakeClient:
+            def request(self, method: str, path: str, *, retry_404: bool = True, **_kw: object) -> object:
+                calls.append((method, path, retry_404))
+                if "/actions/secrets?page=1&limit=50" in path:
+                    page = [{"name": f"DUMMY_{i}", "value": secret_val} for i in range(49)]
+                    page.append({"name": "harbor_username", "value": secret_val})
+                    return page
+                if "/actions/secrets?page=2&limit=50" in path:
+                    return [{"name": "HARBOR_PASSWORD", "value": secret_val}]
+                if "/actions/variables?page=1&limit=50" in path:
+                    return [
+                        {"name": "HARBOR_JOB_IMAGE", "data": var_val},
+                        {"name": "HARBOR_FALLBACK_IMAGE", "data": var_val},
+                    ]
+                raise AssertionError(f"unexpected path: {path}")
+
+        res = check_ci_readiness("nevalions/wine-quota", cfg=RepoInitConfig(), token=secret_tok, client=FakeClient())
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["ready"])
+        self.assertEqual(res["missing"], [])
+        self.assertEqual(res["present_secrets"], ["HARBOR_USERNAME", "HARBOR_PASSWORD"])
+        self.assertEqual(res["present_variables"], ["HARBOR_JOB_IMAGE", "HARBOR_FALLBACK_IMAGE"])
+        self.assertTrue(all(retry_404 is False for _m, _p, retry_404 in calls))
+        serialized = json.dumps(res)
+        self.assertNotIn(secret_tok, serialized)
+        self.assertNotIn(secret_val, serialized)
+        self.assertNotIn(var_val, serialized)
+
+        res_missing = check_ci_readiness(
+            "nevalions/wine-quota",
+            cfg=RepoInitConfig(),
+            token=secret_tok,
+            list_secrets_fn=lambda _o, _n: [{"name": "HARBOR_USERNAME"}],
+            list_variables_fn=lambda _o, _n: [
+                {"name": "HARBOR_JOB_IMAGE", "data": var_val},
+                {"name": "HARBOR_FALLBACK_IMAGE", "data": "   "},
+            ],
+        )
+        self.assertTrue(res_missing["ok"])
+        self.assertFalse(res_missing["ready"])
+        self.assertEqual(res_missing["missing_secrets"], ["HARBOR_PASSWORD"])
+        self.assertEqual(res_missing["missing_variables"], ["HARBOR_FALLBACK_IMAGE"])
+        self.assertEqual(res_missing["missing"], ["secret:HARBOR_PASSWORD", "variable:HARBOR_FALLBACK_IMAGE"])
+        self.assertNotIn(var_val, json.dumps(res_missing))
+
+    def test_check_ci_readiness_fail_closed_errors(self) -> None:
+        secret_tok = "tok_should_never_leak_987"
+        for err_exc, expected_code in (
+            (ForgejoAPIError("GET", "/repos/nevalions/demo/actions/secrets", 403, f"denied {secret_tok}"), "http_403"),
+            (ForgejoAPIError("GET", "/repos/nevalions/demo/actions/secrets", 404, "not found"), "http_404"),
+            (ForgejoAPIError("GET", "/repos/nevalions/demo/actions/secrets", 500, "boom"), "http_500"),
+            (ForgejoAPIError("GET", "/repos/nevalions/demo/actions/secrets", None, f"timeout {secret_tok}"), "transport_error"),
+        ):
+            class FailingClient:
+                def __init__(self, exc: Exception) -> None:
+                    self._exc = exc
+
+                def request(self, _m: str, path: str, *, retry_404: bool = True, **_kw: object) -> object:
+                    assert retry_404 is False
+                    if "secrets" in path:
+                        raise self._exc
+                    return [{"name": "HARBOR_JOB_IMAGE", "data": "img"}, {"name": "HARBOR_FALLBACK_IMAGE", "data": "img"}]
+
+            with self.subTest(expected_code=expected_code):
+                res = check_ci_readiness(
+                    "nevalions/demo",
+                    cfg=RepoInitConfig(),
+                    token=secret_tok,
+                    client=FailingClient(err_exc),
+                )
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["ready"])
+                self.assertEqual(res["error_code"], expected_code)
+                self.assertEqual(res["missing_secrets"], ["HARBOR_USERNAME", "HARBOR_PASSWORD"])
+                self.assertNotIn(secret_tok, json.dumps(res))
+
+        class BadPayloadClient:
+            def request(self, _m: str, _p: str, **_kw: object) -> object:
+                return {"not": "a list"}
+
+        res_bad = check_ci_readiness("nevalions/demo", cfg=RepoInitConfig(), token=secret_tok, client=BadPayloadClient())
+        self.assertFalse(res_bad["ok"])
+        self.assertFalse(res_bad["ready"])
+        self.assertEqual(res_bad["error_code"], "malformed_response")
+
+        with tempfile.TemporaryDirectory() as td:
+            clean_env = {"HOME": td, "XDG_CONFIG_HOME": td}
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch("lib.forgejo_pr.load_forgejo_token", side_effect=RuntimeError("no token")),
+            ):
+                res_tok = check_ci_readiness("nevalions/demo")
+        self.assertFalse(res_tok["ok"])
+        self.assertFalse(res_tok["ready"])
+        self.assertEqual(res_tok["error_code"], "missing_token")
+
+        res_slug = check_ci_readiness("../bad/slug", cfg=RepoInitConfig(), token=secret_tok)
+        self.assertFalse(res_slug["ok"])
+        self.assertFalse(res_slug["ready"])
+        self.assertEqual(res_slug["error_code"], "invalid_repo_slug")
+
+    def test_check_ci_readiness_loads_env_config_fails_closed_and_honors_forgejo_api(self) -> None:
+        secret_tok = "tok_env_cfg_never_leak_42"
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "repo-init.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "ci_required_secrets": ["CUSTOM_SECRET"],
+                        "ci_required_variables": ["CUSTOM_VAR"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_with_cfg = {"HOME": td, "XDG_CONFIG_HOME": td, "FACTORY_REPO_INIT_CONFIG": str(cfg_path)}
+            with mock.patch.dict(os.environ, env_with_cfg, clear=True):
+                res_miss = check_ci_readiness(
+                    "nevalions/demo",
+                    token=secret_tok,
+                    list_secrets_fn=lambda _o, _n: [{"name": "HARBOR_USERNAME"}, {"name": "HARBOR_PASSWORD"}],
+                    list_variables_fn=lambda _o, _n: [
+                        {"name": "HARBOR_JOB_IMAGE", "data": "img"},
+                        {"name": "HARBOR_FALLBACK_IMAGE", "data": "img"},
+                    ],
+                )
+                res_partial = check_ci_readiness(
+                    "nevalions/demo",
+                    token=secret_tok,
+                    required_secrets=["HARBOR_USERNAME"],
+                    list_secrets_fn=lambda _o, _n: [{"name": "HARBOR_USERNAME"}],
+                    list_variables_fn=lambda _o, _n: [{"name": "HARBOR_JOB_IMAGE", "data": "img"}],
+                )
+                res_ok = check_ci_readiness(
+                    "nevalions/demo",
+                    token=secret_tok,
+                    list_secrets_fn=lambda _o, _n: [{"name": "CUSTOM_SECRET"}],
+                    list_variables_fn=lambda _o, _n: [{"name": "CUSTOM_VAR", "data": "img"}],
+                )
+            self.assertTrue(res_miss["ok"])
+            self.assertFalse(res_miss["ready"])
+            self.assertEqual(res_miss["missing_secrets"], ["CUSTOM_SECRET"])
+            self.assertEqual(res_miss["missing_variables"], ["CUSTOM_VAR"])
+            self.assertFalse(res_partial["ready"])
+            self.assertEqual(res_partial["missing_secrets"], [])
+            self.assertEqual(res_partial["missing_variables"], ["CUSTOM_VAR"])
+            self.assertTrue(res_ok["ok"])
+            self.assertTrue(res_ok["ready"])
+
+            cfg_path.write_text("{broken json", encoding="utf-8")
+            with mock.patch.dict(os.environ, env_with_cfg, clear=True):
+                res_bad_cfg = check_ci_readiness(
+                    "nevalions/demo",
+                    token=secret_tok,
+                    list_secrets_fn=lambda _o, _n: [{"name": "HARBOR_USERNAME"}],
+                    list_variables_fn=lambda _o, _n: [{"name": "HARBOR_JOB_IMAGE", "data": "img"}],
+                )
+            self.assertFalse(res_bad_cfg["ok"])
+            self.assertFalse(res_bad_cfg["ready"])
+            self.assertEqual(res_bad_cfg["error_code"], "invalid_config")
+            self.assertNotIn(secret_tok, json.dumps(res_bad_cfg))
+
+            seen_bases: list[str] = []
+
+            class RecordingClient:
+                def __init__(self, base: str, _tok: str, **_kw: object) -> None:
+                    seen_bases.append(base)
+
+                def request(self, _m: str, path: str, *, retry_404: bool = True, **_kw: object) -> object:
+                    assert retry_404 is False
+                    if "secrets" in path:
+                        return [{"name": "HARBOR_USERNAME"}, {"name": "HARBOR_PASSWORD"}]
+                    return [
+                        {"name": "HARBOR_JOB_IMAGE", "data": "img"},
+                        {"name": "HARBOR_FALLBACK_IMAGE", "data": "img"},
+                    ]
+
+            env_api = {
+                "HOME": td,
+                "XDG_CONFIG_HOME": td,
+                "FORGEJO_API": "https://forgejo.internal.example/api/v1/",
+            }
+            with (
+                mock.patch.dict(os.environ, env_api, clear=True),
+                mock.patch("lib.forgejo_pr.ForgejoClient", side_effect=RecordingClient),
+            ):
+                res_env_api = check_ci_readiness("nevalions/demo", cfg=RepoInitConfig(), token=secret_tok)
+                res_override_api = check_ci_readiness(
+                    "nevalions/demo",
+                    cfg=RepoInitConfig(),
+                    api_base="https://override.example/api/v1/",
+                    token=secret_tok,
+                )
+            self.assertTrue(res_env_api["ready"])
+            self.assertTrue(res_override_api["ready"])
+            self.assertEqual(
+                seen_bases,
+                ["https://forgejo.internal.example/api/v1", "https://override.example/api/v1"],
+            )
+
+    def test_parse_ci_onboarding_prerequisites(self) -> None:
+        parsed_struct = parse_ci_onboarding_prerequisites(
+            title="Onboard wine-quota: add Forgejo CI workflow and Wolfi Dockerfile",
+            description=(
+                "Marker: repo-onboard:nevalions/wine-quota:new-repo\n"
+                "Blocked-By-Repos: ci-images:ci-1, kube-lvl47:k-2\n"
+                "Requires-CI-Readiness: nevalions/wine-quota\n"
+            ),
+            labels=("auto-factory", "ci-gated"),
+        )
+        self.assertTrue(parsed_struct["is_ci_onboarding"])
+        self.assertEqual(parsed_struct["target_repo"], "nevalions/wine-quota")
+        self.assertEqual(parsed_struct["blocked_by_repos"], (("ci-images", "ci-1"), ("kube-lvl47", "k-2")))
+
+        parsed_legacy = parse_ci_onboarding_prerequisites(
+            title="Onboard demo: add Forgejo CI workflow",
+            description="Upstream beads: ci-images=ci-9, ansible=an-5, kube-lvl47=k-8\n- Add .forgejo/workflows/ci.yml",
+            labels=("onboarding",),
+            repo="demo",
+        )
+        self.assertTrue(parsed_legacy["is_ci_onboarding"])
+        self.assertEqual(parsed_legacy["target_repo"], "nevalions/demo")
+        self.assertEqual(parsed_legacy["blocked_by_repos"], (("ci-images", "ci-9"), ("kube-lvl47", "k-8")))
+
+        for upstream_target in ("ci-images", "ansible", "kube-lvl47"):
+            upstream_parsed = parse_ci_onboarding_prerequisites(
+                title=f"Onboard demo for {upstream_target}",
+                description=(
+                    f"Marker: repo-onboard:nevalions/demo:{upstream_target}\n"
+                    "Requires-CI-Readiness: nevalions/demo\n"
+                    "- Add .forgejo/workflows/ci.yml"
+                ),
+                labels=("onboarding", "ci-gated"),
+            )
+            self.assertFalse(upstream_parsed["is_ci_onboarding"])
+
+    def test_onboarding_labels_metadata_and_intra_repo_blocks_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            shared_repo = tmp / "shared"
+            paths = {
+                "ci-images": shared_repo,
+                "ansible": tmp / "ansible",
+                "kube-lvl47": tmp / "kube-lvl47",
+                "new-repo": shared_repo,
+            }
+            created_records: list[tuple[str, str, tuple[str, ...], str]] = []
+            dep_calls: list[tuple[str, str, str, str]] = []
+            seq = {"n": 0}
+            cfg = RepoInitConfig(
+                onboard_repos={
+                    "ci-images": str(paths["ci-images"]),
+                    "ansible": str(paths["ansible"]),
+                    "kube-lvl47": str(paths["kube-lvl47"]),
+                },
+                new_repo_auto_factory=False,
+            )
+
+            def fake_create(repo_path: Path, title: str, **kwargs: object) -> types.SimpleNamespace:
+                seq["n"] += 1
+                bid = f"b-{seq['n']}"
+                desc = str(kwargs.get("description") or "")
+                lbls = tuple(str(x) for x in (kwargs.get("labels") or ()))
+                created_records.append((repo_path.name, bid, lbls, desc))
+                return _fake_issue(bid, title, description=desc)
+
+            def fake_add_dep(repo_path: Path, issue_id: str, dep_id: str, *, dep_type: str = "blocks") -> dict[str, object]:
+                dep_calls.append((repo_path.name, issue_id, dep_id, dep_type))
+                return {"ok": True}
+
+            res = run_repo_init_onboarding(
+                owner="nevalions",
+                name="demo-app",
+                repo_dir=shared_repo,
+                cfg=cfg,
+                subdomain="demo",
+                list_open_fn=lambda _p: ([], None),
+                create_bead_fn=fake_create,
+                add_dep_fn=fake_add_dep,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(dep_calls, [("shared", "b-4", "b-1", "blocks")])
+            by_target = {t["target"]: t for t in res["targets"]}
+            self.assertIn("auto-factory", by_target["ci-images"]["labels"])
+            self.assertNotIn("auto-factory", by_target["new-repo"]["labels"])
+            self.assertIn(CI_GATED_LABEL, by_target["new-repo"]["labels"])
+            self.assertEqual(by_target["new-repo"]["blocked_by_repos"], ["ci-images:b-1", "kube-lvl47:b-3"])
+            self.assertEqual(by_target["new-repo"]["requires_ci_readiness"], "nevalions/demo-app")
+            self.assertEqual(by_target["new-repo"]["wired_blocks"], ["b-1"])
+            new_repo_desc = created_records[3][3]
+            self.assertIn("Blocked-By-Repos: ci-images:b-1, kube-lvl47:b-3", new_repo_desc)
+            self.assertIn("Requires-CI-Readiness: nevalions/demo-app", new_repo_desc)
+            self.assertIn("NEVER commit or push .forgejo/workflows/ci.yml", new_repo_desc)
+            self.assertIn("factory-ctl repo-init-check nevalions/demo-app --json", new_repo_desc)
+
+            def failing_add_dep(_repo_path: Path, _issue_id: str, _dep_id: str, *, dep_type: str = "blocks") -> dict[str, object]:
+                raise RuntimeError(f"bd dep add {dep_type} failed")
+
+            res_fail = run_repo_init_onboarding(
+                owner="nevalions",
+                name="demo-app",
+                repo_dir=shared_repo,
+                cfg=cfg,
+                subdomain="demo",
+                list_open_fn=lambda _p: ([], None),
+                create_bead_fn=fake_create,
+                add_dep_fn=failing_add_dep,
+            )
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["failed_targets"], ["new-repo"])
+
+    def test_add_bead_dependency_idempotent_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            with self.assertRaises(ValueError):
+                add_bead_dependency(repo, "a-1", "a-1")
+            with self.assertRaises(ValueError):
+                add_bead_dependency(repo, "", "a-2")
+            with mock.patch("lib.beads._run_bd_mutation", return_value=(None, [], [])) as m_mut:
+                res = add_bead_dependency(repo, "a-1", "a-2", dep_type="blocks", actor="factory")
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["already_exists"])
+            self.assertEqual(
+                m_mut.call_args.args[1],
+                ["bd", "dep", "add", "a-1", "a-2", "-t", "blocks", "--quiet", "--json", "--actor", "factory"],
+            )
+            with mock.patch("lib.beads._run_bd_mutation", side_effect=RuntimeError("dependency already exists")):
+                res_dup = add_bead_dependency(repo, "a-1", "a-2")
+            self.assertTrue(res_dup["ok"])
+            self.assertTrue(res_dup["already_exists"])
 
 
 if __name__ == "__main__":

@@ -1458,5 +1458,201 @@ class TestFactoryRepoInit(unittest.TestCase):
             self.assertEqual(p_pfail["alert"]["reason_code"], "proactive_register_failed")
 
 
+class TestRepoInitCheckAndSpawnGate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ctl_mod = _load_factory_ctl_module()
+
+    def test_repo_init_check_cli_ready_missing_error_and_zero_secret_echo(self) -> None:
+        secret = "tok_cli_secret_value_12345"
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "repo-init.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "ci_required_secrets": ["HARBOR_USERNAME", "HARBOR_PASSWORD"],
+                        "ci_required_variables": ["HARBOR_JOB_IMAGE"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ready_payload = {
+                "ok": True,
+                "ready": True,
+                "repo": "nevalions/demo",
+                "owner": "nevalions",
+                "name": "demo",
+                "required_secrets": ["HARBOR_USERNAME", "HARBOR_PASSWORD"],
+                "required_variables": ["HARBOR_JOB_IMAGE"],
+                "present_secrets": ["HARBOR_USERNAME", "HARBOR_PASSWORD"],
+                "missing_secrets": [],
+                "present_variables": ["HARBOR_JOB_IMAGE"],
+                "missing_variables": [],
+                "missing": [],
+                "reason": "ready",
+                "error_code": "",
+                "error": "",
+            }
+            buf_ok = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod, "check_ci_readiness", return_value=ready_payload) as m_chk,
+                contextlib.redirect_stdout(buf_ok),
+            ):
+                rc_ok = self.ctl_mod.main(
+                    ["repo-init-check", "nevalions/demo", "--repo-init-config", str(cfg_path), "--json"]
+                )
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(buf_ok.getvalue())["ready"])
+            self.assertEqual(m_chk.call_args.kwargs["cfg"].ci_required_variables, ("HARBOR_JOB_IMAGE",))
+
+            missing_payload = dict(
+                ready_payload,
+                ready=False,
+                present_secrets=["HARBOR_USERNAME"],
+                missing_secrets=["HARBOR_PASSWORD"],
+                missing=["secret:HARBOR_PASSWORD"],
+                reason="missing: secret:HARBOR_PASSWORD",
+            )
+            buf_miss = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod, "check_ci_readiness", return_value=missing_payload),
+                contextlib.redirect_stdout(buf_miss),
+            ):
+                rc_miss = self.ctl_mod.main(["repo-init-check", "nevalions/demo", "--json"])
+            self.assertEqual(rc_miss, 1)
+            self.assertEqual(json.loads(buf_miss.getvalue())["missing_secrets"], ["HARBOR_PASSWORD"])
+
+            err_payload = dict(
+                ready_payload,
+                ok=False,
+                ready=False,
+                present_secrets=[],
+                missing_secrets=["HARBOR_USERNAME", "HARBOR_PASSWORD"],
+                present_variables=[],
+                missing_variables=["HARBOR_JOB_IMAGE"],
+                missing=["secret:HARBOR_USERNAME", "secret:HARBOR_PASSWORD", "variable:HARBOR_JOB_IMAGE"],
+                error_code="http_403",
+                error="Forgejo API HTTP 403",
+                reason="http_403: Forgejo API HTTP 403",
+            )
+            buf_err = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod, "check_ci_readiness", return_value=err_payload),
+                contextlib.redirect_stdout(buf_err),
+            ):
+                rc_err = self.ctl_mod.main(["repo-init-check", "nevalions/demo", "--json"])
+            self.assertEqual(rc_err, 1)
+            self.assertNotIn(secret, buf_err.getvalue())
+
+            bad_cfg = Path(td) / "bad.json"
+            bad_cfg.write_text("{broken", encoding="utf-8")
+            buf_bad = io.StringIO()
+            with contextlib.redirect_stdout(buf_bad):
+                rc_bad = self.ctl_mod.main(
+                    ["repo-init-check", "nevalions/demo", "--repo-init-config", str(bad_cfg), "--json"]
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(json.loads(buf_bad.getvalue())["error_code"], "invalid_config")
+
+    def test_permissions_and_docs_include_repo_init_check_and_gate_rules(self) -> None:
+        perms = json.loads(PERMISSIONS_PATH.read_text(encoding="utf-8"))
+        ceo_allow = perms["ceo"]["allow"]
+        self.assertIn("command(factory-ctl repo-init-check)", ceo_allow)
+        regex_rules = [r[len("command(regex:") : -1] for r in ceo_allow if r.startswith("command(regex:^factory-ctl")]
+        self.assertTrue(
+            any(re.match(pat, "factory-ctl --on archlinux repo-init-check nevalions/demo --json") for pat in regex_rules)
+        )
+
+        skill_text = (ROOT / "codex-skills/.agents/skills/repo-init/SKILL.md").read_text(encoding="utf-8")
+        proactive_text = PROACTIVE_PROMPT_PATH.read_text(encoding="utf-8")
+        ceo_text = CEO_PROMPT_PATH.read_text(encoding="utf-8")
+        for doc_name, doc_text in (("SKILL.md", skill_text), ("proactive.md", proactive_text), ("ceo.md", ceo_text)):
+            with self.subTest(doc=doc_name):
+                self.assertIn("repo-init-check", doc_text)
+                self.assertIn(".forgejo/workflows/ci.yml", doc_text)
+
+    def test_cmd_spawn_gates_new_repo_ci_bead_and_supports_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo_root = Path(td) / "wine-quota"
+            repo_root.mkdir()
+            policy = types.SimpleNamespace(repo_root=str(repo_root), repo_name="wine-quota", delivery_style="pr_ci")
+            fake_ctl = mock.Mock()
+            fake_ctl.find_lane.return_value = None
+            fake_ctl.fleet_config.is_master.return_value = False
+            fake_ctl.check_honcho_readiness.return_value = {"ok": True}
+            fake_ctl.spawn.return_value.to_dict.return_value = {"lane_id": "wine-quota-1"}
+            gated_meta = {
+                "id": "wq-1",
+                "title": "Onboard wine-quota: add Forgejo CI workflow and Wolfi Dockerfile",
+                "description": (
+                    "Marker: repo-onboard:nevalions/wine-quota:new-repo\n"
+                    "Blocked-By-Repos: ci-images:ci-1\n"
+                    "Requires-CI-Readiness: nevalions/wine-quota\n"
+                ),
+                "labels": ["auto-factory", "ci-gated"],
+                "status": "open",
+                "priority": 2,
+            }
+
+            clean_env = {"HOME": td, "XDG_CONFIG_HOME": td}
+            err_buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(self.ctl_mod, "_make_controller", return_value=fake_ctl),
+                mock.patch.object(self.ctl_mod, "resolve_repo_policy", return_value=policy),
+                mock.patch.object(self.ctl_mod, "_read_beads_issue", return_value=gated_meta),
+                mock.patch("lib.beads.get_fresh_bead_snapshot", return_value=({"status": "open"}, None)),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc_blocked = self.ctl_mod.main(["spawn", "--repo", str(repo_root), "wq-1"])
+            self.assertEqual(rc_blocked, 2)
+            self.assertIn("ci_prerequisites_missing", err_buf.getvalue())
+            self.assertIn("repo-init-check nevalions/wine-quota --json", err_buf.getvalue())
+            fake_ctl.spawn.assert_not_called()
+
+            out_ready = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(self.ctl_mod, "_make_controller", return_value=fake_ctl),
+                mock.patch.object(self.ctl_mod, "resolve_repo_policy", return_value=policy),
+                mock.patch.object(self.ctl_mod, "_read_beads_issue", return_value=gated_meta),
+                mock.patch("lib.beads.get_fresh_bead_snapshot", return_value=({"status": "closed"}, None)),
+                mock.patch.object(self.ctl_mod, "check_ci_readiness", return_value={"ok": True, "ready": True}),
+                contextlib.redirect_stdout(out_ready),
+            ):
+                rc_ready = self.ctl_mod.main(["spawn", "--repo", str(repo_root), "wq-1"])
+            self.assertEqual(rc_ready, 0)
+            fake_ctl.spawn.assert_called_once()
+
+            fake_ctl.spawn.reset_mock()
+            bad_cfg = Path(td) / "bad-repo-init.json"
+            bad_cfg.write_text("{broken", encoding="utf-8")
+            err_bad_cfg = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"FACTORY_REPO_INIT_CONFIG": str(bad_cfg)}),
+                mock.patch.object(self.ctl_mod, "_make_controller", return_value=fake_ctl),
+                mock.patch.object(self.ctl_mod, "resolve_repo_policy", return_value=policy),
+                mock.patch.object(self.ctl_mod, "_read_beads_issue", return_value=gated_meta),
+                contextlib.redirect_stderr(err_bad_cfg),
+            ):
+                rc_bad_cfg = self.ctl_mod.main(["spawn", "--repo", str(repo_root), "wq-1"])
+            self.assertEqual(rc_bad_cfg, 2)
+            self.assertIn("ci_prerequisites_missing", err_bad_cfg.getvalue())
+            self.assertIn("ci_readiness_check_failed:invalid_config", err_bad_cfg.getvalue())
+            fake_ctl.spawn.assert_not_called()
+
+            fake_ctl.spawn.reset_mock()
+            out_skip = io.StringIO()
+            with (
+                mock.patch.object(self.ctl_mod, "_make_controller", return_value=fake_ctl),
+                mock.patch.object(self.ctl_mod, "resolve_repo_policy", return_value=policy),
+                mock.patch.object(self.ctl_mod, "_read_beads_issue", return_value=gated_meta),
+                contextlib.redirect_stdout(out_skip),
+            ):
+                rc_skip = self.ctl_mod.main(["spawn", "--repo", str(repo_root), "wq-1", "--skip-ci-readiness"])
+            self.assertEqual(rc_skip, 0)
+            fake_ctl.spawn.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

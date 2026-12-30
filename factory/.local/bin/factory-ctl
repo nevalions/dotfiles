@@ -128,8 +128,12 @@ from lib.repo_init_alerts import (  # noqa: E402
     scrub_repo_init_secrets,
 )
 from lib.repo_init_onboard import (  # noqa: E402
+    DEFAULT_CI_READINESS_TIMEOUT,
+    check_ci_readiness,
     load_repo_init_config,
+    parse_ci_onboarding_prerequisites,
     register_repo_in_proactive,
+    resolve_onboard_repo_path,
     resolve_subdomain,
     run_repo_init_onboarding,
     should_auto_fleet_sync,
@@ -195,6 +199,7 @@ from lib.proactive import (  # noqa: E402
     DEFAULT_AUTO_SPAWN_LABEL,
     DEFAULT_TRIAGE_SNOOZE_HOURS,
     ProactiveConfig,
+    ProactiveCandidate,
     VALID_MASTER_SPAWN_POLICIES,
     VALID_PROACTIVE_MODES,
     VALID_TRIAGE_VERDICTS,
@@ -202,6 +207,7 @@ from lib.proactive import (  # noqa: E402
     build_autospawn_repos,
     canonical_dedupe_key,
     canonical_repo_entry,
+    check_ci_onboarding_prerequisites,
     is_repo_disabled,
     load_proactive_config,
     save_proactive_config,
@@ -1334,6 +1340,57 @@ def cmd_repo_init(args: argparse.Namespace) -> int:
     return _emit_repo_init_result(result, 0, as_json=as_json)
 
 
+def cmd_repo_init_check(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    try:
+        cfg = load_repo_init_config(getattr(args, "repo_init_config", None))
+    except ValueError as exc:
+        err_payload = {
+            "ok": False,
+            "ready": False,
+            "repo": str(getattr(args, "repo", "") or "").strip(),
+            "error_code": "invalid_config",
+            "error": scrub_repo_init_secrets(str(exc)),
+            "missing_secrets": [],
+            "missing_variables": [],
+            "missing": [],
+        }
+        if as_json:
+            print(json.dumps(err_payload, indent=2))
+        else:
+            print(f"repo-init-check FAILED ({err_payload['error_code']}): {err_payload['error']}", file=sys.stderr)
+        return 1
+
+    req_secrets = getattr(args, "require_secret", None) or None
+    req_vars = getattr(args, "require_var", None) or None
+    result = check_ci_readiness(
+        str(args.repo),
+        owner=str(getattr(args, "owner", "") or "nevalions"),
+        cfg=cfg,
+        required_secrets=req_secrets,
+        required_variables=req_vars,
+        api_base=getattr(args, "api_base", None),
+        token_file=getattr(args, "token_file", None),
+        timeout=float(getattr(args, "timeout", DEFAULT_CI_READINESS_TIMEOUT)),
+    )
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        status = "READY" if result.get("ready") else "NOT READY"
+        print(f"{result.get('repo')}: {status} ({result.get('reason')})")
+        if result.get("present_secrets"):
+            print("  present secrets: " + ", ".join(result["present_secrets"]))
+        if result.get("missing_secrets"):
+            print("  missing secrets: " + ", ".join(result["missing_secrets"]))
+        if result.get("present_variables"):
+            print("  present variables: " + ", ".join(result["present_variables"]))
+        if result.get("missing_variables"):
+            print("  missing variables: " + ", ".join(result["missing_variables"]))
+        if result.get("error"):
+            print(f"  error ({result.get('error_code')}): {result['error']}", file=sys.stderr)
+    return 0 if result.get("ready") is True else 1
+
+
 def cmd_spawn(args: argparse.Namespace) -> int:
     ctl = _make_controller(args)
     repo_arg, issue = _resolve_repo_and_issue(args)
@@ -1433,6 +1490,81 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     wt_base = Path(args.worktree_dir) if args.worktree_dir else None
     exp_overrides = _parse_experiment_overrides(getattr(args, "experiment", None))
     build_host = str(getattr(args, "build_host", "auto") or "auto").strip() or "auto"
+    cached_beads_meta: dict[str, Any] | None = None
+
+    if not created_new_bead and not getattr(args, "skip_ci_readiness", False):
+        cached_beads_meta = _read_beads_issue(repo_root, issue)
+        gate_title = title or str(cached_beads_meta.get("title") or "")
+        gate_body = "\n".join(
+            p for p in (body, str(cached_beads_meta.get("description") or "")) if p
+        )
+        gate_notes = str(cached_beads_meta.get("notes") or "")
+        gate_labels: list[str] = list(labels)
+        raw_gate_lbls = cached_beads_meta.get("labels")
+        if isinstance(raw_gate_lbls, list):
+            for lbl in raw_gate_lbls:
+                lbl_s = str(lbl or "").strip()
+                if lbl_s and lbl_s not in gate_labels:
+                    gate_labels.append(lbl_s)
+        parsed_ci = parse_ci_onboarding_prerequisites(
+            title=gate_title,
+            description=gate_body,
+            notes=gate_notes,
+            labels=gate_labels,
+            repo=policy.repo_name,
+        )
+        if parsed_ci.get("is_ci_onboarding"):
+            from lib.beads import get_fresh_bead_snapshot
+
+            try:
+                ri_cfg = load_repo_init_config()
+            except ValueError as exc:
+                target_slug = str(parsed_ci.get("target_repo") or policy.repo_name)
+                print(
+                    f"Refusing to spawn {issue} (ci_prerequisites_missing): "
+                    f"Invalid repo-init config: {scrub_repo_init_secrets(str(exc))}\n"
+                    "Reasons: ci_readiness_check_failed:invalid_config\n"
+                    f"Run `factory-ctl repo-init-check {target_slug} --json` once config is fixed "
+                    "(or pass --skip-ci-readiness to override explicitly).",
+                    file=sys.stderr,
+                )
+                return 2
+
+            def _spawn_prereq_status(p_repo: str, p_id: str) -> dict[str, Any] | None:
+                p_path = resolve_onboard_repo_path(p_repo, repo_root, ri_cfg)
+                if p_path is None:
+                    return None
+                snap, _err = get_fresh_bead_snapshot(p_path, p_id, timeout=8.0)
+                return snap
+
+            gate_cand = ProactiveCandidate(
+                issue_id=issue,
+                title=gate_title,
+                priority=int(cached_beads_meta.get("priority") or 2),
+                status=str(cached_beads_meta.get("status") or "open"),
+                repo=policy.repo_name,
+                repo_path=str(repo_root),
+                labels=tuple(gate_labels),
+                description=gate_body,
+                notes=gate_notes,
+            )
+            gate_res = check_ci_onboarding_prerequisites(
+                gate_cand,
+                raw_bead=cached_beads_meta,
+                prereq_status_fn=_spawn_prereq_status,
+                ci_readiness_fn=lambda slug: check_ci_readiness(slug, cfg=ri_cfg),
+                check_live_readiness=True,
+            )
+            if not gate_res.admitted:
+                target_slug = str(parsed_ci.get("target_repo") or policy.repo_name)
+                print(
+                    f"Refusing to spawn {issue} ({gate_res.category}): {gate_res.detail}\n"
+                    f"Reasons: {', '.join(gate_res.reasons)}\n"
+                    f"Run `factory-ctl repo-init-check {target_slug} --json` once upstream beads close "
+                    "(or pass --skip-ci-readiness to override explicitly).",
+                    file=sys.stderr,
+                )
+                return 2
 
     route_meta: dict[str, Any] = {
         "route": "local",
@@ -1447,7 +1579,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         or (ctl.fleet_config.is_master() and os.environ.get("FACTORY_REMOTE_EXEC") != "1")
     ):
         if not created_new_bead:
-            beads_meta = _read_beads_issue(repo_root, issue)
+            beads_meta = cached_beads_meta if cached_beads_meta is not None else _read_beads_issue(repo_root, issue)
             if not title:
                 title = str(beads_meta.get("title") or "")
             if not body:
@@ -7924,6 +8056,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Build host routing policy: auto (route heavy native/Docker/Wolfi builds to high-CPU online workers), local, or <machine>",
     )
+    p_sp.add_argument(
+        "--skip-ci-readiness",
+        action="store_true",
+        help="Bypass the fail-closed Forgejo CI-readiness gate for gated new-repo onboarding beads",
+    )
     p_sp.set_defaults(func=cmd_spawn)
 
     p_hc = sub.add_parser("honcho-check", help="Check local Honcho MCP plugin and HONCHO_API_KEY readiness")
@@ -7977,6 +8114,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ri.add_argument("--dry-run", action="store_true", help="Plan bootstrap actions without mutating anything")
     p_ri.add_argument("--json", action="store_true", help="Output structured JSON result")
     p_ri.set_defaults(func=cmd_repo_init)
+
+    p_ric = sub.add_parser(
+        "repo-init-check",
+        help="Read-only fail-closed Forgejo CI-readiness check (secret/variable existence names only)",
+    )
+    p_ric.add_argument("repo", help="Repository slug (<owner>/<name> or <name>)")
+    p_ric.add_argument("--owner", default="nevalions", help="Default Forgejo owner when repo omits owner")
+    p_ric.add_argument("--api-base", default=None, help="Override Forgejo API v1 base URL")
+    p_ric.add_argument("--token-file", default=None, help="Optional Forgejo API token file path")
+    p_ric.add_argument("--repo-init-config", default=None, help="Optional path to repo-init.json config")
+    p_ric.add_argument(
+        "--require-secret",
+        action="append",
+        default=None,
+        help="Required Forgejo Actions secret name (repeatable; overrides repo-init.json)",
+    )
+    p_ric.add_argument(
+        "--require-var",
+        action="append",
+        default=None,
+        help="Required Forgejo Actions variable name (repeatable; overrides repo-init.json)",
+    )
+    p_ric.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_CI_READINESS_TIMEOUT,
+        help="HTTP timeout per Forgejo API request in seconds",
+    )
+    p_ric.add_argument("--json", action="store_true", help="Output structured JSON result")
+    p_ric.set_defaults(func=cmd_repo_init_check)
 
     p_re = sub.add_parser("resume", help="Pick an existing lane or bead and resume work in Herdr")
     p_re.add_argument("target", nargs="?", help="Optional lane ID or Beads issue ID (opens picker if omitted)")

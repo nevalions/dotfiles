@@ -4188,6 +4188,76 @@ def label_bead(
     }
 
 
+def add_bead_dependency(
+    repo_root: str | Path,
+    issue_id: str,
+    depends_on_id: str,
+    *,
+    dep_type: str = "blocks",
+    actor: str | None = None,
+    timeout: float = 30.0,
+    conflict_strategy: str | None = None,
+    max_retries: int = 2,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Add a typed dependency edge via `bd dep add`, treating identical existing edges idempotently."""
+    root = Path(repo_root).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Repository path not found: {root}")
+    clean_issue = str(issue_id or "").strip()
+    clean_depends = str(depends_on_id or "").strip()
+    clean_type = str(dep_type or "").strip().lower()
+    if not clean_issue:
+        raise ValueError("add_bead_dependency requires a non-empty issue_id")
+    if not clean_depends:
+        raise ValueError("add_bead_dependency requires a non-empty depends_on_id")
+    if clean_issue == clean_depends:
+        raise ValueError(f"add_bead_dependency cannot link issue to itself: {clean_issue}")
+    if not clean_type:
+        raise ValueError("add_bead_dependency requires a non-empty dep_type")
+    cmd = ["bd", "dep", "add", clean_issue, clean_depends, "-t", clean_type, "--quiet", "--json"]
+    clean_actor = str(actor or "").strip()
+    if clean_actor:
+        cmd.extend(["--actor", clean_actor])
+    try:
+        _proc, warnings, recovery_actions = _run_bd_mutation(
+            root,
+            cmd,
+            action_label=f"bd dep add {clean_issue} {clean_depends}",
+            issue_id=clean_issue,
+            conflict_strategy=conflict_strategy,
+            timeout=timeout,
+            max_retries=max_retries,
+            sleep_fn=sleep_fn,
+        )
+    except RuntimeError as exc:
+        err_low = str(exc).lower()
+        if "already exists" in err_low or "already has" in err_low or "duplicate" in err_low:
+            return {
+                "ok": True,
+                "already_exists": True,
+                "repo": root.name,
+                "repo_path": str(root),
+                "issue_id": clean_issue,
+                "depends_on_id": clean_depends,
+                "dep_type": clean_type,
+                "warnings": [],
+                "recovery_actions": ["already_exists"],
+            }
+        raise
+    return {
+        "ok": True,
+        "already_exists": False,
+        "repo": root.name,
+        "repo_path": str(root),
+        "issue_id": clean_issue,
+        "depends_on_id": clean_depends,
+        "dep_type": clean_type,
+        "warnings": warnings,
+        "recovery_actions": recovery_actions,
+    }
+
+
 def file_bead(
     repo_path: str | Path,
     title: str,

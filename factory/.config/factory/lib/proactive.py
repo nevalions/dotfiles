@@ -60,6 +60,7 @@ DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS: dict[str, float] = {
     "desktop_hardware_required": 1.0,
     "bead_not_open": 168.0,
     "blocked_by_dependency": 1.0,
+    "ci_prerequisites_missing": 0.25,
     "duplicate_kube_alert": 6.0,
     "manual_or_wrong_repo": 168.0,
     "deferred_until": 24.0,
@@ -2774,7 +2775,214 @@ def extract_open_blocking_dependencies(
             elif not dep_type and dep_issue_type != "epic" and dep_id != parent_id:
                 _record_blocker(dep_id)
 
+    from lib.repo_init_onboard import parse_ci_onboarding_prerequisites
+
+    raw_labels = (raw_bead or {}).get("labels")
+    merged_labels: list[str] = list(cand.labels or ())
+    if isinstance(raw_labels, (list, tuple)):
+        for lbl in raw_labels:
+            lbl_s = str(lbl or "").strip()
+            if lbl_s and lbl_s not in merged_labels:
+                merged_labels.append(lbl_s)
+    ci_prereqs = parse_ci_onboarding_prerequisites(
+        title=str((raw_bead or {}).get("title") or cand.title or ""),
+        description="\n".join(
+            p for p in (str(cand.description or ""), str((raw_bead or {}).get("description") or "")) if p
+        ),
+        notes="\n".join(
+            p for p in (str(cand.notes or ""), str((raw_bead or {}).get("notes") or "")) if p
+        ),
+        labels=merged_labels,
+        repo=canon_repo,
+    )
+    for prereq_repo, prereq_id in ci_prereqs.get("blocked_by_repos") or ():
+        key = f"{prereq_repo}:{prereq_id}"
+        if _is_issue_closed_in_map(prereq_repo, prereq_id, closed_issues):
+            continue
+        resolved_st = ""
+        if known_statuses:
+            if key in known_statuses and str(known_statuses[key] or "").strip():
+                resolved_st = str(known_statuses[key]).strip().lower()
+            elif prereq_id in known_statuses and str(known_statuses[prereq_id] or "").strip():
+                resolved_st = str(known_statuses[prereq_id]).strip().lower()
+        if resolved_st in TERMINAL_BEAD_STATUSES:
+            continue
+        _record_blocker(key)
+
     return tuple(blockers)
+
+
+def check_ci_onboarding_prerequisites(
+    cand: ProactiveCandidate,
+    *,
+    target_machine: str = "",
+    raw_bead: Mapping[str, Any] | None = None,
+    known_statuses: Mapping[str, str] | None = None,
+    closed_issues: Mapping[str, str] | None = None,
+    prereq_status_fn: Callable[[str, str], str | Mapping[str, Any] | None] | None = None,
+    ci_readiness_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    check_live_readiness: bool = False,
+) -> AdmissionCheckResult:
+    """Fail-closed prerequisite gate for `new-repo` CI onboarding beads."""
+    from lib.repo_init_alerts import scrub_repo_init_secrets
+    from lib.repo_init_onboard import check_ci_readiness, parse_ci_onboarding_prerequisites
+
+    parsed_machine, raw_path = split_machine_key(cand.repo_path or "")
+    eff_machine = (target_machine or cand.machine or parsed_machine).strip()
+    eff_path = (raw_path or cand.repo_path or "").strip()
+    canon_repo = canonical_repo_name(cand.repo, cand.repo_path, cand.machine)
+
+    raw_labels = (raw_bead or {}).get("labels")
+    merged_labels: list[str] = list(cand.labels or ())
+    if isinstance(raw_labels, (list, tuple)):
+        for lbl in raw_labels:
+            lbl_s = str(lbl or "").strip()
+            if lbl_s and lbl_s not in merged_labels:
+                merged_labels.append(lbl_s)
+
+    parsed = parse_ci_onboarding_prerequisites(
+        title=str((raw_bead or {}).get("title") or cand.title or ""),
+        description="\n".join(
+            p for p in (str(cand.description or ""), str((raw_bead or {}).get("description") or "")) if p
+        ),
+        notes="\n".join(
+            p for p in (str(cand.notes or ""), str((raw_bead or {}).get("notes") or "")) if p
+        ),
+        labels=merged_labels,
+        repo=canon_repo,
+    )
+    if not parsed.get("is_ci_onboarding"):
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    blocked_by_repos: tuple[tuple[str, str], ...] = tuple(parsed.get("blocked_by_repos") or ())
+    blocking_keys: list[str] = []
+    reasons: list[str] = []
+    for prereq_repo, prereq_id in blocked_by_repos:
+        dep_key = f"{prereq_repo}:{prereq_id}"
+        if _is_issue_closed_in_map(prereq_repo, prereq_id, closed_issues):
+            continue
+        status_val = ""
+        if known_statuses:
+            if dep_key in known_statuses and str(known_statuses[dep_key] or "").strip():
+                status_val = str(known_statuses[dep_key]).strip().lower()
+            elif prereq_id in known_statuses and str(known_statuses[prereq_id] or "").strip():
+                status_val = str(known_statuses[prereq_id]).strip().lower()
+        if not status_val and prereq_status_fn is not None:
+            try:
+                probe = prereq_status_fn(prereq_repo, prereq_id)
+            except Exception:
+                probe = None
+            if isinstance(probe, str):
+                status_val = probe.strip().lower()
+            elif isinstance(probe, Mapping):
+                status_val = str(probe.get("status") or "").strip().lower()
+        if status_val in TERMINAL_BEAD_STATUSES:
+            continue
+        blocking_keys.append(dep_key)
+        if status_val:
+            reasons.append(f"upstream_bead_open:{dep_key}")
+        else:
+            reasons.append(f"upstream_bead_unverified:{dep_key}")
+
+    snooze_s = DEFAULT_ADMISSION_DEFER_SNOOZE_HOURS["ci_prerequisites_missing"] * 3600.0
+    if blocking_keys:
+        return AdmissionCheckResult(
+            admitted=False,
+            category="ci_prerequisites_missing",
+            reasons=tuple(reasons),
+            detail=(
+                f"CI onboarding bead {cand.issue_id} waits for upstream prerequisite(s): "
+                + ", ".join(blocking_keys)
+            ),
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            blocking_dependencies=tuple(blocking_keys),
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    if ci_readiness_fn is None and not check_live_readiness:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    target_repo = str(parsed.get("target_repo") or "").strip()
+    if not target_repo:
+        if "/" in str(cand.repo or ""):
+            target_repo = str(cand.repo).strip()
+        elif canon_repo:
+            target_repo = f"nevalions/{canon_repo}"
+
+    if not target_repo:
+        return AdmissionCheckResult(
+            admitted=False,
+            category="ci_prerequisites_missing",
+            reasons=("ci_readiness_check_failed:missing_target_repo",),
+            detail=f"CI onboarding bead {cand.issue_id} has no verifiable target repository slug",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    try:
+        readiness = ci_readiness_fn(target_repo) if ci_readiness_fn is not None else check_ci_readiness(target_repo)
+    except Exception as exc:
+        err = scrub_repo_init_secrets(str(exc))
+        return AdmissionCheckResult(
+            admitted=False,
+            category="ci_prerequisites_missing",
+            reasons=(f"ci_readiness_check_failed:{err[:120]}",),
+            detail=f"Forgejo CI readiness check failed for {target_repo}: {err[:200]}",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    if not isinstance(readiness, Mapping):
+        return AdmissionCheckResult(
+            admitted=False,
+            category="ci_prerequisites_missing",
+            reasons=("ci_readiness_check_failed:malformed_result",),
+            detail=f"Forgejo CI readiness check returned non-mapping result for {target_repo}",
+            triage_verdict="manual_decision",
+            snooze_seconds=snooze_s,
+            target_machine=eff_machine,
+            repo_path=eff_path,
+        )
+
+    if readiness.get("ready") is True:
+        return AdmissionCheckResult(admitted=True, target_machine=eff_machine, repo_path=eff_path)
+
+    ci_reasons: list[str] = []
+    if readiness.get("ok") is False:
+        err_code = str(readiness.get("error_code") or readiness.get("error") or "not_ready").strip()
+        ci_reasons.append(f"ci_readiness_check_failed:{scrub_repo_init_secrets(err_code)[:120]}")
+    for s_name in readiness.get("missing_secrets") or ():
+        s_clean = str(s_name or "").strip().upper()
+        if s_clean:
+            ci_reasons.append(f"missing_forgejo_secret:{s_clean}")
+    for v_name in readiness.get("missing_variables") or ():
+        v_clean = str(v_name or "").strip().upper()
+        if v_clean:
+            ci_reasons.append(f"missing_forgejo_variable:{v_clean}")
+    if not ci_reasons:
+        fallback_reason = scrub_repo_init_secrets(str(readiness.get("reason") or "not_ready"))[:120]
+        ci_reasons.append(f"ci_readiness_check_failed:{fallback_reason}")
+
+    summary_items = ", ".join(ci_reasons[:6])
+    return AdmissionCheckResult(
+        admitted=False,
+        category="ci_prerequisites_missing",
+        reasons=tuple(ci_reasons),
+        detail=(
+            f"CI onboarding bead {cand.issue_id} blocked for {target_repo}: {summary_items}. "
+            f"Verify with `factory-ctl repo-init-check {target_repo} --json`."
+        ),
+        triage_verdict="manual_decision",
+        snooze_seconds=snooze_s,
+        target_machine=eff_machine,
+        repo_path=eff_path,
+    )
 
 
 def check_bead_dependencies(
@@ -3347,6 +3555,9 @@ def run_pre_spawn_admission_preflight(
     triage_records: Sequence[ProactiveTriageRecord] = (),
     open_alerts: Sequence[Any] = (),
     closed_issues: Mapping[str, str] | None = None,
+    prereq_status_fn: Callable[[str, str], str | Mapping[str, Any] | None] | None = None,
+    ci_readiness_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    check_ci_readiness_live: bool = True,
     now: float | None = None,
     require_beads: bool = True,
     require_local_exists: bool = False,
@@ -3487,6 +3698,18 @@ def run_pre_spawn_admission_preflight(
                     repo_path=eff_path,
                 )
 
+        ci_prereq_res = check_ci_onboarding_prerequisites(
+            cand,
+            target_machine=target_machine,
+            raw_bead=raw_bead,
+            closed_issues=closed_issues,
+            prereq_status_fn=prereq_status_fn,
+            ci_readiness_fn=ci_readiness_fn,
+            check_live_readiness=check_ci_readiness_live,
+        )
+        if not ci_prereq_res.admitted:
+            return ci_prereq_res
+
         dep_res = check_bead_dependencies(
             cand,
             target_machine=target_machine,
@@ -3552,6 +3775,17 @@ def run_pre_spawn_admission_preflight(
             target_machine=hw_res.target_machine,
             repo_path=repo_res.repo_path,
         )
+
+    ci_prereq_res = check_ci_onboarding_prerequisites(
+        cand,
+        target_machine=target_machine,
+        closed_issues=closed_issues,
+        prereq_status_fn=prereq_status_fn,
+        ci_readiness_fn=ci_readiness_fn,
+        check_live_readiness=check_ci_readiness_live,
+    )
+    if not ci_prereq_res.admitted:
+        return ci_prereq_res
 
     if cand.blocked_by:
         dep_res = check_bead_dependencies(
@@ -3716,6 +3950,8 @@ def evaluate_proactive_tick(
     open_alerts: Sequence[Any] = (),
     closed_issues: Mapping[str, str] | None = None,
     bead_detail_fn: Callable[[ProactiveCandidate], Mapping[str, Any] | None] | None = None,
+    ci_readiness_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    prereq_status_fn: Callable[[str, str], str | Mapping[str, Any] | None] | None = None,
     active_dispatch_keys: Collection[str] = (),
 ) -> ProactiveTickPlan:
     """Pure policy evaluation selecting bounded auto-spawns and proposals."""
@@ -4192,6 +4428,13 @@ def evaluate_proactive_tick(
                         and closed_issues is not None
                         and all(_is_issue_closed_in_map(t_canon_repo, dep_id, closed_issues) for dep_id in dep_ids)
                     )
+                    can_unpark_ci_prereqs = (
+                        is_auto_adm
+                        and t_cat == "ci_prerequisites_missing"
+                        and bool(dep_ids)
+                        and closed_issues is not None
+                        and all(_is_issue_closed_in_map(t_canon_repo, dep_id, closed_issues) for dep_id in dep_ids)
+                    )
                     dup_id = str(t_meta.get("duplicate_of_issue_id") or "").strip()
                     can_unpark_dup = (
                         is_auto_adm
@@ -4200,7 +4443,7 @@ def evaluate_proactive_tick(
                         and closed_issues is not None
                         and _is_issue_closed_in_map(t_canon_repo, dup_id, closed_issues)
                     )
-                    if not (can_unpark_desktop or can_unpark_dep or can_unpark_dup):
+                    if not (can_unpark_desktop or can_unpark_dep or can_unpark_ci_prereqs or can_unpark_dup):
                         continue
                 if cfg.mode == "propose_and_labeled":
                     if work_pass:
@@ -4217,6 +4460,19 @@ def evaluate_proactive_tick(
                 if norm_t and (canon_repo, norm_t) in spawned_norm_titles:
                     continue
                 if cfg.preflight_admission:
+                    ci_prereq_res = check_ci_onboarding_prerequisites(
+                        cand,
+                        target_machine=cand.machine,
+                        known_statuses=known_statuses,
+                        closed_issues=closed_issues,
+                        prereq_status_fn=prereq_status_fn,
+                        ci_readiness_fn=ci_readiness_fn,
+                        check_live_readiness=ci_readiness_fn is not None,
+                    )
+                    if not ci_prereq_res.admitted:
+                        if not work_pass:
+                            _record_admission_defer(cand, ci_prereq_res, target_machine=cand.machine, dkey=dkey)
+                        continue
                     dep_res = check_bead_dependencies(
                         cand,
                         target_machine=cand.machine,
@@ -5661,6 +5917,8 @@ def execute_proactive_plan(
     triage_records: Sequence[ProactiveTriageRecord] = (),
     open_alerts: Sequence[Any] = (),
     closed_issues: Mapping[str, str] | None = None,
+    ci_readiness_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    prereq_status_fn: Callable[[str, str], str | Mapping[str, Any] | None] | None = None,
     require_repo_exists: bool = False,
     allow_remote_bead_probe: bool = False,
     preflight_admission: bool = True,
@@ -5725,6 +5983,9 @@ def execute_proactive_plan(
                 triage_records=triage_records,
                 open_alerts=open_alerts,
                 closed_issues=closed_issues,
+                prereq_status_fn=prereq_status_fn,
+                ci_readiness_fn=ci_readiness_fn,
+                check_ci_readiness_live=(not dry_run) or (ci_readiness_fn is not None),
                 now=ref_now,
                 require_beads=True,
                 require_local_exists=require_repo_exists,
