@@ -122,12 +122,17 @@ class TestSpinnerStatusLineDetection(unittest.TestCase):
     def test_spinner_lines_are_detected(self) -> None:
         self.assertTrue(is_spinner_or_status_line("⠾ Editing files..."))
         self.assertTrue(is_spinner_or_status_line("↑/↓ Navigate · tab Amend…"))
+        self.assertTrue(is_spinner_or_status_line("↑/↓ navigate · tab amend"))
+        self.assertTrue(is_spinner_or_status_line("ctrl+o to expand"))
+        self.assertTrue(is_spinner_or_status_line("shift+tab to cycle"))
+        self.assertTrue(is_spinner_or_status_line("esc to cancel"))
         self.assertTrue(is_spinner_or_status_line("Thinking..."))
         self.assertTrue(is_spinner_or_status_line("Working on the plan"))
 
     def test_real_prompt_lines_are_not_spinners(self) -> None:
         self.assertFalse(is_spinner_or_status_line("Requesting permission for: git push"))
         self.assertFalse(is_spinner_or_status_line("command: factory-ctl agent prompt build-1"))
+        self.assertFalse(is_spinner_or_status_line("Requesting permission for: printf 'a\\x1b[31mb\\t'"))
 
     def test_summarize_drops_spinner_only_output(self) -> None:
         summary = summarize_blocked_pane_output("⠾ Editing files...\n↑/↓ Navigate · tab Amend…")
@@ -138,6 +143,12 @@ class TestSpinnerStatusLineDetection(unittest.TestCase):
         summary = summarize_blocked_pane_output(raw)
         self.assertIn("Requesting permission for:", summary)
         self.assertNotIn("Editing files", summary)
+
+    def test_summarize_keeps_escaped_control_approval_prompt(self) -> None:
+        raw = "Requesting permission for: printf 'a\\x1b[31mb\\t'\n↑/↓ navigate · tab amend\nesc to cancel"
+        summary = summarize_blocked_pane_output(raw)
+        self.assertIn("printf 'a\\x1b[31mb\\t'", summary)
+        self.assertNotIn("tab amend", summary)
 
     def test_summarize_empty_still_returns_fallback(self) -> None:
         self.assertEqual(summarize_blocked_pane_output("──\n>\n[hc] foo", fallback="fallback"), "fallback")

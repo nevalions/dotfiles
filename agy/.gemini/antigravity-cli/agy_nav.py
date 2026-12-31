@@ -21,6 +21,8 @@ NON_INTERACTIVE_FLAGS = frozenset({
     "-p",
     "--print",
     "--prompt",
+    "--hub",
+    "--hub-port",
     "-h",
     "--help",
     "-v",
@@ -447,9 +449,9 @@ def should_wrap(argv: list[str], *, env: dict[str, str] | None = None, is_tty: b
             break
         if arg in NON_INTERACTIVE_FLAGS:
             return False
-        if arg.startswith(("--print=", "--prompt=")):
+        if arg.startswith(("--print=", "--prompt=", "-p=", "--hub=", "--hub-port=")):
             return False
-        if arg in ("--add-dir", "--model", "--effort", "--agent", "--mode", "--project", "--conversation", "--settings", "--log-file", "--output-format", "--input-format", "--json-schema", "--print-timeout"):
+        if arg in ("--add-dir", "--model", "--effort", "--agent", "--mode", "--project", "--conversation", "-r", "--resume", "-i", "--prompt-interactive", "--remote-control-name", "--settings", "--log-file", "--output-format", "--input-format", "--json-schema", "--print-timeout"):
             skip_next = True
             continue
         if arg.startswith("-"):

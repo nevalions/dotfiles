@@ -2170,6 +2170,137 @@ class AgyWatchAndSmokeTests(unittest.TestCase):
             self.assertEqual(res8["checks"]["models"]["attempts"], 2)
             self.assertIs(res8["checks"]["models"]["retried_after_print_auth"], True)
 
+    def test_agy_upstream_release_resolution_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="agy-watch-upstream-resolve-") as td:
+            root = Path(td)
+            dotfiles_dir = root / "dotfiles"
+            dotfiles_dir.mkdir()
+            ledger = FactoryLedger(db_path=root / "state.db")
+
+            clock = [5000.0]
+            local_ver = ["1.8.0"]
+            open_beads: list[BeadIssue] = [
+                BeadIssue(id="dotfiles-up-1", title="[agy-watch] Prepare dotfiles for upstream agy 1.8.0", status="open", repo="dotfiles")
+            ]
+            beads_err: list[str | None] = [None]
+            closed_calls: list[str] = []
+
+            def fake_close(_repo_root, issue_id, **kwargs):
+                closed_calls.append(issue_id)
+                return {"closed": True, "id": issue_id}
+
+            watcher = aw_mod.AgyWatcher(
+                ledger,
+                host_name="archlinux",
+                local_version_fn=lambda: local_ver[0],
+                local_smoke_fn=lambda **kw: {"ok": True, "status": "ok", "host": "archlinux", "version": local_ver[0], "summary": "ok", "failed_checks": [], "warn_checks": []},
+                remote_hosts_fn=lambda: [],
+                upstream_release_fn=lambda _url: {"version": "1.8.0", "date": "2026-12-31", "url": "/docs/changelog/#1.8.0", "highlights": []},
+                list_open_beads_fn=lambda _repo: (list(open_beads), beads_err[0]),
+                create_bead_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected bead creation")),
+                close_bead_fn=fake_close,
+                dolt_push_fn=lambda _repo: True,
+                now_fn=lambda: clock[0],
+            )
+            cfg = aw_mod.AgyWatchConfig(
+                enabled=True,
+                mode="auto_fix",
+                check_fleet=False,
+                dotfiles_repo=str(dotfiles_dir),
+                local_poll_interval_s=60.0,
+                upstream_poll_interval_s=300.0,
+                smoke_max_age_s=3600.0,
+            )
+
+            ledger.upsert_agy_watch_item(
+                "agy-upstream:1.8.0",
+                source_type="agy_upstream_release",
+                host="archlinux",
+                version="1.8.0",
+                status="open",
+                bead_id="dotfiles-up-1",
+                repo_root=str(dotfiles_dir),
+                now=clock[0] - 100.0,
+            )
+            ledger.upsert_agy_watch_item(
+                "agy-upstream:1.7.5",
+                source_type="agy_upstream_release",
+                host="archlinux",
+                version="1.7.5",
+                status="open",
+                bead_id="",
+                repo_root=str(dotfiles_dir),
+                now=clock[0] - 100.0,
+            )
+
+            watcher.tick(cfg_override=cfg, force=True, dry_run=True)
+            self.assertEqual(ledger.get_agy_watch_item("agy-upstream:1.8.0").status, "open")
+            self.assertEqual(ledger.get_agy_watch_item("agy-upstream:1.7.5").status, "open")
+            self.assertEqual(closed_calls, [])
+
+            clock[0] += 400.0
+            watcher.tick(cfg_override=cfg)
+            self.assertEqual(ledger.get_agy_watch_item("agy-upstream:1.8.0").status, "open")
+            item_no_bead = ledger.get_agy_watch_item("agy-upstream:1.7.5")
+            self.assertEqual(item_no_bead.status, "resolved")
+            self.assertEqual(item_no_bead.meta.get("resolved_version"), "1.8.0")
+            self.assertEqual(item_no_bead.meta.get("resolved_by"), "local_upgraded")
+            self.assertEqual(closed_calls, [])
+
+            open_beads.clear()
+            beads_err[0] = "dolt timeout"
+            clock[0] += 400.0
+            watcher.tick(cfg_override=cfg)
+            self.assertEqual(ledger.get_agy_watch_item("agy-upstream:1.8.0").status, "open")
+            self.assertEqual(closed_calls, [])
+
+            beads_err[0] = None
+            clock[0] += 400.0
+            watcher.tick(cfg_override=cfg)
+            resolved_up = ledger.get_agy_watch_item("agy-upstream:1.8.0")
+            self.assertEqual(resolved_up.status, "resolved")
+            self.assertEqual(resolved_up.meta.get("resolved_version"), "1.8.0")
+            self.assertEqual(resolved_up.meta.get("resolved_by"), "local_upgraded")
+            self.assertEqual(closed_calls, [])
+
+    def test_parse_agy_stream_json_step_update_without_duration_seconds(self) -> None:
+        from lib import telemetry as tel_mod
+
+        lines = [
+            json.dumps({"event": "init", "conversation_id": "conv-167", "init": {"model": "gemini-helium-high"}}),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "state": "DONE",
+                        "text_delta": "ready",
+                        "usage": {
+                            "input_tokens": 120,
+                            "output_tokens": 30,
+                            "cache_read_tokens": 40,
+                            "reasoning_tokens": 10,
+                        },
+                    },
+                }
+            ),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ready"}}),
+        ]
+        parsed = tel_mod.parse_agy_stream_json(lines, {})
+        self.assertEqual(parsed["api_calls"], 1)
+        self.assertEqual(
+            parsed["usage"],
+            {
+                "input_tokens": 120,
+                "cache_read_tokens": 40,
+                "cache_write_tokens": 0,
+                "output_tokens": 30,
+                "reasoning_tokens": 10,
+            },
+        )
+        self.assertIsNone(parsed["elapsed_ms"])
+        self.assertEqual(parsed["assistant_text"], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

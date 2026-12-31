@@ -107,6 +107,36 @@ class AgyNavTests(unittest.TestCase):
                 b"We fixed the line discussing Search: foo earlier.\r\n> Allow once\r\n  Deny\r\n\xe2\x86\x91/\xe2\x86\x93 Navigate \xc2\xb7 enter Confirm",
                 (True, False),
             ),
+            (
+                "trust_prompt_lowercase",
+                b"Do you trust the contents of this project?\r\n> yes, i trust this folder\r\n  no, exit\r\n  \xe2\x86\x91/\xe2\x86\x93 navigate \xc2\xb7 enter confirm",
+                (True, False),
+            ),
+            (
+                "model_picker_lowercase",
+                b"Models\r\nkeyboard: \xe2\x86\x91/\xe2\x86\x93 navigate  \xe2\x86\x90/\xe2\x86\x92 effort  enter select  esc go back",
+                (True, True),
+            ),
+            (
+                "config_submenu_arrow_enter_lowercase",
+                b"Settings\r\n> usage indicators  off\r\nkeyboard: \xe2\x86\x91/\xe2\x86\x93 navigate  \xe2\x86\x92/enter select  esc clear search/exit",
+                (True, True),
+            ),
+            (
+                "slash_popup_lowercase",
+                b"> /key\r\n  \xe2\x86\x91/\xe2\x86\x93 navigate \xc2\xb7 enter select \xc2\xb7 tab complete",
+                (False, False),
+            ),
+            (
+                "tasks_kill_lowercase",
+                b"Tasks\r\nkeyboard: \xe2\x86\x91/\xe2\x86\x93 navigate  k kill task  x remove task from list",
+                (False, False),
+            ),
+            (
+                "resume_picker_lowercase",
+                b"Conversations\r\nkeyboard: \xe2\x86\x91/\xe2\x86\x93 navigate  f2 rename  f4 delete  ctrl+f grouped",
+                (False, False),
+            ),
         ]
         for label, payload, expected in cases:
             with self.subTest(label):
@@ -145,9 +175,30 @@ class AgyNavTests(unittest.TestCase):
         self.assertTrue(nav.should_wrap(["--model", "gemini", "-c"], env={}, is_tty=True))
         self.assertFalse(nav.should_wrap([], env={"AGY_VIM_NAV": "0"}, is_tty=True))
         self.assertFalse(nav.should_wrap([], env={}, is_tty=False))
-        for args in (["-p", "hi"], ["--print", "hi"], ["--print=hi"], ["--version"], ["models"], ["agentview"], ["--no-server", "models"]):
+        for args in (
+            ["-p", "hi"],
+            ["-p=hi"],
+            ["--print", "hi"],
+            ["--print=hi"],
+            ["--hub"],
+            ["--hub-port", "4400"],
+            ["--hub-port=4400"],
+            ["--version"],
+            ["models"],
+            ["agentview"],
+            ["--no-server", "models"],
+        ):
             with self.subTest(args):
                 self.assertFalse(nav.should_wrap(args, env={}, is_tty=True))
+        for args in (
+            ["--resume", "models"],
+            ["-r", "help"],
+            ["-i", "models"],
+            ["--prompt-interactive", "usage"],
+            ["--remote-control-name", "server"],
+        ):
+            with self.subTest(args):
+                self.assertTrue(nav.should_wrap(args, env={}, is_tty=True))
 
     def test_end_to_end_pty_translation_and_osc7577_passthrough(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

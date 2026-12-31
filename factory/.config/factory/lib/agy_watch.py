@@ -2006,6 +2006,24 @@ class AgyWatcher:
                         )
             except (OSError, ValueError, urllib.error.URLError) as exc:
                 errors.append(f"upstream:{exc}")
+            if local_version and not dry_run:
+                for up_item in self.ledger.list_agy_watch_items(status="open", source_type="agy_upstream_release"):
+                    if not up_item.version or is_newer_version(up_item.version, local_version):
+                        continue
+                    can_resolve = not up_item.bead_id or (
+                        dotfiles_repo.is_dir()
+                        and not beads_err
+                        and self._find_open_bead(open_beads, bead_id=up_item.bead_id) is None
+                    )
+                    if can_resolve:
+                        self.ledger.mark_agy_watch_resolved(
+                            up_item.fingerprint,
+                            now=now,
+                            meta_update={
+                                "resolved_version": local_version,
+                                "resolved_by": "local_upgraded",
+                            },
+                        )
 
         if dolt_dirty and cfg.sync_dolt and not dry_run and dotfiles_repo.is_dir():
             self.dolt_push_fn(dotfiles_repo)

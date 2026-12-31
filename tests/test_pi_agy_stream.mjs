@@ -120,3 +120,26 @@ test("resolveAgyProxyEnv resolves SOCKS5h proxy and NO_PROXY and passes env into
     /AGY_PROXY_URL must be a socks5:\/\/ or socks5h:\/\/ URL/,
   );
 });
+
+test("handles 1.6.7 step_update without duration_seconds and content-safety error frames fail-closed", async () => {
+  const progress = stepProgress();
+  const doneNoDuration = {
+    step_index: 2,
+    step_type: "agent_response",
+    state: "DONE",
+    text_delta: "done",
+    usage: { input_tokens: 10, output_tokens: 5 },
+  };
+  assert.equal(progress.observe(doneNoDuration, 1000), true);
+  assert.match(progress.summary(1200), /model response finished/);
+
+  const ok = await run(`console.log(${JSON.stringify(update(doneNoDuration) + "\n" + result("ok"))})`);
+  assert.equal(ok.code, 0);
+  assert.equal(ok.protocolError, false);
+  assert.deepEqual(JSON.parse(ok.stdout), { status: "SUCCESS", response: "ok" });
+
+  const safetyErr = { event: "error", error: "The response was blocked by content safety filters." };
+  const blocked = await run(`console.log(${JSON.stringify(JSON.stringify(safetyErr))})`);
+  assert.equal(blocked.protocolError, true);
+  assert.equal(blocked.stdout, "");
+});
