@@ -213,6 +213,74 @@ export function tone(t, status) {
   return t[status] ?? t.unknown;
 }
 
+export const MACHINE_LOCAL_COLOR = "#89b4fa";
+
+export const MACHINE_PALETTE = [
+  "#cba6f7",
+  "#94e2d5",
+  "#f9e2af",
+  "#f5c2e7",
+  "#74c7ec",
+  "#b4befe",
+];
+
+function machineHash(name) {
+  let h = 2166136261;
+  for (let i = 0; i < name.length; i += 1) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export function machineTone(hex) {
+  return {
+    fg: hex,
+    bg: `${hex}1f`,
+    hoverBg: `${hex}30`,
+    border: `${hex}52`,
+    chip: `${hex}2b`,
+  };
+}
+
+export function machineColorMap(remoteNames) {
+  const map = new Map();
+  map.set(null, machineTone(MACHINE_LOCAL_COLOR));
+  const used = new Set();
+  const sorted = [...new Set((remoteNames ?? []).filter(Boolean))].sort();
+  for (const name of sorted) {
+    let slot = machineHash(name) % MACHINE_PALETTE.length;
+    if (used.size < MACHINE_PALETTE.length) {
+      while (used.has(slot)) slot = (slot + 1) % MACHINE_PALETTE.length;
+      used.add(slot);
+    }
+    map.set(name, machineTone(MACHINE_PALETTE[slot]));
+  }
+  return map;
+}
+
+export function aggregateMachine(mine, bySpace, termMap, metaMap) {
+  let urgent = 0;
+  let working = 0;
+  let done = 0;
+  let factory = 0;
+  for (const r of mine) {
+    const agg = aggregateAgents(bySpace.get(r.w.id) ?? [], r.w.status, termMap);
+    const badge = activeFactoryBadge(metaMap?.[r.w.id]);
+    urgent += agg.blocked;
+    if (badge?.key === "factory_perm" || badge?.key === "factory_alert") urgent += 1;
+    working += agg.working;
+    done += agg.done;
+    factory += agg.factory;
+  }
+  const parts = [`${mine.length} ${mine.length === 1 ? "space" : "spaces"}`];
+  if (urgent > 0) parts.push(`${urgent} urgent`);
+  if (working > 0) parts.push(`${working} working`);
+  if (done > 0) parts.push(`${done} done`);
+  if (factory > 0) parts.push(`${factory} factory work`);
+  return { spaces: mine.length, urgent, working, done, factory, parts };
+}
+
 export default class SpacesPlus extends View {
   init(_props, cx) {
     this.git = {};
@@ -844,7 +912,8 @@ export default class SpacesPlus extends View {
     }
 
     const machineNames = [null, ...remote];
-    return machineNames.flatMap((m) => {
+    const colorMap = machineColorMap(remote);
+    return machineNames.flatMap((m, mIdx) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find((k) => k.name === m) ?? repair?.machine;
@@ -852,42 +921,68 @@ export default class SpacesPlus extends View {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
-      const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
+      const nodeTone = colorMap.get(m ?? null);
+      const isAlertState = Boolean(login || rebuilt);
+      const stateLabel = login ? "needs login" : (machine?.state ?? "asleep").replace(/_/g, " ");
+      const summary = aggregateMachine(mine, bySpace, termMap, this.meta);
+      const cardBg = isAlertState ? "#f38ba818" : connected ? nodeTone.bg : "#45475a38";
+      const cardBorder = isAlertState ? "#f38ba85c" : connected ? nodeTone.border : t.border;
+      const cardHoverBg = isAlertState ? "#f38ba829" : connected ? nodeTone.hoverBg : "#585b7050";
+      const accentColor = isAlertState ? t.blocked : connected ? nodeTone.fg : t.dim;
+      const titleColor = connected || isAlertState ? t.foreground : t.muted;
+      const dotColor = isAlertState ? t.blocked : connected ? t.ansi2 : t.dim;
+      const tooltipText = login
+        ? `${m} needs a login: run ${login}. Click ${collapsed ? "for Copy." : "to toggle."}`
+        : [
+            m ?? "This computer",
+            m ? (connected ? "connected" : stateLabel) : "local",
+            ...summary.parts,
+          ].join(" · ");
+      const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`)
+        .size(14)
+        .flex_none()
+        .text_color(accentColor);
       const dotBadge = div()
         .absolute()
         .right(-3)
         .bottom(-2)
-        .size(6)
-        .rounded(3)
+        .size(7)
+        .rounded(3.5)
         .border_1()
         .border_color(t.chrome)
-        .bg(connected ? t.ansi2 : t.dim);
+        .bg(dotColor);
 
       const head = h_flex()
         .id(`machine-${m ?? "local"}`)
-        .h(26)
+        .relative()
         .flex_none()
-        .px(collapsed ? 0 : 8)
-        .gap(7)
         .items_center()
-        .text_size(11)
-        .text_color(t.dim)
+        .rounded(7)
+        .bg(cardBg)
+        .border_1()
+        .border_color(cardBorder)
+        .tooltip(tooltipText)
+        .when(!collapsed, (el) =>
+          el
+            .h(30)
+            .mt(mIdx > 0 ? 10 : 2)
+            .pl(11)
+            .pr(7)
+            .gap(6)
+            .text_size(12)
+            .text_color(titleColor)
+            .child(div().absolute().left(3).top(5).bottom(5).w(3).rounded(2).bg(accentColor)),
+        )
         .when(collapsed, (el) =>
           el
-            .mt(4)
+            .h(26)
+            .mt(mIdx > 0 ? 6 : 4)
             .w(RAIL_CELL)
             .justify_center()
-            .rounded(6)
-            .tooltip(
-              login
-                ? `${m} needs a login: run ${login}. Click for Copy.`
-                : m
-                  ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}`
-                  : "This computer",
-            ),
+            .rounded(6),
         )
         .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
+        .hover((s) => s.bg(cardHoverBg))
         .on_click((_e, cx) => {
           if (collapsed && login) {
             run("app.settings", { section: "machines" });
@@ -917,9 +1012,83 @@ export default class SpacesPlus extends View {
         )
         .when(!collapsed, (el) =>
           el
-            .child(div().flex_1().min_w(0).truncate().child(m ?? "This computer"))
+            .child(div().flex_1().min_w(0).truncate().font_bold().text_color(titleColor).child(m ?? "This computer"))
+            .when(folded && !rebuilt && summary.urgent > 0, (el) =>
+              el.child(
+                div()
+                  .id(`machine-urgent-${m ?? "local"}`)
+                  .flex_none()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg("#f38ba829")
+                  .text_size(10)
+                  .font_bold()
+                  .text_color(t.blocked)
+                  .whitespace_nowrap()
+                  .child(`!${summary.urgent}`),
+              ),
+            )
+            .when(folded && !rebuilt && summary.urgent === 0 && summary.working > 0, (el) =>
+              el.child(
+                div()
+                  .id(`machine-working-${m ?? "local"}`)
+                  .flex_none()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg("#89b4fa26")
+                  .text_size(10)
+                  .font_bold()
+                  .text_color(t.working)
+                  .whitespace_nowrap()
+                  .child(String(summary.working)),
+              ),
+            )
             .when(!connected && !rebuilt && !login, (el) =>
-              el.child(div().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " "))),
+              el.child(
+                div()
+                  .flex_none()
+                  .px(5)
+                  .py(1)
+                  .rounded(999)
+                  .bg("#585b7048")
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(t.muted)
+                  .whitespace_nowrap()
+                  .child(stateLabel),
+              ),
+            )
+            .when(Boolean(login) && !rebuilt, (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .px(5)
+                  .py(1)
+                  .rounded(999)
+                  .bg("#f38ba824")
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(t.blocked)
+                  .whitespace_nowrap()
+                  .child("login"),
+              ),
+            )
+            .when(!rebuilt && mine.length > 0, (el) =>
+              el.child(
+                div()
+                  .id(`machine-count-${m ?? "local"}`)
+                  .flex_none()
+                  .px(5)
+                  .py(1)
+                  .rounded(999)
+                  .bg(connected ? nodeTone.chip : "#585b7040")
+                  .text_size(10)
+                  .font_semibold()
+                  .text_color(connected ? nodeTone.fg : t.muted)
+                  .child(String(mine.length)),
+              ),
             )
             .when(rebuilt, (el) =>
               el.child(
@@ -927,12 +1096,14 @@ export default class SpacesPlus extends View {
                   .flex_none()
                   .gap(3)
                   .items_center()
-                  .child(div().max_w(140).min_w(0).truncate().child(repair?.error || "rebuilt ·"))
+                  .child(div().max_w(140).min_w(0).truncate().text_size(11).text_color(t.muted).child(repair?.error || "rebuilt ·"))
                   .child(
                     div()
                       .id(`machine-connect-${m}`)
-                      .text_color(repair?.error ? t.blocked : t.muted)
-                      .hover((s) => s.text_color(t.foreground))
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(repair?.error ? t.blocked : t.foreground)
+                      .hover((s) => s.text_color(t.accent))
                       .tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.")
                       .on_click((_e, cx) => {
                         cx.stop_propagation();
@@ -949,6 +1120,7 @@ export default class SpacesPlus extends View {
                   .flex_none()
                   .px(4)
                   .rounded(4)
+                  .text_color(t.muted)
                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
@@ -957,8 +1129,8 @@ export default class SpacesPlus extends View {
                   .child("+"),
               ),
             )
-            .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
-            .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()),
+            .child(div().size(8).rounded(4).flex_none().bg(dotColor))
+            .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.muted)),
         );
 
       const empty = h_flex()

@@ -121,7 +121,7 @@ function setupEnv(overrides = {}) {
       closeOverlay: (id) => { sink.closedOverlays.push(id); return null; },
       props: () => overrides.props ?? {},
       window: () => overrides.window ?? { visible: true, active: true, platform: "linux" },
-      layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: 288 } }] }),
+      layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: overrides.sidebarWidth ?? 288 } }] }),
       exec: async () => ({ code: 1, stdout: "", stderr: "" }),
       hc: async () => ({ code: 0, stdout: JSON.stringify({ machines: [] }), stderr: "" }),
       watchFolder: () => {
@@ -150,7 +150,14 @@ function setupEnv(overrides = {}) {
 
 const { default: AgentsPlus, isFactoryTerminal, displayStatus, summarizeAgents } = await import("../herdr-app/.config/herdr-app/mods/agents-plus/main.js");
 const { default: ToastPlus, classifyAgentDoneToast, classifyPermissionToast } = await import("../herdr-app/.config/herdr-app/mods/toast-plus/main.js");
-const { default: SpacesPlus, aggregateAgents } = await import("../herdr-app/.config/herdr-app/mods/spaces-plus/main.js");
+const {
+  default: SpacesPlus,
+  aggregateAgents,
+  MACHINE_LOCAL_COLOR,
+  MACHINE_PALETTE,
+  machineColorMap,
+  aggregateMachine,
+} = await import("../herdr-app/.config/herdr-app/mods/spaces-plus/main.js");
 
 test("agents-plus puts factory working/done/idle under Factory work and keeps non-factory working/done separate", () => {
   const { cx, sink } = setupEnv({
@@ -531,4 +538,116 @@ test("toast-plus suppresses auto-done toasts for factory-deployments and factory
     toast.init({}, env.cx);
     assert.equal(toast.suppressed, true);
   }
+});
+
+function callOf(node, prop) {
+  return node?.calls?.find((c) => c.prop === prop)?.args;
+}
+
+test("spaces-plus assigns distinct node header colors for local and up to 6 remote machines", () => {
+  const remotes = ["bay-claw", "archlinux", "asus-nix", "node-d", "node-e", "node-f"];
+  const map = machineColorMap(remotes);
+  assert.equal(map.get(null).fg, MACHINE_LOCAL_COLOR);
+  const remoteColors = remotes.map((name) => map.get(name).fg);
+  assert.equal(new Set(remoteColors).size, MACHINE_PALETTE.length);
+  assert.ok(!remoteColors.includes(MACHINE_LOCAL_COLOR));
+  assert.equal(map.get("bay-claw").bg, `${map.get("bay-claw").fg}1f`);
+  assert.equal(map.get("bay-claw").border, `${map.get("bay-claw").fg}52`);
+});
+
+test("spaces-plus renders high-contrast node header cards with state pills, counts, folded alerts, and accurate activeAt", () => {
+  const env = setupEnv({
+    spaces: [
+      { id: "sp-local", name: "dotfiles", active: false, tabs: [] },
+      { id: "sp-arch-1", name: "kube-lvl47", machine: "archlinux", active: true, tabs: [] },
+      { id: "sp-arch-2", name: "ansible", machine: "archlinux", active: false, tabs: [] },
+      { id: "sp-bay", name: "factory-hq", machine: "bay-claw", active: false, tabs: [] },
+    ],
+    agents: [
+      { address: "bay-1", space: "sp-bay", status: "blocked", space_name: "factory-hq" },
+      { address: "arch-1", space: "sp-arch-1", status: "working", space_name: "kube-lvl47" },
+    ],
+    machines: [
+      { name: "archlinux", state: "connected" },
+      { name: "bay-claw", state: "connected" },
+      { name: "asus-nix", state: "unreachable" },
+      { name: "edge-box", state: "needs_login" },
+    ],
+  });
+
+  const view = new SpacesPlus();
+  view.init({}, env.cx);
+  view.machines = globalThis.__modTest.herdr.machines();
+  view.folded = new Set(["bay-claw"]);
+  view.meta = { "sp-bay": { factory_alert: "▲1 FAIL" } };
+
+  const tree = view.render(env.cx)[ELEMENT];
+  const localHead = findNodes(tree, (n) => n.id === "machine-local")[0];
+  const archHead = findNodes(tree, (n) => n.id === "machine-archlinux")[0];
+  const asusHead = findNodes(tree, (n) => n.id === "machine-asus-nix")[0];
+  const bayHead = findNodes(tree, (n) => n.id === "machine-bay-claw")[0];
+  const edgeHead = findNodes(tree, (n) => n.id === "machine-edge-box")[0];
+
+  assert.ok(localHead && archHead && asusHead && bayHead && edgeHead);
+  assert.equal(callOf(localHead, "h")[0], 30);
+  assert.equal(callOf(localHead, "mt")[0], 2);
+  assert.equal(callOf(archHead, "mt")[0], 10);
+  assert.equal(callOf(localHead, "text_size")[0], 12);
+  assert.equal(callOf(archHead, "border_1").length, 0);
+  assert.notEqual(callOf(localHead, "bg")[0], callOf(archHead, "bg")[0]);
+  assert.notEqual(callOf(archHead, "bg")[0], callOf(bayHead, "bg")[0]);
+  assert.match(callOf(archHead, "tooltip")[0], /archlinux · connected · 2 spaces · 1 working/);
+
+  const archCount = findNodes(tree, (n) => n.id === "machine-count-archlinux")[0];
+  assert.equal(flattenText(archCount), "2");
+  assert.match(flattenText(asusHead), /unreachable/);
+  assert.match(flattenText(edgeHead), /login/);
+  assert.match(callOf(edgeHead, "tooltip")[0], /hc machine login edge-box/);
+
+  const bayUrgent = findNodes(tree, (n) => n.id === "machine-urgent-bay-claw")[0];
+  assert.equal(flattenText(bayUrgent), "!2");
+  assert.equal(findNodes(tree, (n) => n.id === "space-sp-bay").length, 0);
+
+  // Order: localHead(0), sp-local(1), archHead(2), sp-arch-1(3, active), sp-arch-2(4), ...
+  assert.equal(view.activeAt, 3);
+
+  const summary = aggregateMachine(
+    [{ w: { id: "sp-bay", status: null } }],
+    new Map([["sp-bay", [{ address: "bay-1", status: "blocked" }]]]),
+    new Map(),
+    view.meta,
+  );
+  assert.equal(summary.urgent, 2);
+  assert.deepEqual(summary.parts, ["1 space", "2 urgent"]);
+});
+
+test("spaces-plus hides node headers with no remotes and tints collapsed rail headers", () => {
+  const soloEnv = setupEnv({
+    spaces: [{ id: "sp-1", name: "dotfiles", active: true, tabs: [] }],
+  });
+  const soloView = new SpacesPlus();
+  soloView.init({}, soloEnv.cx);
+  const soloTree = soloView.render(soloEnv.cx)[ELEMENT];
+  assert.equal(findNodes(soloTree, (n) => n.id === "machine-local").length, 0);
+  assert.equal(soloView.activeAt, 0);
+
+  const railEnv = setupEnv({
+    sidebarWidth: 72,
+    spaces: [
+      { id: "sp-1", name: "dotfiles", active: false, tabs: [] },
+      { id: "sp-2", name: "kube-lvl47", machine: "archlinux", active: true, tabs: [] },
+    ],
+    machines: [{ name: "archlinux", state: "connected" }],
+  });
+  const railView = new SpacesPlus();
+  railView.init({}, railEnv.cx);
+  railView.machines = [{ name: "archlinux", state: "connected" }];
+  const railTree = railView.render(railEnv.cx)[ELEMENT];
+  const localRail = findNodes(railTree, (n) => n.id === "machine-local")[0];
+  const archRail = findNodes(railTree, (n) => n.id === "machine-archlinux")[0];
+  assert.ok(localRail && archRail);
+  assert.equal(callOf(localRail, "w")[0], 32);
+  assert.equal(callOf(archRail, "mt")[0], 6);
+  assert.notEqual(callOf(localRail, "bg")[0], callOf(archRail, "bg")[0]);
+  assert.ok(callOf(archRail, "border_color")[0]);
 });
